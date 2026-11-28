@@ -135,6 +135,57 @@ globalThis.__httpLifecycleCases = async function(http) {
       check(late?.code === 'ERR_STREAM_WRITE_AFTER_END', 'late producer notified');
       check(preflight && preflight === events.errors[0] && events.closed === 1, 'end reports preflight error');
     });
+    await run('encoded writes and final chunks deliver their original bytes', async () => {
+      let body;
+      globalThis.__httpLifecycleFetch = (_url, opts) => { body = opts.body; return new Promise(() => {}); };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      req.write('00fFa', 'hex');
+      req.write('41xx42', 'hex');
+      req.write(' /\n8 ? A=ignored', 'base64');
+      req.write('-_8', 'base64url');
+      req.write('A', 'base64');
+      req.write('\u0141Q==', 'base64');
+      req.write('\u0146\u0146', 'hex');
+      req.write('\u00e9', 'latin1');
+      req.write('Z', 'UTF-16LE');
+      req.end('w6k=', 'BASE64');
+      await flush();
+      check(body instanceof Uint8Array &&
+        Array.from(body).join(',') === '0,255,65,255,192,251,255,1,255,233,90,0,195,169',
+        'encodings, alphabet variants, padding and discarded tails match Node byte semantics');
+      req.destroy();
+    });
+    await run('upload quota counts decoded bytes for encoded text', async () => {
+      for (const overflow of [false, true]) {
+        let body, fetches = 0;
+        globalThis.__httpLifecycleFetch = (_url, opts) => {
+          body = opts.body; fetches++; return new Promise(() => {});
+        };
+        const req = http.request('https://relay.invalid/', { method: 'POST' });
+        const events = observe(req);
+        req.write('ff'.repeat(4095), 'hex');
+        if (overflow) req.end('A', 'ucs-2');
+        else req.end(' '.repeat(8192) + 'gA==', 'base64');
+        await flush();
+        if (overflow) {
+          check(fetches === 0 && events.errors[0]?.code === 'ERR_PIJS_BODY_TOO_LARGE', 'oversized decoded body rejected');
+        } else {
+          check(fetches === 1 && body.length === 4096 && body[0] === 255 && body[4095] === 128,
+            'large encoded representation fits the decoded byte quota');
+          req.destroy();
+        }
+      }
+    });
+    await run('unrecognized upload encoding leaves the request writable', async () => {
+      let body, failure;
+      globalThis.__httpLifecycleFetch = (_url, opts) => { body = opts.body; return new Promise(() => {}); };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      try { req.end('oops', 'unknown-codec'); } catch (error) { failure = error; }
+      check(failure?.code === 'ERR_UNKNOWN_ENCODING' && !req.writableEnded, 'bad codec rejected before state changes');
+      req.end('ok'); await flush();
+      check(body === 'ok', 'only subsequent valid data was sent');
+      req.destroy();
+    });
     await run('oversized request writes stop before fetch or finish', async () => {
       for (const oversized of [false, true]) {
         let fetches = 0, finishes = 0;
@@ -742,7 +793,7 @@ fn node_http_terminal_lifecycle_contract() {
                 .expect("results");
             if !result.is_null() {
                 let cases = result.as_array().expect("case array");
-                assert_eq!(cases.len(), 41, "all cases must finish: {result}");
+                assert_eq!(cases.len(), 44, "all cases must finish: {result}");
                 assert!(
                     cases.iter().all(|case| case["passed"] == true),
                     "lifecycle failure: {result}"

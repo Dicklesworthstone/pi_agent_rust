@@ -288,6 +288,65 @@ class IncomingMessage extends Readable {
 
 const __pi_http_request_limit = Number(globalThis.__pi_fetch_max_request_bytes);
 
+function __pi_http_digit_values(alphabet) {
+  const values = new Int8Array(256).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) values[alphabet.charCodeAt(i)] = i;
+  return values;
+}
+const __pi_http_base64_values = __pi_http_digit_values('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
+__pi_http_base64_values[45] = 62; // '-'
+__pi_http_base64_values[95] = 63; // '_'
+const __pi_http_hex_values = __pi_http_digit_values('0123456789abcdef');
+for (let i = 0; i < 6; i++) __pi_http_hex_values[65 + i] = 10 + i;
+
+// Node decodes base64/hex strings as low bytes of UTF-16 code units. Count
+// before allocating: a small decoded body can have arbitrarily much padding
+// or ignored input, which we never need to normalize into a second string.
+function __pi_http_decode_upload(text, encoding, remaining) {
+  if (encoding === 'base64' || encoding === 'base64url') {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) {
+      const byte = text.charCodeAt(i) & 255;
+      if (byte === 61) break;
+      if (__pi_http_base64_values[byte] < 0) continue;
+      count++;
+      if (Math.floor(count * 3 / 4) > remaining) return null;
+    }
+    const bytes = new Uint8Array(Math.floor(count * 3 / 4));
+    let bits = 0, carry = 0, offset = 0;
+    for (let i = 0; offset < bytes.length; i++) {
+      const digit = __pi_http_base64_values[text.charCodeAt(i) & 255];
+      if (digit < 0) continue;
+      carry = (carry << 6) | digit;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes[offset++] = (carry >>> bits) & 255;
+      }
+    }
+    return bytes;
+  }
+  if (encoding === 'hex') {
+    let count = 0;
+    while (count < text.length && __pi_http_hex_values[text.charCodeAt(count) & 255] >= 0) {
+      count++;
+      if (Math.floor(count / 2) > remaining) return null;
+    }
+    const bytes = new Uint8Array(Math.floor(count / 2));
+    for (let i = 0; i < bytes.length; i++) {
+      const high = __pi_http_hex_values[text.charCodeAt(i * 2) & 255];
+      const low = __pi_http_hex_values[text.charCodeAt(i * 2 + 1) & 255];
+      bytes[i] = (high << 4) | low;
+    }
+    return bytes;
+  }
+  if (!Buffer.isEncoding(encoding)) {
+    throw Object.assign(new TypeError('Unknown encoding: ' + encoding), { code: 'ERR_UNKNOWN_ENCODING' });
+  }
+  const wide = ['ucs2', 'ucs-2', 'utf16le', 'utf-16le'].includes(encoding);
+  return text.length * (wide ? 2 : 1) > remaining ? null : Buffer.from(text, encoding);
+}
+
 class ClientRequest extends HttpEventEmitter {
   constructor(options, callback) {
     super();
@@ -350,12 +409,17 @@ class ClientRequest extends HttpEventEmitter {
       if (!this._closed) queueMicrotask(() => this.destroy(error));
       return false;
     }
-    const binary = __pi_http_is_binary_chunk(chunk);
-    let part = binary ? __pi_http_to_uint8(chunk) : String(chunk);
-    const remaining = __pi_http_request_limit - this._bodySize;
+    const borrowed = __pi_http_is_binary_chunk(chunk);
+    const encodingName = typeof chunk === 'string' && typeof encoding === 'string' ? encoding.toLowerCase() : '';
+    const encoded = !!encodingName && encodingName !== 'utf8' && encodingName !== 'utf-8';
+    const binary = borrowed || encoded;
+    const remaining = Number.isSafeInteger(__pi_http_request_limit) && __pi_http_request_limit > 0
+      ? __pi_http_request_limit - this._bodySize : -1;
+    let part = borrowed ? __pi_http_to_uint8(chunk) : encoded
+      ? __pi_http_decode_upload(chunk, encodingName, remaining) : String(chunk);
     // Count before copying. PiJS Buffer.byteLength encodes the entire string
     // and could allocate a second oversized buffer merely to reject a write.
-    let size = binary ? part.byteLength : part.length;
+    let size = part === null ? Infinity : binary ? part.byteLength : part.length;
     let loneSurrogate = false;
     if (!binary && size <= remaining && /[^\x00-\x7f]/.test(part)) {
       size = 0;
@@ -366,7 +430,7 @@ class ClientRequest extends HttpEventEmitter {
         if (size > remaining) break;
       }
     }
-    if (!Number.isSafeInteger(__pi_http_request_limit) || __pi_http_request_limit <= 0 || size > remaining) {
+    if (size > remaining) {
       const error = new RangeError('HTTP request body exceeds the configured byte limit');
       error.code = 'ERR_PIJS_BODY_TOO_LARGE';
       this._bodyError = error;
@@ -381,7 +445,7 @@ class ClientRequest extends HttpEventEmitter {
       this._bodySize += size;
       // Node encodes each write separately. Joining isolated surrogate halves
       // across writes would change both their bytes and the counted length.
-      if (binary) part = __pi_http_clone_body_chunk(part);
+      if (borrowed) part = __pi_http_clone_body_chunk(part);
       else if (loneSurrogate) part = part.replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
       this._body.push(part);
       // Release per-write objects as a group, including for one-byte uploads.
@@ -405,10 +469,10 @@ class ClientRequest extends HttpEventEmitter {
     this._binaryBody = false;
   }
 
-  end(chunk, _encoding, callback) {
+  end(chunk, encoding, callback) {
     if (typeof chunk === 'function') { callback = chunk; chunk = undefined; }
-    if (typeof _encoding === 'function') { callback = _encoding; }
-    if (chunk) this.write(chunk);
+    if (typeof encoding === 'function') { callback = encoding; encoding = undefined; }
+    if (chunk) this.write(chunk, encoding);
     if (typeof callback === 'function') {
       if (this._finished) queueMicrotask(() => callback());
       else if (this._closed) this._completeWrite(callback);
