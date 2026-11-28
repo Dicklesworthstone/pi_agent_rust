@@ -254,13 +254,22 @@ class IncomingMessage extends Readable {
       this._reader = reader;
       // Hold one owned reader, but pull only when the consumer asks. A pause
       // during read() is safe: push() retains the returned frame in the queue.
-      while (await this._waitForRead()) {
-        const { done, value } = await reader.read();
-        if (this._destroyed) break;
-        if (done) { this._finish(); break; }
-        onActivity();
-        this.push(__pi_http_clone_body_chunk(value));
-      }
+      const delivery = (async () => {
+        while (await this._waitForRead()) {
+          if (this._destroyed) break;
+          const { done, value } = await reader.read();
+          if (this._destroyed) break;
+          if (done) { this._finish(); break; }
+          onActivity();
+          this.push(__pi_http_clone_body_chunk(value));
+        }
+      })();
+      // An abort after headers can error the Web body while delivery waits
+      // for demand. Observe that failure without pulling. Successful closure
+      // still waits for delivery of the final buffered frame.
+      const closed = reader.closed;
+      if (closed) await Promise.race([delivery, closed.then(() => delivery)]);
+      else await delivery;
     } catch (error) {
       if (!this._destroyed) this.destroy(error);
     } finally {

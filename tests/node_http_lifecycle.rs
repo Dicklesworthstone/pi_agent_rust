@@ -312,6 +312,52 @@ globalThis.__httpLifecycleCases = async function(http) {
         check(body.state.cancels === 1 && body.state.releases === 1 && !body.state.locked, 'cancel and release exactly once');
       });
     }
+    for (const consumeFirst of [false, true]) {
+      await run(`external abort retires an idle response (consumed=${consumeFirst})`, async () => {
+        const caller = new AbortController(), reason = new Error('relay owner cancelled');
+        let incoming, body, pulls = 0, closed = 0, ended = 0;
+        const bytes = [], errors = [];
+        globalThis.__httpLifecycleFetch = (_url, { signal }) => {
+          body = new ReadableStream({
+            start(c) { signal.addEventListener('abort', () => c.error(signal.reason), { once: true }); },
+            pull(c) { pulls++; c.enqueue(Uint8Array.of(42)); },
+          }, { highWaterMark: 0 });
+          return Promise.resolve(response(body));
+        };
+        const req = http.get('https://relay.invalid/', { signal: caller.signal }, res => {
+          incoming = res;
+          res.on('close', () => closed++); res.on('end', () => ended++);
+          res.on('error', error => errors.push(error));
+          if (consumeFirst) res.on('data', chunk => { bytes.push(...chunk); res.pause(); });
+        });
+        const events = observe(req);
+        try {
+          await flush();
+          check(body.locked && pulls === Number(consumeFirst), 'only requested frames are pulled');
+          caller.abort(reason); await flush();
+          check(events.errors.length === 1 && events.errors[0] === reason, 'request reports original abort');
+          check(errors.length === 1 && errors[0] === reason, 'response reports original abort');
+          check(events.closed === 1 && closed === 1 && ended === 0 && !incoming.complete, 'both owners closed without EOF');
+          check(!body.locked && pulls === Number(consumeFirst) && bytes.length === pulls, 'unlocked without draining');
+        } finally { req.destroy(); await flush(); }
+      });
+    }
+    await run('Web EOF preserves the final paused HTTP response frame', async () => {
+      const bytes = [];
+      const body = new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(42)); c.close(); } });
+      let incoming;
+      globalThis.__httpLifecycleFetch = () => Promise.resolve(response(body));
+      const req = http.get('https://relay.invalid/', res => { incoming = res; });
+      const events = observe(req);
+      try {
+        await flush();
+        check(body.locked && !incoming.complete, 'waits for demand');
+        for await (const chunk of incoming) bytes.push(...chunk);
+        await flush();
+        check(bytes.join(',') === '42' && incoming.complete && !body.locked, 'final frame and EOF delivered');
+        check(events.closed === 1 && events.errors.length === 0, 'request closed once');
+      } finally { req.destroy(); await flush(); }
+    });
     await run('timeout closes a pending body and clears timer', async () => {
       const savedSet = globalThis.setTimeout, savedClear = globalThis.clearTimeout;
       const timers = new Map();
@@ -581,7 +627,7 @@ fn node_http_terminal_lifecycle_contract() {
                 .expect("results");
             if !result.is_null() {
                 let cases = result.as_array().expect("case array");
-                assert_eq!(cases.len(), 31, "all cases must finish: {result}");
+                assert_eq!(cases.len(), 34, "all cases must finish: {result}");
                 assert!(
                     cases.iter().all(|case| case["passed"] == true),
                     "lifecycle failure: {result}"
@@ -642,6 +688,64 @@ fn response_callback_failure_cancels_real_streaming_hostcall() {
         assert_eq!(
             result,
             json!({ "errors": ["consumer rejected response"], "closed": 1 })
+        );
+        assert!(runtime.drain_hostcall_requests().is_empty());
+    });
+}
+
+#[test]
+fn caller_abort_after_headers_retires_unread_http_response_and_hostcall() {
+    futures::executor::block_on(async {
+        let runtime = PiJsRuntime::with_clock(DeterministicClock::new(0))
+            .await
+            .expect("runtime");
+        runtime
+            .eval(
+                r"
+                globalThis.caller = new AbortController();
+                globalThis.events = { request: [], response: [] };
+                import('node:http').then(http => {
+                    const req = http.get('https://relay.example/stream', { signal: caller.signal }, res => {
+                        events.response.push(res.statusCode);
+                        res.on('error', e => events.response.push(e.message));
+                        res.on('end', () => events.response.push('end'));
+                        res.on('close', () => events.response.push('close'));
+                    });
+                    req.on('error', e => events.request.push(e.message));
+                    req.on('close', () => events.request.push('close'));
+                });
+                ",
+            )
+            .await
+            .expect("start request");
+        runtime.drain_microtasks().await.expect("enqueue request");
+        let requests = runtime.drain_hostcall_requests();
+        assert_eq!(requests.len(), 1);
+        let id = &requests[0].call_id;
+        runtime.complete_hostcall(
+            id,
+            HostcallOutcome::StreamChunk {
+                sequence: 0,
+                chunk: json!({ "status": 200, "headers": {} }),
+                is_final: false,
+            },
+        );
+        runtime.tick().await.expect("deliver headers");
+        runtime.drain_microtasks().await.expect("pause at headers");
+        assert!(runtime.is_hostcall_active(id));
+        assert_eq!(
+            runtime.get_global_json("events").await.expect("headers"),
+            json!({ "request": [], "response": [200] })
+        );
+        runtime
+            .eval("caller.abort(new Error('caller stopped'));")
+            .await
+            .expect("abort without starting a body read");
+        runtime.drain_microtasks().await.expect("settle abort");
+        assert!(!runtime.is_hostcall_active(id));
+        assert_eq!(
+            runtime.get_global_json("events").await.expect("events"),
+            json!({ "request": ["caller stopped", "close"], "response": [200, "caller stopped", "close"] })
         );
         assert!(runtime.drain_hostcall_requests().is_empty());
     });
