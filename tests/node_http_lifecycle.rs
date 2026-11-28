@@ -1,6 +1,6 @@
 //! Terminal ownership for node:http relay requests (issue #270).
-//! The shared cases replace only fetch's I/O boundary. The final test also
-//! checks cancellation of a real `PiJS` streaming hostcall after headers.
+//! The shared cases replace fetch's I/O boundary and use a small upload limit.
+//! The runtime tests also check cancellation of PiJS streaming hostcalls after headers.
 
 use pi::extensions_js::PiJsRuntime;
 use pi::http_shim::NODE_HTTP_JS;
@@ -9,10 +9,14 @@ use serde_json::{Value, json};
 
 /// The shim's one transport lookup. In `PiJS` it names a frozen host global,
 /// so the cases run against a copy of the exact embedded module in which
-/// only this expression reads a global they can replace. The Node diagnostic
-/// makes the same substitution.
+/// this expression reads a global they can replace. The Node diagnostic
+/// uses the same transport and upload-limit substitutions.
 const TRANSPORT_LOOKUP: &str = "globalThis.__pi_fetch_for_node_http || globalThis.fetch";
 const CASE_TRANSPORT: &str = "globalThis.__httpLifecycleFetch";
+// Give the isolated module a small host upload limit so boundary cases
+// exercise the real accumulator without allocating a production-sized body.
+const REQUEST_LIMIT_LOOKUP: &str = "globalThis.__pi_fetch_max_request_bytes";
+const CASE_REQUEST_LIMIT: &str = "4096";
 
 // Also executed against the exact embedded module by the Node diagnostic.
 const LIFECYCLE_CASES_JS: &str = r"
@@ -69,6 +73,53 @@ globalThis.__httpLifecycleCases = async function(http) {
     return events;
   }
   try {
+    await run('oversized request writes stop before fetch or finish', async () => {
+      for (const oversized of [false, true]) {
+        let fetches = 0, finishes = 0;
+        globalThis.__httpLifecycleFetch = () => { fetches++; return Promise.resolve(response(null)); };
+        const req = http.request('https://relay.invalid/', { method: 'POST' });
+        const events = observe(req);
+        req.on('finish', () => finishes++);
+        if (!oversized) check(req.write('x'.repeat(4095)), 'valid prefix accepted');
+        const admitted = req.write(oversized ? new Uint8Array(4097) : '\u00e9');
+        check(!admitted && !req.write('ignored'), 'over-limit writes stop the producer');
+        req.end(); req.end(); await flush();
+        check(fetches === 0 && finishes === 0 && events.closed === 1, 'partial request never sent');
+        check(events.errors.length === 1 && events.errors[0].code === 'ERR_PIJS_BODY_TOO_LARGE', 'one body limit error');
+      }
+    });
+    await run('fragmented mixed upload preserves its exact byte limit and snapshot', async () => {
+      let received;
+      globalThis.__httpLifecycleFetch = (_url, options) => {
+        received = options.body;
+        return Promise.resolve(response(null));
+      };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      const events = observe(req);
+      const mutable = Uint8Array.of(222, 173);
+      check(req.write(mutable), 'initial binary write admitted');
+      mutable.fill(0);
+      for (let i = 0; i < 2046; i++) check(req.write('\u00e9'), 'UTF8 fragment admitted');
+      req.end(Uint8Array.of(190, 239)); await flush();
+      check(received instanceof Uint8Array && received.byteLength === 4096, 'exact limit accepted');
+      check(received[0] === 222 && received[1] === 173 && received[4094] === 190 && received[4095] === 239,
+        'binary chunks retain their original bytes');
+      check(received.subarray(2, 4094).every((byte, i) => byte === (i % 2 ? 169 : 195)), 'all text blocks preserved in order');
+      check(events.closed === 1 && events.errors.length === 0, 'successful upload closes normally');
+    });
+    await run('text upload encodes each write before joining chunks', async () => {
+      let received;
+      globalThis.__httpLifecycleFetch = (_url, options) => {
+        received = options.body;
+        return Promise.resolve(response(null));
+      };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      const events = observe(req);
+      req.write('\ufeff\ud83d'); req.write('\ude42'); req.end('\ud83d\ude42');
+      await flush();
+      check(received === '\ufeff\ufffd\ufffd\ud83d\ude42', 'isolated surrogates and the leading BOM preserve their encoded bytes');
+      check(events.closed === 1 && events.errors.length === 0, 'text upload completes');
+    });
     await run('HTTP events preserve once ordering and listener receiver', async () => {
       const req = http.request('https://relay.invalid/');
       const calls = [];
@@ -597,7 +648,9 @@ fn node_http_terminal_lifecycle_contract() {
     // ubs:ignore test fixture setup
     std::fs::write(
         &module,
-        NODE_HTTP_JS.replace(TRANSPORT_LOOKUP, CASE_TRANSPORT),
+        NODE_HTTP_JS
+            .replace(TRANSPORT_LOOKUP, CASE_TRANSPORT)
+            .replace(REQUEST_LIMIT_LOOKUP, CASE_REQUEST_LIMIT),
     )
     .expect("write module copy");
     futures::executor::block_on(async {
@@ -627,7 +680,7 @@ fn node_http_terminal_lifecycle_contract() {
                 .expect("results");
             if !result.is_null() {
                 let cases = result.as_array().expect("case array");
-                assert_eq!(cases.len(), 34, "all cases must finish: {result}");
+                assert_eq!(cases.len(), 37, "all cases must finish: {result}");
                 assert!(
                     cases.iter().all(|case| case["passed"] == true),
                     "lifecycle failure: {result}"
