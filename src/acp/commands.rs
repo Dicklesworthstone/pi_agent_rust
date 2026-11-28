@@ -284,9 +284,10 @@ pub(super) async fn execute_context(
                 .compact_in_mode_with_abort(mode, instructions.as_deref(), abort, on_event)
                 .await
         }
-        ContextCommand::Handoff { focus } => {
-            handle.handoff(&focus, &abort, on_event).await.map(|()| true)
-        }
+        ContextCommand::Handoff { focus } => handle
+            .handoff(&focus, &abort, on_event)
+            .await
+            .map(|()| true),
     };
     match result {
         Ok(changed) => {
@@ -311,7 +312,10 @@ pub(super) struct CommandOutcome {
 
 impl CommandOutcome {
     fn failed(stop_reason: &'static str) -> Self {
-        Self { stop_reason, succeeded: false }
+        Self {
+            stop_reason,
+            succeeded: false,
+        }
     }
 }
 
@@ -431,7 +435,9 @@ pub(super) async fn execute(
                     emit_text(out, id, &message).await;
                 }
             }
-            Err(error) => return CommandOutcome::failed(report_prompt_error(out, id, &error).await),
+            Err(error) => {
+                return CommandOutcome::failed(report_prompt_error(out, id, &error).await);
+            }
         }
     }
 
@@ -450,14 +456,17 @@ pub(super) async fn execute(
         return CommandOutcome::failed(ACP_STOP_REASON_CANCELLED);
     }
     if let Some((StopReason::Error, provider, message)) = terminal.as_ref() {
-        return CommandOutcome::failed(report_prompt_error(
-            out,
-            id,
-            &Error::provider(
-                provider.clone(),
-                message.clone().unwrap_or_else(|| "Request failed".into()),
-            ),
-        ).await);
+        return CommandOutcome::failed(
+            report_prompt_error(
+                out,
+                id,
+                &Error::provider(
+                    provider.clone(),
+                    message.clone().unwrap_or_else(|| "Request failed".into()),
+                ),
+            )
+            .await,
+        );
     }
     if !value.is_null() {
         let text = value
@@ -466,7 +475,9 @@ pub(super) async fn execute(
         emit_text(out, id, &format!("/{name} → {text}")).await;
     }
     CommandOutcome {
-        stop_reason: terminal.map_or(ACP_STOP_REASON_END_TURN, |(reason, _, _)| map_stop_reason(reason)),
+        stop_reason: terminal.map_or(ACP_STOP_REASON_END_TURN, |(reason, _, _)| {
+            map_stop_reason(reason)
+        }),
         succeeded: true,
     }
 }
@@ -488,32 +499,86 @@ mod tests {
     fn context_command_modes_preserve_literal_focus() {
         for (text, mode, focus) in [
             (" /COMPACT ", ManualCompactionMode::Summary, None),
-            ("/compact Keep  IDs\nnext line", ManualCompactionMode::Summary, Some("Keep  IDs\nnext line")),
-            ("/compact --aggressive Keep  IDs", ManualCompactionMode::Aggressive, Some("Keep  IDs")),
-            ("/compact AGGRESSIVE\tKeep  IDs", ManualCompactionMode::Aggressive, Some("Keep  IDs")),
-            ("/compact --shake Keep  IDs", ManualCompactionMode::Shake, Some("Keep  IDs")),
+            (
+                "/compact Keep  IDs\nnext line",
+                ManualCompactionMode::Summary,
+                Some("Keep  IDs\nnext line"),
+            ),
+            (
+                "/compact --aggressive Keep  IDs",
+                ManualCompactionMode::Aggressive,
+                Some("Keep  IDs"),
+            ),
+            (
+                "/compact AGGRESSIVE\tKeep  IDs",
+                ManualCompactionMode::Aggressive,
+                Some("Keep  IDs"),
+            ),
+            (
+                "/compact --shake Keep  IDs",
+                ManualCompactionMode::Shake,
+                Some("Keep  IDs"),
+            ),
             ("/compact shake", ManualCompactionMode::Shake, None),
-            ("/SHAKE Keep  IDs", ManualCompactionMode::Shake, Some("Keep  IDs")),
-            ("/compact aggressively preserve this", ManualCompactionMode::Summary, Some("aggressively preserve this")),
+            (
+                "/SHAKE Keep  IDs",
+                ManualCompactionMode::Shake,
+                Some("Keep  IDs"),
+            ),
+            (
+                "/compact aggressively preserve this",
+                ManualCompactionMode::Summary,
+                Some("aggressively preserve this"),
+            ),
         ] {
-            assert_eq!(parse(text), ContextCommand::Compact {
-                mode, instructions: focus.map(str::to_string),
-            });
+            assert_eq!(
+                parse(text),
+                ContextCommand::Compact {
+                    mode,
+                    instructions: focus.map(str::to_string),
+                }
+            );
         }
-        assert_eq!(parse("/handoff -- -keep  IDs"), ContextCommand::Handoff { focus: "-keep  IDs".into() });
-        assert_eq!(parse("/handoff"), ContextCommand::Handoff { focus: String::new() });
-        for args in ["--report", "--model", "--export somewhere", "--import somewhere", "--unknown"] {
-            assert!(context_from_prompt(&[json!({"type": "text", "text": format!("/handoff {args}")})]).is_err());
+        assert_eq!(
+            parse("/handoff -- -keep  IDs"),
+            ContextCommand::Handoff {
+                focus: "-keep  IDs".into()
+            }
+        );
+        assert_eq!(
+            parse("/handoff"),
+            ContextCommand::Handoff {
+                focus: String::new()
+            }
+        );
+        for args in [
+            "--report",
+            "--model",
+            "--export somewhere",
+            "--import somewhere",
+            "--unknown",
+        ] {
+            assert!(
+                context_from_prompt(&[json!({"type": "text", "text": format!("/handoff {args}")})])
+                    .is_err()
+            );
         }
         for focus in ["x".repeat(4097), "private\0focus".into()] {
-            assert!(context_from_prompt(&[json!({"type": "text", "text": format!("/handoff {focus}")})]).is_err());
+            assert!(
+                context_from_prompt(&[
+                    json!({"type": "text", "text": format!("/handoff {focus}")})
+                ])
+                .is_err()
+            );
         }
     }
 
     #[test]
     fn resources_attachments_and_similar_names_cannot_gain_command_authority() {
         for blocks in [
-            vec![json!({"type": "resource", "resource": {"uri": "file:///context", "text": "/shake"}})],
+            vec![
+                json!({"type": "resource", "resource": {"uri": "file:///context", "text": "/shake"}}),
+            ],
             vec![json!({"type": "resource_link", "uri": "/compact", "name": "context"})],
             vec![json!({"type": "text", "text": "Explain /compact"})],
             vec![json!({"type": "text", "text": "/compactly"})],
@@ -526,7 +591,10 @@ mod tests {
                 json!({"type": "text", "text": "second authored block"}),
                 json!({"type": "resource", "resource": {"uri": "file:///context", "text": "notes"}}),
             ] {
-                assert!(context_from_prompt(&[json!({"type": "text", "text": command}), attachment]).is_err());
+                assert!(
+                    context_from_prompt(&[json!({"type": "text", "text": command}), attachment])
+                        .is_err()
+                );
             }
             assert!(reserved(command.trim_start_matches('/')));
         }

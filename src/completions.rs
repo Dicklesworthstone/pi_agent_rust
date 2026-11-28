@@ -253,7 +253,11 @@ mod tests {
     #[test]
     fn dynamic_shell_wrappers_preserve_generated_completions() {
         for (shell, delegate, wrapper_registration) in [
-            ("bash", "    _pi \"$@\"", "complete -o default -F _pi_dynamic pi"),
+            (
+                "bash",
+                "    _pi \"$@\"",
+                "complete -o default -F _pi_dynamic pi",
+            ),
             ("zsh", "    _pi \"$@\"", "compdef _pi_dynamic pi"),
         ] {
             let mut output = Vec::new();
@@ -287,8 +291,13 @@ mod tests {
             .rfind("function __pi_dynamic_context")
             .map(|offset| &script[offset..])
             .expect("fish dynamic context guard");
-        assert!(wrapper.contains("contains -- $flag --model --provider --smol --slow --session --resume"));
-        assert!(wrapper.contains("complete -c pi -n '__pi_dynamic_context' -f -a '(__pi_dynamic)'"));
+        assert!(
+            wrapper
+                .contains("contains -- $flag --model --provider --smol --slow --session --resume")
+        );
+        assert!(
+            wrapper.contains("complete -c pi -n '__pi_dynamic_context' -f -a '(__pi_dynamic)'")
+        );
         assert!(
             !wrapper.contains("complete -c pi -f -a '(__pi_dynamic)'"),
             "fish must not unconditionally disable file completion"

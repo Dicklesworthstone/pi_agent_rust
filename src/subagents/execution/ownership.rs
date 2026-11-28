@@ -7,9 +7,9 @@
 //! not clear the poison or authorize new work from potentially damaged state.
 
 use super::{SubagentResult, SubagentStatus, cancel};
-use crate::agent_hub::{AgentHubRegistry, ChildEntry, ChildKind, ChildStatus, SharedHub};
 #[cfg(test)]
 use crate::agent_hub::registry;
+use crate::agent_hub::{AgentHubRegistry, ChildEntry, ChildKind, ChildStatus, SharedHub};
 use crate::error::{Error, Result};
 use std::sync::{Arc, Mutex};
 
@@ -137,7 +137,14 @@ fn settle_result_in(hub: &Mutex<AgentHubRegistry>, id: &str, result: &SubagentRe
         };
         let retired = hub.scope_is_closed();
         let owns_settlement = !retired && hub.get(id).is_some_and(|entry| !entry.status.settled());
-        hub.settle(id, if retired { ChildStatus::Cancelled } else { status });
+        hub.settle(
+            id,
+            if retired {
+                ChildStatus::Cancelled
+            } else {
+                status
+            },
+        );
         if owns_settlement { hub.get(id) } else { None }
     };
     // Result serialization and retention never run with the hub lock held.
@@ -187,7 +194,8 @@ impl HubLease {
                 "PI_SUBAGENT_HUB: child lease already registered",
             ));
         }
-        let entry = self.registry
+        let entry = self
+            .registry
             .lock()
             .map_err(|_| Error::tool("subagent", HUB_POISONED))?
             .register_worker(name, kind)?;
@@ -209,7 +217,8 @@ impl HubLease {
                 "PI_SUBAGENT_HUB: child lease already registered",
             ));
         }
-        let entry = self.registry
+        let entry = self
+            .registry
             .lock()
             .map_err(|_| Error::tool("subagent", HUB_POISONED))?
             .register_native(name, task, kind, launch, revived_from)
@@ -327,7 +336,8 @@ impl ProcessLease {
         &self,
         child: &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
-        let mut hub = self.registry
+        let mut hub = self
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let status = child.try_wait();
@@ -340,7 +350,8 @@ impl ProcessLease {
     }
 
     pub(super) fn terminate(&self, child: &mut super::ChildProcessGuard) {
-        let mut hub = self.registry
+        let mut hub = self
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         child.terminate_untracked();
@@ -399,7 +410,10 @@ mod tests {
             let _other = crate::agent_hub::enter_registry(Arc::clone(&second));
             drop(process);
             assert_eq!(first.lock().unwrap().control_pid(&first_child.id), None);
-            assert_eq!(second.lock().unwrap().control_pid(&second_child.id), Some(42));
+            assert_eq!(
+                second.lock().unwrap().control_pid(&second_child.id),
+                Some(42)
+            );
             drop(lease);
         }
         assert_eq!(
@@ -559,7 +573,9 @@ mod tests {
         ) -> (tempfile::TempDir, ChildRunner, SharedHub) {
             let (dir, mut runner) = fixture(script);
             let hub = scope.agent_hub_for_session(session_id).unwrap();
-            hub.lock().unwrap().set_dir_for_tests(dir.path().join("hub"));
+            hub.lock()
+                .unwrap()
+                .set_dir_for_tests(dir.path().join("hub"));
             runner.hub = Arc::clone(&hub);
             runner.hub_kind = kind;
             (dir, runner, hub)
@@ -641,10 +657,12 @@ mod tests {
                 assert!(!hub.native_cleanup_pending());
             }
             let _scope = crate::agent_hub::enter_registry(Arc::clone(registry));
-            assert!(crate::url_router::resolve(&format!("agent://{id}/ok"), &result.cwd)
-                .unwrap_err()
-                .to_string()
-                .contains("PI_URL_AGENT_OUTPUT_REJECTED"));
+            assert!(
+                crate::url_router::resolve(&format!("agent://{id}/ok"), &result.cwd)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PI_URL_AGENT_OUTPUT_REJECTED")
+            );
             if let Some(pid) = result.pid {
                 let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
                 assert!(rustix::process::test_kill_process(pid).is_err());
@@ -652,23 +670,34 @@ mod tests {
         }
 
         #[test]
-        fn live_scope_retirement_drains_foreground_and_tan_children_without_touching_same_id_peer() {
+        fn live_scope_retirement_drains_foreground_and_tan_children_without_touching_same_id_peer()
+        {
             let _guard = crate::jobs::process_test_guard();
             let scope = crate::jobs::JobSessionScope::fixed("shared-native-parent");
             let peer_scope = crate::jobs::JobSessionScope::fixed("shared-native-parent");
             let (_first_dir, first, first_hub) = scoped_fixture(
-                "exec sleep 30", &scope, "shared-native-parent", ChildKind::Subagent,
+                "exec sleep 30",
+                &scope,
+                "shared-native-parent",
+                ChildKind::Subagent,
             );
             let (_tan_dir, tan, tan_hub) = scoped_fixture(
-                "exec sleep 30", &scope, "previously-selected-parent", ChildKind::Tan,
+                "exec sleep 30",
+                &scope,
+                "previously-selected-parent",
+                ChildKind::Tan,
             );
             let (_peer_dir, peer, peer_hub) = scoped_fixture(
-                "exec sleep 30", &peer_scope, "shared-native-parent", ChildKind::Subagent,
+                "exec sleep 30",
+                &peer_scope,
+                "shared-native-parent",
+                ChildKind::Subagent,
             );
-            let agents = BTreeMap::from([
-                ("tan".to_string(), crate::subagents::tan_agent_definition()),
-            ]);
-            let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+            let agents =
+                BTreeMap::from([("tan".to_string(), crate::subagents::tan_agent_definition())]);
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
             runtime.block_on(async {
                 let mut first_run = Box::pin(first.run_one(&agents, task(false), None, None));
                 let mut tan_run = Box::pin(tan.run_one(&agents, task(false), None, None));
@@ -688,21 +717,35 @@ mod tests {
                 }
                 {
                     let peer = peer_hub.lock().unwrap();
-                    assert_eq!(peer.get(&peer_entry.id).unwrap().status, ChildStatus::Running);
+                    assert_eq!(
+                        peer.get(&peer_entry.id).unwrap().status,
+                        ChildStatus::Running
+                    );
                     assert_eq!(peer.control_pid(&peer_entry.id), peer_entry.pid);
                 }
                 let mut finish = Box::pin(shutdown.finish());
-                assert!(futures::poll!(&mut finish).is_pending(), "cancellation status cannot masquerade as completed reap");
+                assert!(
+                    futures::poll!(&mut finish).is_pending(),
+                    "cancellation status cannot masquerade as completed reap"
+                );
                 let first_result = first_run.await;
                 let tan_result = tan_run.await;
                 finish.await.unwrap();
                 assert_scope_cancelled(&first_result, &first_hub);
                 assert_scope_cancelled(&tan_result, &tan_hub);
-                assert!(futures::poll!(&mut peer_run).is_pending(), "same durable ID does not confer cleanup authority");
-                assert_eq!(peer_hub.lock().unwrap().get(&peer_entry.id).unwrap().status, ChildStatus::Running);
+                assert!(
+                    futures::poll!(&mut peer_run).is_pending(),
+                    "same durable ID does not confer cleanup authority"
+                );
+                assert_eq!(
+                    peer_hub.lock().unwrap().get(&peer_entry.id).unwrap().status,
+                    ChildStatus::Running
+                );
                 drop(peer_run);
                 peer_scope.begin_shutdown().unwrap().finish().await.unwrap();
-                let pid = rustix::process::Pid::from_raw(i32::try_from(peer_entry.pid.unwrap()).unwrap()).unwrap();
+                let pid =
+                    rustix::process::Pid::from_raw(i32::try_from(peer_entry.pid.unwrap()).unwrap())
+                        .unwrap();
                 assert!(rustix::process::test_kill_process(pid).is_err());
             });
         }
@@ -720,10 +763,15 @@ mod tests {
                     "printf 'launch\\n' >> launches\n",
                     "printf '%s\\n' '{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"not JSON\"}]}]}'\n"
                 );
-                let (dir, runner, hub) = scoped_fixture(script, &scope, "retiring-child-race", ChildKind::Tan);
+                let (dir, runner, hub) =
+                    scoped_fixture(script, &scope, "retiring-child-race", ChildKind::Tan);
                 let close = scope.clone();
                 let update: UpdateCallback = Arc::new(move |update| {
-                    let Some(result) = update.details.as_ref().and_then(|value| value.get("result")) else {
+                    let Some(result) = update
+                        .details
+                        .as_ref()
+                        .and_then(|value| value.get("result"))
+                    else {
                         return;
                     };
                     if result["status"] == status
@@ -732,24 +780,34 @@ mod tests {
                         drop(close.begin_shutdown().unwrap());
                     }
                 });
-                let agents = BTreeMap::from([
-                    ("tan".to_string(), crate::subagents::tan_agent_definition()),
-                ]);
-                let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
-                let result = runtime.block_on(runner.run_one(&agents, task(schema), None, Some(update)));
+                let agents =
+                    BTreeMap::from([("tan".to_string(), crate::subagents::tan_agent_definition())]);
+                let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                    .build()
+                    .unwrap();
+                let result =
+                    runtime.block_on(runner.run_one(&agents, task(schema), None, Some(update)));
                 assert_scope_cancelled(&result, &hub);
                 if status == "starting" {
                     assert!(result.pid.is_none());
                     assert!(!dir.path().join("launches").exists());
                 } else {
                     assert!(result.pid.is_some());
-                    assert_eq!(std::fs::read_to_string(dir.path().join("launches")).unwrap(), "launch\n");
+                    assert_eq!(
+                        std::fs::read_to_string(dir.path().join("launches")).unwrap(),
+                        "launch\n"
+                    );
                     assert_ne!(result.schema_retries, Some(1));
                 }
                 let retry = runtime.block_on(runner.run_one(&agents, task(false), None, None));
                 assert!(retry.is_error);
-                assert!(retry.pid.is_none(), "retained runner cannot spawn after retirement");
-                runtime.block_on(scope.begin_shutdown().unwrap().finish()).unwrap();
+                assert!(
+                    retry.pid.is_none(),
+                    "retained runner cannot spawn after retirement"
+                );
+                runtime
+                    .block_on(scope.begin_shutdown().unwrap().finish())
+                    .unwrap();
             }
         }
 

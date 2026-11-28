@@ -1908,7 +1908,7 @@ pub mod configured_tests {
     /// Reserve an ephemeral loopback port currently free on IPv4 and (when
     /// supported) IPv6 so configured-client OAuth tests never collide with
     /// fixed port 3000 or another listener on the host.
-    pub(crate) fn reserve_localhost_callback_port() -> u16 {
+    pub fn reserve_localhost_callback_port() -> u16 {
         let (_listener, port) = reserve_localhost_ipv4_listener();
         port
     }

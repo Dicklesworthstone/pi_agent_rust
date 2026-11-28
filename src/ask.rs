@@ -862,7 +862,9 @@ impl crate::tools::Tool for AskTool {
 mod tests {
     use super::*;
     use crate::agent::{AbortHandle, Agent, AgentConfig, AgentEvent, ToolApprovalDecision};
-    use crate::model::{AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, ToolCall};
+    use crate::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, ToolCall,
+    };
     use crate::provider::{Context, Provider, StreamOptions};
     use crate::tools::Tool as _;
     use crate::tools::ToolRegistry;
@@ -1251,8 +1253,8 @@ mod tests {
                             ContentBlock::Text(text) if text.text.contains("PLAN_MODE_BLOCKED")
                         )));
                     }
-                    let transcript = serde_json::to_string(agent.messages())
-                        .expect("native transcript");
+                    let transcript =
+                        serde_json::to_string(agent.messages()).expect("native transcript");
                     assert!(transcript.contains("Full redesign"));
                     assert!(transcript.contains("Preserve the public API"));
                     assert!(transcript.contains("\"autoAnswered\":false"));
@@ -1300,7 +1302,10 @@ mod tests {
                         },
                     );
                     agent.plan_state().enter_planning();
-                    agent.run("Ask before planning", |_| {}).await.expect("turn");
+                    agent
+                        .run("Ask before planning", |_| {})
+                        .await
+                        .expect("turn");
                     assert_eq!(presented.load(Ordering::SeqCst), usize::from(!denied));
                     let result = agent
                         .messages()

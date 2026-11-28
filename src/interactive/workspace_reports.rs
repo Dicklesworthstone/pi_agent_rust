@@ -982,10 +982,21 @@ mod tests {
         };
         let first_id = register(&first, first_dir.path(), "first session assignment");
         let second_id = register(&second, second_dir.path(), "second session assignment");
-        assert_eq!(first_id, second_id, "display IDs may repeat across sessions");
+        assert_eq!(
+            first_id, second_id,
+            "display IDs may repeat across sessions"
+        );
         for (registry, own, foreign) in [
-            (&first, "first session assignment", "second session assignment"),
-            (&second, "second session assignment", "first session assignment"),
+            (
+                &first,
+                "first session assignment",
+                "second session assignment",
+            ),
+            (
+                &second,
+                "second session assignment",
+                "first session assignment",
+            ),
         ] {
             let roster = hub("", registry).card.expect("roster");
             let transcript = hub(&first_id, registry).card.expect("transcript");

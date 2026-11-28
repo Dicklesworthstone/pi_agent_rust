@@ -874,11 +874,11 @@ impl TerminalClient for Client {
             cwd: self.validate(&command)?,
             ..command
         };
-        let lease = self
-            .output
-            .shared
-            .terminals
-            .start(&self.output, &self.session, command.cleanup.clone())?;
+        let lease = self.output.shared.terminals.start(
+            &self.output,
+            &self.session,
+            command.cleanup.clone(),
+        )?;
         let mut observed = Observed::default();
         let outcome = run_with_deadline(
             &owner,

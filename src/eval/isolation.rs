@@ -35,9 +35,12 @@ impl KernelMode {
         if self == Self::Session {
             error
         } else {
-            Error::tool("eval", format!(
-                "{error}; EVAL_PER_CALL: private interpreter state is not retained; session kernels untouched"
-            ))
+            Error::tool(
+                "eval",
+                format!(
+                    "{error}; EVAL_PER_CALL: private interpreter state is not retained; session kernels untouched"
+                ),
+            )
         }
     }
 }

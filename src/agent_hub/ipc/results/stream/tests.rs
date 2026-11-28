@@ -274,10 +274,7 @@ fn transfer_pages_keep_the_reader_hub_after_another_live_session_becomes_current
         .expect("the original reader was reaped");
     assert!(error.to_string().contains("PI_HUB_IPC_REVOKED"), "{error}");
     assert!(foreign.lock().unwrap().control_pid(&sender.id).is_some());
-    assert!(Arc::ptr_eq(
-        &crate::agent_hub::current_registry(),
-        &foreign
-    ));
+    assert!(Arc::ptr_eq(&crate::agent_hub::current_registry(), &foreign));
 }
 
 #[test]

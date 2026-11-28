@@ -352,7 +352,12 @@ fn dropped_allocation_cleans_late_reply_and_fences_only_its_session_until_valid_
             create
         };
         let mut finished = Box::pin(
-            fixture.tools.job_session_scope().begin_shutdown().unwrap().finish(),
+            fixture
+                .tools
+                .job_session_scope()
+                .begin_shutdown()
+                .unwrap()
+                .finish(),
         );
         poll_pending(finished.as_mut()).await;
         drop(fixture.prompt.take());
@@ -471,21 +476,18 @@ fn live_scope_shutdown_releases_only_its_editor_terminal_with_a_shared_request_o
                 ),
             ));
             let (closed_wait, closed_output) = retired.allocate(closing.as_mut()).await;
-            let mut surviving = Box::pin(owner.with_current(
-                peer.tools.get("bash").unwrap().execute(
+            let mut surviving =
+                Box::pin(owner.with_current(peer.tools.get("bash").unwrap().execute(
                     "surviving-terminal",
                     json!({"command":"printf peer", "timeout":timeout_seconds}),
                     None,
-                ),
-            ));
+                )));
             let (peer_wait, _) = peer.allocate(surviving.as_mut()).await;
 
             let shutdown = retired.tools.job_session_scope().begin_shutdown().unwrap();
             let mut finished = Box::pin(shutdown.finish());
             poll_pending(finished.as_mut()).await;
-            let kill = retired
-                .await_frame(closing.as_mut(), "terminal/kill")
-                .await;
+            let kill = retired.await_frame(closing.as_mut(), "terminal/kill").await;
             let release = retired
                 .await_frame(closing.as_mut(), "terminal/release")
                 .await;
@@ -498,12 +500,20 @@ fn live_scope_shutdown_releases_only_its_editor_terminal_with_a_shared_request_o
             assert_eq!(details["status"], "cancelled");
             assert_eq!(details["cleanup"], "released");
             assert!(!retired.output.shared.terminals.has_pending());
-            assert!(!owner.is_cancel_requested(), "retirement must not cancel a shared caller");
+            assert!(
+                !owner.is_cancel_requested(),
+                "retirement must not cancel a shared caller"
+            );
             assert!(!peer.abort.is_aborted());
             poll_pending(surviving.as_mut()).await;
 
             let release = peer
-                .finish(surviving.as_mut(), &peer_wait, json!({"exitCode":0}), "peer")
+                .finish(
+                    surviving.as_mut(),
+                    &peer_wait,
+                    json!({"exitCode":0}),
+                    "peer",
+                )
                 .await;
             peer.reply(&release, json!({}));
             let result = surviving.await.unwrap();
@@ -608,16 +618,29 @@ fn losing_editor_transport_without_release_acknowledgment_reports_unconfirmed_sc
             if allocated {
                 fixture.allocate(pending.as_mut()).await;
             } else {
-                fixture.await_frame(pending.as_mut(), "terminal/create").await;
+                fixture
+                    .await_frame(pending.as_mut(), "terminal/create")
+                    .await;
             }
             drop(pending);
             let mut finished = Box::pin(
-                fixture.tools.job_session_scope().begin_shutdown().unwrap().finish(),
+                fixture
+                    .tools
+                    .job_session_scope()
+                    .begin_shutdown()
+                    .unwrap()
+                    .finish(),
             );
             poll_pending(finished.as_mut()).await;
             fixture.output.shared.terminals.close();
-            let error = finished.await.expect_err("disconnect is not a release acknowledgment");
-            assert!(error.to_string().contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"));
+            let error = finished
+                .await
+                .expect_err("disconnect is not a release acknowledgment");
+            assert!(
+                error
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED")
+            );
             assert!(!owner.is_cancel_requested());
             assert!(!fixture.output.shared.terminals.has_pending());
         }

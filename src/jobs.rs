@@ -132,7 +132,9 @@ impl JobScopeInvocation {
 
 impl std::fmt::Debug for JobScopeInvocation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("JobScopeInvocation").finish_non_exhaustive()
+        formatter
+            .debug_struct("JobScopeInvocation")
+            .finish_non_exhaustive()
     }
 }
 
@@ -144,7 +146,9 @@ impl Drop for JobScopeInvocationInner {
     fn drop(&mut self) {
         // A zero snapshot also observes any earlier mark_unconfirmed on the
         // final owner's thread, so lost release evidence cannot disappear.
-        self.lifecycle.active_invocations.fetch_sub(1, Ordering::SeqCst);
+        self.lifecycle
+            .active_invocations
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -195,10 +199,12 @@ impl JobSessionScope {
         self.lifecycle.ensure_open()?;
         Ok(Arc::clone(
             hubs.entry(session_id.to_string()).or_insert_with(|| {
-                Arc::new(Mutex::new(crate::agent_hub::AgentHubRegistry::for_job_scope(
-                    session_id,
-                    Arc::clone(&self.lifecycle),
-                )))
+                Arc::new(Mutex::new(
+                    crate::agent_hub::AgentHubRegistry::for_job_scope(
+                        session_id,
+                        Arc::clone(&self.lifecycle),
+                    ),
+                ))
             }),
         ))
     }
@@ -280,7 +286,9 @@ impl JobSessionScope {
         self.lifecycle.ensure_open()?;
         self.lifecycle
             .active_invocations
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| active.checked_add(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                active.checked_add(1)
+            })
             .map_err(|_| {
                 Error::tool(
                     "jobs",
@@ -2636,7 +2644,8 @@ fn spawn_managed(
     // path cannot create a child after its session begins closing.
     #[cfg(test)]
     invoke_before_os_spawn_hook(owner_session_id);
-    spawn_attempt.check()
+    spawn_attempt
+        .check()
         .map_err(|err| Error::tool("jobs", format!("{err}{cleanup_failure_context}")))?;
     check_shell_job_admission(&owner, &cancelled)
         .map_err(|err| Error::tool("jobs", format!("{err}{cleanup_failure_context}")))?;
@@ -4326,13 +4335,9 @@ fn request_cancel(owner_session_id: &str, id: &str) -> Result<JobWaitHandle> {
     let mut reg = registry()
         .lock()
         .map_err(|_| Error::tool("jobs", "jobs registry poisoned".to_string()))?;
-    let Some(job) = reg
-        .jobs
-        .get_mut(id)
-        .filter(|job| {
-            job.owner_session_id == owner_session_id && native_job_visible(job, hub.as_ref())
-        })
-    else {
+    let Some(job) = reg.jobs.get_mut(id).filter(|job| {
+        job.owner_session_id == owner_session_id && native_job_visible(job, hub.as_ref())
+    }) else {
         return Err(unknown_job_error(id));
     };
     if job.status.settled() || !job.process_live {
@@ -4640,10 +4645,7 @@ impl JobScopeShutdown {
         match futures::join!(jobs, children) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(jobs), Err(children)) => Err(Error::tool(
-                "jobs",
-                format!("{jobs}; {children}"),
-            )),
+            (Err(jobs), Err(children)) => Err(Error::tool("jobs", format!("{jobs}; {children}"))),
         }
     }
 
@@ -8881,21 +8883,39 @@ mod tests {
         let invocation = scope.begin_invocation().unwrap();
         let process_owner = invocation.clone();
         let terminal_owner = invocation.clone();
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 1);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            1
+        );
         drop(invocation);
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 1);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            1
+        );
         let shutdown = scope.begin_shutdown().unwrap();
         let error = scope.begin_invocation().unwrap_err();
         assert!(error.to_string().contains("PI_JOBS_SCOPE_CLOSED"));
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 1);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            1
+        );
         drop(scope);
         futures::executor::block_on(async {
-            let error = shutdown.finish_children(Duration::from_millis(20)).await
+            let error = shutdown
+                .finish_children(Duration::from_millis(20))
+                .await
                 .expect_err("retained foreground resources cannot be certified as drained");
-            assert!(error.to_string().contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE")
+            );
             drop(process_owner);
             let mut finish = Box::pin(shutdown.finish());
-            assert!(futures::poll!(&mut finish).is_pending(), "one resource owner still retains this admission");
+            assert!(
+                futures::poll!(&mut finish).is_pending(),
+                "one resource owner still retains this admission"
+            );
             drop(terminal_owner);
             finish.await.unwrap();
         });
@@ -8912,13 +8932,30 @@ mod tests {
         release_owner.mark_unconfirmed();
         drop(invocation);
         drop(release_owner);
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 0);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            0
+        );
         futures::executor::block_on(async {
             let error = shutdown.finish().await.unwrap_err();
-            assert!(error.to_string().contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED")
+            );
             let retry = scope.begin_shutdown().unwrap().finish().await.unwrap_err();
-            assert!(retry.to_string().contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"), "retry cannot erase a lost release acknowledgement");
-            independent.begin_shutdown().unwrap().finish().await.unwrap();
+            assert!(
+                retry
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"),
+                "retry cannot erase a lost release acknowledgement"
+            );
+            independent
+                .begin_shutdown()
+                .unwrap()
+                .finish()
+                .await
+                .unwrap();
         });
     }
 
@@ -8964,10 +9001,19 @@ mod tests {
             let std::task::Poll::Ready(result) = futures::poll!(&mut resolution) else {
                 panic!("scope retirement must wake the original pending resolver");
             };
-            assert!(result.unwrap_err().to_string().contains("PI_JOBS_SCOPE_CLOSED"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_CLOSED")
+            );
             assert_eq!(dropped.load(Ordering::Acquire), 1);
             assert!(scope.session_id().await.is_err());
-            assert_eq!(started.load(Ordering::Acquire), 1, "late admission must not even start the resolver");
+            assert_eq!(
+                started.load(Ordering::Acquire),
+                1,
+                "late admission must not even start the resolver"
+            );
             scope.begin_shutdown().unwrap().finish().await.unwrap();
         });
     }
@@ -9004,20 +9050,30 @@ mod tests {
         let child = {
             let mut hub = hub.lock().unwrap();
             hub.set_dir_for_tests(root.path().to_path_buf());
-            hub.register("starting", "not yet owned by a native lease").unwrap()
+            hub.register("starting", "not yet owned by a native lease")
+                .unwrap()
         };
         futures::executor::block_on(async {
             let held = hub.lock().unwrap();
             let shutdown = scope.begin_shutdown().unwrap();
             let mut signal = Box::pin(scope.wait_for_shutdown());
-            assert!(futures::poll!(&mut signal).is_ready(), "retirement is visible before the busy hub unlocks");
-            assert_eq!(held.get(&child.id).unwrap().status, crate::agent_hub::ChildStatus::Starting);
+            assert!(
+                futures::poll!(&mut signal).is_ready(),
+                "retirement is visible before the busy hub unlocks"
+            );
+            assert_eq!(
+                held.get(&child.id).unwrap().status,
+                crate::agent_hub::ChildStatus::Starting
+            );
             let mut finish = Box::pin(shutdown.finish());
             assert!(futures::poll!(&mut finish).is_pending());
             drop(held);
             finish.await.unwrap();
         });
-        assert_eq!(hub.lock().unwrap().get(&child.id).unwrap().status, crate::agent_hub::ChildStatus::Cancelled);
+        assert_eq!(
+            hub.lock().unwrap().get(&child.id).unwrap().status,
+            crate::agent_hub::ChildStatus::Cancelled
+        );
     }
 
     #[test]
@@ -9025,7 +9081,9 @@ mod tests {
         let _guard = process_test_guard();
         let root = tempfile::tempdir().unwrap();
         let scope = JobSessionScope::fixed("unreaped-native-process");
-        let hub = scope.agent_hub_for_session("unreaped-native-process").unwrap();
+        let hub = scope
+            .agent_hub_for_session("unreaped-native-process")
+            .unwrap();
         let child = {
             let mut hub = hub.lock().unwrap();
             hub.set_dir_for_tests(root.path().to_path_buf());
@@ -9035,12 +9093,20 @@ mod tests {
         };
         let shutdown = scope.begin_shutdown().unwrap();
         assert_eq!(hub.lock().unwrap().control_pid(&child.id), Some(123));
-        let error = futures::executor::block_on(shutdown.finish_children(Duration::from_millis(20)))
-            .expect_err("terminal status alone cannot prove process reap");
-        assert!(error.to_string().contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE"));
+        let error =
+            futures::executor::block_on(shutdown.finish_children(Duration::from_millis(20)))
+                .expect_err("terminal status alone cannot prove process reap");
+        assert!(
+            error
+                .to_string()
+                .contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE")
+        );
         {
             let mut hub = hub.lock().unwrap();
-            assert_eq!(hub.get(&child.id).unwrap().status, crate::agent_hub::ChildStatus::Cancelled);
+            assert_eq!(
+                hub.get(&child.id).unwrap().status,
+                crate::agent_hub::ChildStatus::Cancelled
+            );
             assert_eq!(hub.control_pid(&child.id), Some(123));
             assert!(hub.register("late", "must stay fenced").is_err());
             hub.mark_process_reaped(&child.id);
@@ -9101,9 +9167,9 @@ mod tests {
                 let _hub = crate::agent_hub::enter_registry(hub);
                 assert!(ShellJobAdmission::new(&owner).is_err());
             }
-            if let Some(pid) = rustix::process::Pid::from_raw(
-                i32::try_from(pid.load(Ordering::Acquire)).unwrap(),
-            ) {
+            if let Some(pid) =
+                rustix::process::Pid::from_raw(i32::try_from(pid.load(Ordering::Acquire)).unwrap())
+            {
                 assert!(
                     rustix::process::test_kill_process(pid).is_err(),
                     "a child created before the fence must be reaped before refusal"

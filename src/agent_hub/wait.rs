@@ -815,7 +815,16 @@ pub async fn wait_for_replies(
                 "reply wait expired before a complete inbox probe",
             ));
         }
-        let probe = probe_inbox(&owner, &hub, inherited, peer, cursor, claimed_from, remaining).await;
+        let probe = probe_inbox(
+            &owner,
+            &hub,
+            inherited,
+            peer,
+            cursor,
+            claimed_from,
+            remaining,
+        )
+        .await;
         let mut result = match probe {
             Ok(result) => result,
             Err(error) => {

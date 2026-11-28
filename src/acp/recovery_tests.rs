@@ -3441,7 +3441,6 @@ fn acp_boots_workspace_extensions_honoring_trust_and_persists_across_restart() {
     provider.finish(2);
 }
 
-
 async fn next_planning_frame(output: &std::sync::mpsc::Receiver<String>) -> Value {
     loop {
         match output.try_recv() {
@@ -3461,45 +3460,64 @@ fn answer_planning_permission(
     frame: &Value,
     option: &str,
 ) {
-    input.try_send(json!({
-        "jsonrpc": "2.0", "id": frame["id"],
-        "result": {"outcome": {"outcome": "selected", "optionId": option}},
-    }).to_string()).unwrap();
+    input
+        .try_send(
+            json!({
+                "jsonrpc": "2.0", "id": frame["id"],
+                "result": {"outcome": {"outcome": "selected", "optionId": option}},
+            })
+            .to_string(),
+        )
+        .unwrap();
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_message() {
     for extension_command in [false, true] {
-    let root = tempfile::tempdir().unwrap();
-    let cwd = root.path().canonicalize().unwrap();
-    let sessions_root = root.path().join("sessions");
-    let global_dir = root.path().join("global");
-    if extension_command {
-        std::fs::create_dir_all(&global_dir).unwrap();
-        let extensions = root.path().join(".pi/extensions");
-        std::fs::create_dir_all(&extensions).unwrap();
-        std::fs::write(extensions.join("plan_command.mjs"), r#"
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let sessions_root = root.path().join("sessions");
+        let global_dir = root.path().join("global");
+        if extension_command {
+            std::fs::create_dir_all(&global_dir).unwrap();
+            let extensions = root.path().join(".pi/extensions");
+            std::fs::create_dir_all(&extensions).unwrap();
+            std::fs::write(
+                extensions.join("plan_command.mjs"),
+                r#"
             export default function(pi) {
                 pi.registerCommand("build-plan", { handler: async () => {
                     pi.sendUserMessage("PLAN-REVIEW-USER-INPUT");
                 }});
             }
-        "#).unwrap();
-    }
-    let plan = "Create approved.txt with reviewed content, then read it to verify the implementation.";
-    let mut provider = ProviderFixture::with_replies(
-        vec![200; 5],
-        vec![
-            Some(("write", json!({"path": "blocked.txt", "content": "must not run"}))),
-            Some(("submit_plan", json!({"plan": plan, "files": ["approved.txt"]}))),
-            None,
-            Some(("write", json!({"path": "approved.txt", "content": "reviewed content"}))),
-            None,
-        ],
-    );
-    let runtime = runtime();
-    let (session_id, source_path, fork_path) = runtime.block_on(bounded_launch_controls(async {
+        "#,
+            )
+            .unwrap();
+        }
+        let plan =
+            "Create approved.txt with reviewed content, then read it to verify the implementation.";
+        let mut provider = ProviderFixture::with_replies(
+            vec![200; 5],
+            vec![
+                Some((
+                    "write",
+                    json!({"path": "blocked.txt", "content": "must not run"}),
+                )),
+                Some((
+                    "submit_plan",
+                    json!({"plan": plan, "files": ["approved.txt"]}),
+                )),
+                None,
+                Some((
+                    "write",
+                    json!({"path": "approved.txt", "content": "reviewed content"}),
+                )),
+                None,
+            ],
+        );
+        let runtime = runtime();
+        let (session_id, source_path, fork_path) = runtime.block_on(bounded_launch_controls(async {
         let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
         options.session_dir = Some(sessions_root.clone());
         options.launch.tools = Some("read,write".into());
@@ -3607,35 +3625,81 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
         served.unwrap();
         result
     }));
-    let requests = provider.finish(5);
-    assert!(requests[0].1["messages"].to_string().contains("ACP session mode: Plan."));
-    assert!(requests[3].1["messages"].to_string().contains("Approved Plan (execute this)"));
-    assert!(requests[3].1["messages"].to_string().contains(plan));
-    assert!(!requests[3].1["messages"].to_string().contains("ACP session mode: Plan."), "approved implementation must not inherit transient planning instructions");
-    assert!(requests[0].1["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "submit_plan"));
+        let requests = provider.finish(5);
+        assert!(
+            requests[0].1["messages"]
+                .to_string()
+                .contains("ACP session mode: Plan.")
+        );
+        assert!(
+            requests[3].1["messages"]
+                .to_string()
+                .contains("Approved Plan (execute this)")
+        );
+        assert!(requests[3].1["messages"].to_string().contains(plan));
+        assert!(
+            !requests[3].1["messages"]
+                .to_string()
+                .contains("ACP session mode: Plan."),
+            "approved implementation must not inherit transient planning instructions"
+        );
+        assert!(
+            requests[0].1["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "submit_plan")
+        );
 
-    runtime.block_on(bounded_launch_controls(async {
-        let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
-        options.session_dir = Some(sessions_root.clone());
-        options.launch.no_mcp = true;
-        options.launch.no_context_files = true;
-        let (input, incoming) = asupersync::channel::mpsc::channel(8);
-        let (output, outgoing) = std::sync::mpsc::sync_channel(128);
-        let editor = async {
-            let mut transcript = Vec::new();
-            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-            let resumed = discovery_request(&input, &outgoing, &mut transcript, 2, "session/resume", json!({
-                "sessionId": session_id, "cwd": cwd,
-            })).await;
-            assert!(resumed.get("error").is_none(), "{resumed}");
-            assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
-            assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::PendingApproval);
-            assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()), crate::plan::PlanMode::PendingApproval);
-            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
-        };
-        let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
-        served.unwrap();
-    }));
+        runtime.block_on(bounded_launch_controls(async {
+            let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+            options.session_dir = Some(sessions_root.clone());
+            options.launch.no_mcp = true;
+            options.launch.no_context_files = true;
+            let (input, incoming) = asupersync::channel::mpsc::channel(8);
+            let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+            let editor = async {
+                let mut transcript = Vec::new();
+                discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": 1}),
+                )
+                .await;
+                let resumed = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    2,
+                    "session/resume",
+                    json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    }),
+                )
+                .await;
+                assert!(resumed.get("error").is_none(), "{resumed}");
+                assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()),
+                    crate::plan::PlanMode::PendingApproval
+                );
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()),
+                    crate::plan::PlanMode::PendingApproval
+                );
+                input
+                    .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                    .unwrap();
+            };
+            let (served, ()) = futures::join!(
+                Box::pin(run(options, incoming, AcpOutput::new(output))),
+                editor
+            );
+            served.unwrap();
+        }));
     }
 }
 
@@ -3647,9 +3711,15 @@ fn dispatcher_plan_rejection_unknown_option_and_cancel_never_start_implementatio
         let mut provider = ProviderFixture::with_replies(
             vec![200; 3],
             vec![
-                Some(("submit_plan", json!({"plan": "Create should-not-exist.txt and verify its exact content."}))),
+                Some((
+                    "submit_plan",
+                    json!({"plan": "Create should-not-exist.txt and verify its exact content."}),
+                )),
                 None,
-                Some(("write", json!({"path": "should-not-exist.txt", "content": "forbidden"}))),
+                Some((
+                    "write",
+                    json!({"path": "should-not-exist.txt", "content": "forbidden"}),
+                )),
             ],
         );
         let runtime = runtime();
@@ -3734,7 +3804,10 @@ fn dispatcher_mode_change_cancels_pending_tool_permission_before_acknowledging()
     let cwd = root.path().canonicalize().unwrap();
     let mut provider = ProviderFixture::with_replies(
         vec![200],
-        vec![Some(("write", json!({"path": "cancelled-write.txt", "content": "must not run"})))],
+        vec![Some((
+            "write",
+            json!({"path": "cancelled-write.txt", "content": "must not run"}),
+        ))],
     );
     let runtime = runtime();
     runtime.block_on(bounded_launch_controls(async {
@@ -3814,22 +3887,68 @@ fn dispatcher_disabled_tools_hide_and_reject_both_mode_selection_surfaces() {
         let (output, outgoing) = std::sync::mpsc::sync_channel(128);
         let editor = async {
             let mut transcript = Vec::new();
-            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-            let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+            discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                1,
+                "initialize",
+                json!({"protocolVersion": 1}),
+            )
+            .await;
+            let created = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                2,
+                "session/new",
+                json!({"cwd": cwd}),
+            )
+            .await;
             let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
             assert!(created["result"].get("modes").is_none());
-            assert!(!created["result"]["configOptions"].as_array().unwrap().iter().any(|option| option["id"] == "mode"));
-            let plan = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_mode", json!({
-                "sessionId": session_id, "modeId": "plan",
-            })).await;
+            assert!(
+                !created["result"]["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["id"] == "mode")
+            );
+            let plan = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                3,
+                "session/set_mode",
+                json!({
+                    "sessionId": session_id, "modeId": "plan",
+                }),
+            )
+            .await;
             assert_eq!(plan["error"]["code"], INVALID_PARAMS);
-            let code = discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_config_option", json!({
-                "sessionId": session_id, "configId": "mode", "value": "code",
-            })).await;
-            assert_eq!(code["error"]["code"], INVALID_PARAMS, "even an idempotent hidden mode is unsupported");
-            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+            let code = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                4,
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id, "configId": "mode", "value": "code",
+                }),
+            )
+            .await;
+            assert_eq!(
+                code["error"]["code"], INVALID_PARAMS,
+                "even an idempotent hidden mode is unsupported"
+            );
+            input
+                .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                .unwrap();
         };
-        let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
+        let (served, ()) = futures::join!(
+            Box::pin(run(options, incoming, AcpOutput::new(output))),
+            editor
+        );
         served.unwrap();
     }));
     provider.finish(0);
@@ -3903,10 +4022,18 @@ fn native_ask_mount_requires_both_form_capability_and_host_tool_policy() {
             };
             let (_, state) = handle_session_new(
                 &json!({"cwd": root.path().canonicalize().unwrap()}),
-                &options, Some(&client),
-            ).unwrap();
+                &options,
+                Some(&client),
+            )
+            .unwrap();
             assert_eq!(
-                state.agent_session.as_ref().unwrap().session().agent.has_tool("ask"),
+                state
+                    .agent_session
+                    .as_ref()
+                    .unwrap()
+                    .session()
+                    .agent
+                    .has_tool("ask"),
                 expected,
                 "capability={capability}, tools={tools}, no_tools={no_tools}",
             );
@@ -3922,7 +4049,10 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let ask = if through_xdev {
-            ("xdev", json!({"action": "run", "name": "ask", "args": editor_question_batch()}))
+            (
+                "xdev",
+                json!({"action": "run", "name": "ask", "args": editor_question_batch()}),
+            )
         } else {
             ("ask", editor_question_batch())
         };
@@ -3930,7 +4060,10 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
             vec![200; 5],
             vec![
                 Some(ask.clone()),
-                Some(("write", json!({"path": "blocked.txt", "content": "not approved"}))),
+                Some((
+                    "write",
+                    json!({"path": "blocked.txt", "content": "not approved"}),
+                )),
                 None,
                 Some(ask),
                 None,
@@ -4058,15 +4191,26 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
         let requests = provider.finish(5);
         let advertised = requests[0].1["tools"].as_array().unwrap();
         assert_eq!(
-            advertised.iter().any(|tool| tool["function"]["name"] == "ask"),
+            advertised
+                .iter()
+                .any(|tool| tool["function"]["name"] == "ask"),
             !through_xdev,
         );
         if through_xdev {
-            assert!(advertised.iter().any(|tool| tool["function"]["name"] == "xdev"));
+            assert!(
+                advertised
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "xdev")
+            );
         }
-        let tool_result = requests[1].1["messages"].as_array().unwrap().iter()
+        let tool_result = requests[1].1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|message| message["role"] == "tool" && message["tool_call_id"] == "acp-tool-0")
-            .unwrap()["content"].as_str().unwrap();
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
         assert!(tool_result.contains("Full redesign"));
         assert!(tool_result.contains("Unit tests, Integration tests"));
         assert!(tool_result.contains("Other: Preserve the public API"));
@@ -4076,7 +4220,13 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dispatcher_declined_invalid_denied_and_cancelled_forms_never_invent_answers() {
-    for outcome in ["decline", "cancel", "invalid", "permission-denied", "session-cancel"] {
+    for outcome in [
+        "decline",
+        "cancel",
+        "invalid",
+        "permission-denied",
+        "session-cancel",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let mut provider = ProviderFixture::with_replies(
@@ -4181,16 +4331,23 @@ async fn context_history(root: &Path, cwd: &Path) -> Session {
 
     let mut saved = Session::create_with_dir_and_store(Some(root.into()), SessionStoreKind::Jsonl);
     saved.header.cwd = cwd.display().to_string();
-    saved.set_model_header(Some(PRIMARY_PROVIDER.into()), Some(PRIMARY_MODEL.into()), Some("off".into()));
+    saved.set_model_header(
+        Some(PRIMARY_PROVIDER.into()),
+        Some(PRIMARY_MODEL.into()),
+        Some("off".into()),
+    );
     for index in 0..4 {
         saved.append_message(SessionMessage::User {
-            content: UserContent::Text(format!("Original question {index} with important decisions ").repeat(30)),
+            content: UserContent::Text(
+                format!("Original question {index} with important decisions ").repeat(30),
+            ),
             timestamp: Some(index),
         });
         saved.append_message(SessionMessage::Assistant {
             message: AssistantMessage {
                 content: vec![ContentBlock::ToolCall(ToolCall {
-                    id: format!("historic-read-{index}"), name: "read".into(),
+                    id: format!("historic-read-{index}"),
+                    name: "read".into(),
                     arguments: json!({"path": format!("notes-{index}.txt")}),
                     thought_signature: None,
                 })],
@@ -4199,13 +4356,20 @@ async fn context_history(root: &Path, cwd: &Path) -> Session {
             },
         });
         saved.append_message(SessionMessage::ToolResult {
-            tool_call_id: format!("historic-read-{index}"), tool_name: "read".into(),
-            content: vec![ContentBlock::Text(TextContent::new(format!("bulky-historic-output-{index}\n").repeat(100)))],
-            details: None, is_error: false, timestamp: Some(index),
+            tool_call_id: format!("historic-read-{index}"),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::Text(TextContent::new(
+                format!("bulky-historic-output-{index}\n").repeat(100),
+            ))],
+            details: None,
+            is_error: false,
+            timestamp: Some(index),
         });
         saved.append_message(SessionMessage::Assistant {
             message: AssistantMessage {
-                content: vec![ContentBlock::Text(TextContent::new(format!("Original answer {index}")))],
+                content: vec![ContentBlock::Text(TextContent::new(format!(
+                    "Original answer {index}"
+                )))],
                 stop_reason: StopReason::Stop,
                 ..AssistantMessage::default()
             },
@@ -4303,7 +4467,10 @@ fn dispatcher_native_context_commands_save_before_ack_and_preserve_original_turn
             let generation = requests[0].1["messages"].to_string();
             assert!(generation.contains("Keep  migration IDs"));
             assert!(!generation.contains("/compact"));
-            assert!(requests[0].1.get("tools").is_none_or(Value::is_null), "maintenance cannot execute model-requested tools");
+            assert!(
+                requests[0].1.get("tools").is_none_or(Value::is_null),
+                "maintenance cannot execute model-requested tools"
+            );
         }
         let continued = requests.last().unwrap().1["messages"].to_string();
         assert!(continued.contains("Original question 3"));
@@ -4320,7 +4487,9 @@ fn dispatcher_context_cancellation_retires_only_its_request_and_returns_unconsum
         let cwd = root.path().canonicalize().unwrap();
         let sessions_root = root.path().join("sessions");
         let mut provider = ProviderFixture::with_paused_replies(
-            vec![200], vec![None], Some(Arc::new(AtomicBool::new(false))),
+            vec![200],
+            vec![None],
+            Some(Arc::new(AtomicBool::new(false))),
         );
         let runtime = runtime();
         runtime.block_on(bounded_launch_controls(async {
@@ -4440,7 +4609,11 @@ fn dispatcher_context_commands_reject_attachments_and_handoff_exports_before_mut
         let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
         served.unwrap();
     }));
-    assert!(provider.finish(1)[0].1["messages"].to_string().contains("/shake is quoted document content"));
+    assert!(
+        provider.finish(1)[0].1["messages"]
+            .to_string()
+            .contains("/shake is quoted document content")
+    );
 }
 
 #[test]
@@ -4455,7 +4628,12 @@ fn context_command_failed_save_never_claims_completion_or_reenters_the_provider(
         let original_path = saved.path.clone().unwrap();
         let original_bytes = std::fs::read(&original_path).unwrap();
         let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
-        options.config.compaction.as_mut().unwrap().keep_recent_tokens = Some(1);
+        options
+            .config
+            .compaction
+            .as_mut()
+            .unwrap()
+            .keep_recent_tokens = Some(1);
         options.launch.no_tools = true;
         options.launch.no_mcp = true;
         options.launch.no_context_files = true;
@@ -4467,24 +4645,60 @@ fn context_command_failed_save_never_claims_completion_or_reenters_the_provider(
         let blocked = root.path().join("directory-not-session.jsonl");
         std::fs::create_dir(&blocked).unwrap();
         stored.try_lock().unwrap().path = Some(blocked);
-        let command = commands::context_from_prompt(&[json!({"type": "text", "text": "/shake"})]).unwrap();
+        let command =
+            commands::context_from_prompt(&[json!({"type": "text", "text": "/shake"})]).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(32);
         let (_, signal) = AbortHandle::new();
         let reason = Box::pin(run_prompt(
-            Arc::clone(&state), AcpPrompt::text("/shake"), command, signal,
-            AcpOutput::new(tx), id.clone(), AgentCx::for_current_or_request(),
-        )).await;
+            Arc::clone(&state),
+            AcpPrompt::text("/shake"),
+            command,
+            signal,
+            AcpOutput::new(tx),
+            id.clone(),
+            AgentCx::for_current_or_request(),
+        ))
+        .await;
         assert_eq!(reason, ACP_STOP_REASON_ERROR);
-        let notices = rx.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap()).collect::<Vec<_>>();
-        assert!(notices.iter().any(|frame| frame["params"]["update"]["content"]["text"].as_str().is_some_and(|text| text.contains("Session persistence failed"))));
-        assert!(!notices.iter().any(|frame| frame["params"]["update"]["content"]["text"].as_str().is_some_and(|text| text.contains("Older tool output dropped;"))));
-        assert_eq!(serde_json::to_value(&stored.try_lock().unwrap().entries).unwrap(), serde_json::to_value(&original).unwrap(), "failed installation leaves the original history live");
+        let notices = rx
+            .try_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(notices.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Session persistence failed"))
+        }));
+        assert!(!notices.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Older tool output dropped;"))
+        }));
+        assert_eq!(
+            serde_json::to_value(&stored.try_lock().unwrap().entries).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+            "failed installation leaves the original history live"
+        );
         assert_eq!(std::fs::read(original_path).unwrap(), original_bytes);
-        assert!(state.try_lock().unwrap().agent_session.as_ref().unwrap().session().ensure_provider_reentry_allowed().is_err());
+        assert!(
+            state
+                .try_lock()
+                .unwrap()
+                .agent_session
+                .as_ref()
+                .unwrap()
+                .session()
+                .ensure_provider_reentry_allowed()
+                .is_err()
+        );
         let (_, signal) = AbortHandle::new();
         let (later, notices) = prompt(&state, &id, text(), signal).await;
         assert_eq!(later, ACP_STOP_REASON_ERROR);
-        assert!(notices.iter().any(|frame| frame["params"]["update"]["content"]["text"].as_str().is_some_and(|text| text.contains("Session persistence failed"))));
+        assert!(notices.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Session persistence failed"))
+        }));
     }));
     provider.finish(0);
 }

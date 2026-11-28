@@ -1401,9 +1401,10 @@ fn run(
         actors: Some(FuturesUnordered::new()),
         settled: false,
     };
-    crate::agent_hub::with_registry(hub, async move {
-        controller.execute(children, &privacy).await
-    })
+    crate::agent_hub::with_registry(
+        hub,
+        async move { controller.execute(children, &privacy).await },
+    )
 }
 
 impl PoolRun {
@@ -1518,7 +1519,8 @@ impl Drop for PoolRun {
             return;
         }
         let hub = Arc::clone(
-            &self.pool
+            &self
+                .pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .hub,

@@ -631,7 +631,8 @@ impl ChildRunner {
         };
         attempt.result.hub_id = Some(hub_entry.id.clone());
         if self.foreground && !correcting {
-            let hold = self.hub
+            let hold = self
+                .hub
                 .lock()
                 .map_err(|_| {
                     crate::error::Error::tool("subagent", "PI_SUBAGENT_HUB: registry is poisoned")

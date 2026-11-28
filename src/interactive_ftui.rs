@@ -10621,16 +10621,17 @@ async fn run_tan_command(
         .with_cost_budget(cost_budget);
     // ubs:ignore Sender clone per background job — the task must own its sender
     let tx = agent_tx.clone();
-    runtime_handle.spawn(crate::agent_hub::with_registry(Arc::clone(&hub), async move {
-        let message = match tool.run_background_tan(&work).await {
-            // Two deliveries, exactly as the classic stack does it
-            // (`completed_tan_event`): the summary is queued through the
-            // background-jobs seam for the parent AGENT to pick up at its next
-            // idle turn boundary, and the card is what the USER sees. The
-            // agent half needs nothing from this stack — `Agent` drains
-            // completion notices itself, so it already worked here.
-            Ok(completion) => {
-                crate::jobs::push_completion_notice_in_hub(
+    runtime_handle.spawn(crate::agent_hub::with_registry(
+        Arc::clone(&hub),
+        async move {
+            let message = match tool.run_background_tan(&work).await {
+                // Two deliveries, exactly as the classic stack does it
+                // (`completed_tan_event`): the summary is queued through the
+                // background-jobs seam for the parent AGENT to pick up at its next
+                // idle turn boundary, and the card is what the USER sees. The
+                // agent half needs nothing from this stack — `Agent` drains
+                // completion notices itself, so it already worked here.
+                Ok(completion) => crate::jobs::push_completion_notice_in_hub(
                     &owner_session_id,
                     completion.follow_up_text(),
                     &hub,
@@ -10638,15 +10639,15 @@ async fn run_tan_command(
                 .map_or_else(
                     |err| format!("(/tan failed to queue follow-up)\n{err}"),
                     |()| completion.card_text(),
-                )
-            }
-            Err(err) => format!("(/tan failed)\n{err}"),
-        };
-        let _ = tx.send(PiMsg::SessionSystemNote {
-            owner_session_id,
-            message,
-        });
-    }));
+                ),
+                Err(err) => format!("(/tan failed)\n{err}"),
+            };
+            let _ = tx.send(PiMsg::SessionSystemNote {
+                owner_session_id,
+                message,
+            });
+        },
+    ));
 }
 
 /// Run one prompt as a controlled turn (`session_control`): its control lane

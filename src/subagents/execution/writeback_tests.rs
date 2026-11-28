@@ -429,7 +429,9 @@ fn scope_retirement_rejects_queued_writeback_before_reporting_native_cleanup_don
     let hub = scope.agent_hub_for_session("retiring-writeback").unwrap();
     runner.hub = Arc::clone(&hub);
     let agents = BTreeMap::from([("tan".to_string(), super::super::tan_agent_definition())]);
-    let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
     runtime.block_on(crate::agent_hub::with_registry(Arc::clone(&hub), async {
         let owner = AgentCx::for_request();
         let pending = owner
@@ -450,12 +452,18 @@ fn scope_retirement_rejects_queued_writeback_before_reporting_native_cleanup_don
         let mut finishing = Box::pin(pending.finish(None));
         assert!(futures::poll!(&mut finishing).is_pending());
         let mut shutdown = Box::pin(scope.begin_shutdown().unwrap().finish());
-        assert!(futures::poll!(&mut shutdown).is_pending(), "reaped process still retains its worktree disposition lease");
+        assert!(
+            futures::poll!(&mut shutdown).is_pending(),
+            "reaped process still retains its worktree disposition lease"
+        );
         let result = finishing.await;
         shutdown.await.unwrap();
         // Both complete while the unrelated writer still holds the lane.
         held.release();
-        assert!(owner.checkpoint().is_ok(), "scope retirement does not cancel an unrelated request context");
+        assert!(
+            owner.checkpoint().is_ok(),
+            "scope retirement does not cancel an unrelated request context"
+        );
         assert!(matches!(result.status, SubagentStatus::Cancelled));
         assert!(result.is_error);
         assert!(!hub.lock().unwrap().native_cleanup_pending());
@@ -464,8 +472,14 @@ fn scope_retirement_rejects_queued_writeback_before_reporting_native_cleanup_don
         assert_eq!(isolation.apply_mode, "keep");
         assert!(isolation.patch.contains("child edit"));
         assert_eq!(PathBuf::from(isolation.worktree_path), worktree);
-        assert_eq!(fs::read(runner.cwd.join("tracked.txt")).unwrap(), b"original\n");
-        assert_eq!(fs::read(worktree.join("tracked.txt")).unwrap(), b"child edit\n");
+        assert_eq!(
+            fs::read(runner.cwd.join("tracked.txt")).unwrap(),
+            b"original\n"
+        );
+        assert_eq!(
+            fs::read(worktree.join("tracked.txt")).unwrap(),
+            b"child edit\n"
+        );
     }));
 }
 

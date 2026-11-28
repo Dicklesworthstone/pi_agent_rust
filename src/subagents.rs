@@ -329,7 +329,10 @@ impl SubagentTool {
             .map(|deadline| self.cap_deadline(deadline))
     }
 
-    async fn resolve_invocation_hub(&self, deadline: Deadline) -> Result<crate::agent_hub::SharedHub> {
+    async fn resolve_invocation_hub(
+        &self,
+        deadline: Deadline,
+    ) -> Result<crate::agent_hub::SharedHub> {
         if !self.hub_session_bound {
             return Ok(crate::agent_hub::current_registry());
         }
@@ -342,7 +345,10 @@ impl SubagentTool {
         self.job_session_scope.agent_hub_for_session(&session)
     }
 
-    async fn prepare_invocation(&self, input: &Value) -> Result<(Self, crate::agent_hub::SharedHub)> {
+    async fn prepare_invocation(
+        &self,
+        input: &Value,
+    ) -> Result<(Self, crate::agent_hub::SharedHub)> {
         // Direct SDK calls also reject explicit null/string limits before
         // waiting for ownership or starting native work.
         if input
@@ -354,7 +360,8 @@ impl SubagentTool {
                 "PI_SUBAGENT_INVALID_TIMEOUT: timeoutSeconds must be an integer from 1 to 86400",
             ));
         }
-        let deadline = self.request_deadline(input.get("timeoutSeconds").and_then(Value::as_u64))?;
+        let deadline =
+            self.request_deadline(input.get("timeoutSeconds").and_then(Value::as_u64))?;
         let hub = self.resolve_invocation_hub(deadline).await?;
         let mut invocation = self.clone();
         invocation.invocation_deadline = Some(deadline);

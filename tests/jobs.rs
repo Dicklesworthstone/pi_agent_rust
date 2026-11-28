@@ -780,13 +780,12 @@ fn scope_shutdown_cancels_and_settles_forced_foreground_bash() {
         std::fs::create_dir(&root).expect("command workspace");
         let saved_id = format!("direct-close-{mode}-{}", uuid::Uuid::new_v4().simple());
         let scope = pi::jobs::JobSessionScope::fixed(saved_id.clone());
-        let mut tool = pi::tools::BashTool::new(&root).with_mediation(Some(
-            pi::config::BashSettings {
+        let mut tool =
+            pi::tools::BashTool::new(&root).with_mediation(Some(pi::config::BashSettings {
                 pty: Some(pty.to_string()),
                 persistent: Some(persistent),
                 ..Default::default()
-            },
-        ));
+            }));
         tool.bind_job_session_scope(scope.clone());
         let owner = pi::agent_cx::AgentCx::for_request();
         let retired = Arc::new(Mutex::new(None));
@@ -873,7 +872,10 @@ fn scope_shutdown_cancels_and_settles_forced_foreground_bash() {
         };
         // finish also waits for the pipe supervisor's asynchronous reaper;
         // the parent must already have been waited, with no grace poll here.
-        assert!(!kill_zero(parent_pid), "{mode}: finish preceded parent reap");
+        assert!(
+            !kill_zero(parent_pid),
+            "{mode}: finish preceded parent reap"
+        );
         let started = std::time::Instant::now();
         while child_is_running(child_pid) && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(25));
@@ -882,7 +884,11 @@ fn scope_shutdown_cancels_and_settles_forced_foreground_bash() {
             !child_is_running(child_pid),
             "{mode}: child survived cancellation"
         );
-        assert!(pi::jobs::list(&saved_id).expect("no managed job").is_empty());
+        assert!(
+            pi::jobs::list(&saved_id)
+                .expect("no managed job")
+                .is_empty()
+        );
 
         let error = block_on_local(tool.execute(
             "retained-closed-tool",
@@ -890,7 +896,10 @@ fn scope_shutdown_cancels_and_settles_forced_foreground_bash() {
             None,
         ))
         .expect_err("retained tool must refuse a new foreground process");
-        assert!(error.to_string().contains("PI_JOBS_SCOPE_CLOSED"), "{error}");
+        assert!(
+            error.to_string().contains("PI_JOBS_SCOPE_CLOSED"),
+            "{error}"
+        );
         assert!(!root.join("restarted").exists());
 
         // Loading the same saved session into another live scope remains
@@ -923,13 +932,12 @@ fn scope_shutdown_preserves_a_foreground_peer_using_the_same_caller_context() {
     let first_scope = pi::jobs::JobSessionScope::fixed(saved_id.clone());
     let second_scope = pi::jobs::JobSessionScope::fixed(saved_id);
     let make_tool = |scope| {
-        let mut tool = pi::tools::BashTool::new(&root).with_mediation(Some(
-            pi::config::BashSettings {
+        let mut tool =
+            pi::tools::BashTool::new(&root).with_mediation(Some(pi::config::BashSettings {
                 pty: Some("off".to_string()),
                 persistent: Some(false),
                 ..Default::default()
-            },
-        ));
+            }));
         tool.bind_job_session_scope(scope);
         tool
     };
@@ -1018,13 +1026,12 @@ fn dropping_a_direct_bash_future_keeps_scope_cleanup_owned_until_reap() {
             "direct-drop-{pty}-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut tool = pi::tools::BashTool::new(&root).with_mediation(Some(
-            pi::config::BashSettings {
+        let mut tool =
+            pi::tools::BashTool::new(&root).with_mediation(Some(pi::config::BashSettings {
                 pty: Some(pty.to_string()),
                 persistent: Some(false),
                 ..Default::default()
-            },
-        ));
+            }));
         tool.bind_job_session_scope(scope.clone());
         let ready = Arc::new(AtomicBool::new(false));
         let update_ready = Arc::clone(&ready);

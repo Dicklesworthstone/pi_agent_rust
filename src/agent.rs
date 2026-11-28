@@ -5354,7 +5354,10 @@ impl Agent {
         if self.message_queue.has_job_follow_up() {
             return;
         }
-        let Ok(hub) = self.job_session_scope.agent_hub_for_session(&owner_session_id) else {
+        let Ok(hub) = self
+            .job_session_scope
+            .agent_hub_for_session(&owner_session_id)
+        else {
             return;
         };
         for (hub_registry, notice) in
@@ -7684,14 +7687,15 @@ impl Agent {
         let tool_args = progress_vault.as_ref().map_or_else(
             || event_call.arguments.clone(),
             |vault| {
-                crate::secrets::mask_known_json(&event_call.arguments, vault)
-                    .unwrap_or_else(|error| {
+                crate::secrets::mask_known_json(&event_call.arguments, vault).unwrap_or_else(
+                    |error| {
                         json!({
                             "schema": crate::secrets::SECRETS_SCHEMA,
                             "argumentsOmitted": true,
                             "reason": error.to_string(),
                         })
-                    })
+                    },
+                )
             },
         );
         Box::new(move |update: ToolUpdate| {
@@ -11689,7 +11693,11 @@ mod extensions_integration_tests {
                     assert_eq!(details["schema"], TOOL_CANCELLATION_SCHEMA_V1);
                     assert_eq!(
                         details["reason"],
-                        if cancel_owner { "owner_cancellation" } else { "abort_signal" }
+                        if cancel_owner {
+                            "owner_cancellation"
+                        } else {
+                            "abort_signal"
+                        }
                     );
                 }
             }
@@ -12379,7 +12387,10 @@ mod extensions_integration_tests {
             input: Value,
             on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
         ) -> Result<ToolOutput> {
-            self.observed.lock().expect("invocations").push(input.clone());
+            self.observed
+                .lock()
+                .expect("invocations")
+                .push(input.clone());
             let token = input.get("token").and_then(Value::as_str).unwrap_or("");
             let mut text = format!("progress:{token}");
             let mut details = Some(json!({
@@ -12476,7 +12487,12 @@ mod extensions_integration_tests {
                         let arguments = json!({ "token": visible, "fail": fail });
                         let call = ToolCall {
                             id: format!("progress-{}", root.path().display()),
-                            name: if via_dispatcher { "xdev" } else { "progress_artifact" }.into(),
+                            name: if via_dispatcher {
+                                "xdev"
+                            } else {
+                                "progress_artifact"
+                            }
+                            .into(),
                             arguments: if via_dispatcher {
                                 json!({
                                     "action": "run",
@@ -12526,7 +12542,10 @@ mod extensions_integration_tests {
                         let (id, name, args, partial) = &updates[0];
                         assert_eq!(id, &call.id);
                         assert_eq!(name, &call.name);
-                        assert_eq!(args, &call.arguments, "restored secrets must not enter events");
+                        assert_eq!(
+                            args, &call.arguments,
+                            "restored secrets must not enter events"
+                        );
                         assert!(nested_parallel_output_text(partial).contains(&visible));
                         let details = partial.details.as_ref().expect("progress details");
                         let payload = if via_dispatcher {
@@ -12637,8 +12656,7 @@ mod extensions_integration_tests {
             let root = tempfile::tempdir().expect("workspace");
             let target_calls = Arc::new(StdMutex::new(Vec::new()));
             let custom_calls = Arc::new(StdMutex::new(Vec::new()));
-            let mut registry =
-                streaming_discovery_registry(root.path(), Arc::clone(&target_calls));
+            let mut registry = streaming_discovery_registry(root.path(), Arc::clone(&target_calls));
             assert!(registry.has_generated_dispatcher());
             registry.push(Box::new(StreamingArtifactTool {
                 name: "xdev",
@@ -28091,7 +28109,8 @@ impl AgentSession {
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission_gate();
         let _session_action = session_actions.acquire(cx.cx()).await?;
-        self.restore_retry_tail_outcome(&cx, false, &authority).await
+        self.restore_retry_tail_outcome(&cx, false, &authority)
+            .await
     }
 
     async fn dispatch_input_event(

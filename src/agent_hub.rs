@@ -27,9 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 pub mod ipc;
-mod wait;
 #[cfg(test)]
 mod session_tests;
+mod wait;
 
 pub(crate) use wait::{DependencyHold, ResultDependencies, ResultDependency};
 pub use wait::{InboxWaitResult, InboxWaitStatus, PendingReply, wait_for_replies};
@@ -343,7 +343,9 @@ impl AgentHubRegistry {
     }
 
     pub(crate) fn scope_is_closed(&self) -> bool {
-        self.job_scope.as_ref().is_some_and(|scope| scope.is_closed())
+        self.job_scope
+            .as_ref()
+            .is_some_and(|scope| scope.is_closed())
     }
 
     /// Revoke every unfinished child while its native execution lease keeps
@@ -1616,7 +1618,10 @@ mod tests {
         hub.mark_running(&active.id, 456);
         assert_eq!(hub.control_pid(&active.id), Some(123));
         hub.mark_process_reaped(&active.id);
-        assert!(hub.native_cleanup_pending(), "unapplied result lease still owns cleanup");
+        assert!(
+            hub.native_cleanup_pending(),
+            "unapplied result lease still owns cleanup"
+        );
         hub.finish_native_execution(&active.id);
         assert!(!hub.native_cleanup_pending());
     }

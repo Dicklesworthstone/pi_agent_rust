@@ -1090,7 +1090,7 @@ pub(super) fn set_system_clipboard_text(text: &str) -> std::io::Result<()> {
 
 /// Native full builds use arboard directly. WSL and native Windows TUI builds
 /// without the optional image backend can read images via Windows PowerShell.
-pub(crate) fn windows_clipboard_images_use_powershell() -> bool {
+pub fn windows_clipboard_images_use_powershell() -> bool {
     if cfg!(windows) {
         return !cfg!(all(feature = "clipboard", feature = "image-resize"));
     }
@@ -6451,8 +6451,7 @@ mod tests {
             .job_session_scope()
             .agent_hub_for_session(&origin_session_id)
             .expect("origin hub");
-        let event =
-            PiApp::completed_tan_event(origin_session_id.clone(), &completion, &origin_hub);
+        let event = PiApp::completed_tan_event(origin_session_id.clone(), &completion, &origin_hub);
         assert!(matches!(
             &event,
             PiMsg::SessionSystemNote {
@@ -6504,10 +6503,9 @@ mod tests {
                 .is_empty(),
             "another live handle of the saved session must not consume this follow-up"
         );
-        let origin_notices =
-            runtime().block_on(pi::agent_hub::with_registry(origin_hub, async {
-                pi::jobs::take_completion_notices(&origin_session_id)
-            }));
+        let origin_notices = runtime().block_on(pi::agent_hub::with_registry(origin_hub, async {
+            pi::jobs::take_completion_notices(&origin_session_id)
+        }));
         assert_eq!(
             origin_notices.len(),
             1,

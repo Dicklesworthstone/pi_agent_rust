@@ -107,7 +107,11 @@ pub fn admit_owned_task(owner_session_id: &str) -> Result<TaskAdmission> {
             "PI_HUB_SESSION_CHANGED: native task owner differs from the captured parent session",
         ));
     }
-    let admission = TaskAdmission(capture_session_spawn_generation(owner_session_id)?, None, hub);
+    let admission = TaskAdmission(
+        capture_session_spawn_generation(owner_session_id)?,
+        None,
+        hub,
+    );
     #[cfg(test)]
     super::invoke_after_initial_owner_check_hook(owner_session_id);
     Ok(admission)
@@ -1212,7 +1216,12 @@ mod tests {
         assert!(super::super::list(&session).unwrap().is_empty());
         assert!(!super::super::has_pending_work(&session).unwrap());
         assert!(admit_owned_task(&session).is_err());
-        assert!(hub.lock().unwrap().register("late", "must not start").is_err());
+        assert!(
+            hub.lock()
+                .unwrap()
+                .register("late", "must not start")
+                .is_err()
+        );
         futures::executor::block_on(scope.begin_shutdown().unwrap().finish()).unwrap();
     }
 

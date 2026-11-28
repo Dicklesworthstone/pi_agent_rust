@@ -322,7 +322,8 @@ struct FinishGuard(Shared);
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         let hub = Arc::clone(
-            &self.0
+            &self
+                .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .hub,

@@ -491,12 +491,23 @@ fn failed_native_rewind_preserves_the_approved_branch_and_prompt() {
         };
         assert!(result.unwrap_err().is_session_persistence());
         assert_eq!(store.try_lock().unwrap().leaf_id(), Some(source.as_str()));
-        assert_eq!(handle.session().agent.plan_state().mode(), PlanMode::Approved);
         assert_eq!(
-            handle.session().agent.plan_state().approved_plan().as_deref(),
+            handle.session().agent.plan_state().mode(),
+            PlanMode::Approved
+        );
+        assert_eq!(
+            handle
+                .session()
+                .agent
+                .plan_state()
+                .approved_plan()
+                .as_deref(),
             Some(review.text()),
         );
-        assert_eq!(handle.session().agent.system_prompt(), Some(prompt.as_str()));
+        assert_eq!(
+            handle.session().agent.system_prompt(),
+            Some(prompt.as_str())
+        );
         assert!(handle.session().ensure_provider_reentry_allowed().is_err());
     }
 }

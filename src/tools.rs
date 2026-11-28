@@ -7466,7 +7466,12 @@ async fn resolve_bound_tool_hub(
     scope: Option<&crate::jobs::JobSessionScope>,
     owner: &AgentCx,
 ) -> Result<crate::agent_hub::SharedHub> {
-    let cancelled = || Error::tool(tool_name, "Command cancelled while resolving session authority");
+    let cancelled = || {
+        Error::tool(
+            tool_name,
+            "Command cancelled while resolving session authority",
+        )
+    };
     owner.checkpoint().map_err(|_| cancelled())?;
     let Some(scope) = scope else {
         return Ok(crate::agent_hub::current_registry());
@@ -11272,10 +11277,9 @@ impl Tool for JobsTool {
                     Ok(serde_json::to_value(&snapshot)?)
                 }
                 "cancel" => {
-                    let job_id = input
-                        .job_id
-                        .as_deref()
-                        .ok_or_else(|| Error::validation("jobs cancel requires jobId".to_string()))?;
+                    let job_id = input.job_id.as_deref().ok_or_else(|| {
+                        Error::validation("jobs cancel requires jobId".to_string())
+                    })?;
                     let snapshot = crate::jobs::cancel_async(&owner_session_id, job_id).await?;
                     Ok(serde_json::to_value(&snapshot)?)
                 }
@@ -18351,9 +18355,7 @@ impl ProcessGuard {
             .map_or(Ok(None), std::process::Child::try_wait)?;
         if status.is_some()
             && self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-            && (cfg!(windows)
-                || self.shell_process.is_some()
-                || self.scope_invocation.is_some())
+            && (cfg!(windows) || self.shell_process.is_some() || self.scope_invocation.is_some())
             && let Some(child) = &self.child
         {
             // Descendants can retain stdout after their root exits. Close the
@@ -18441,9 +18443,7 @@ impl ProcessGuard {
         // the child handle and its registered Windows Job available.
         let status = child.wait()?;
         if self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-            && (cfg!(windows)
-                || self.shell_process.is_some()
-                || self.scope_invocation.is_some())
+            && (cfg!(windows) || self.shell_process.is_some() || self.scope_invocation.is_some())
         {
             terminate_reaped_child_discipline(child.id());
             self.cleanup_mode = ProcessCleanupMode::ChildOnly;
@@ -26284,11 +26284,7 @@ mod tests {
             let tool = GrepTool::new(temp.path());
             let path = format!("agent://{}/findings/0/path", accepted.id);
             let read = ReadTool::new(temp.path())
-                .execute(
-                    "standalone-result",
-                    serde_json::json!({"path":path}),
-                    None,
-                )
+                .execute("standalone-result", serde_json::json!({"path":path}), None)
                 .await
                 .unwrap();
             assert!(get_text(&read.content).contains("src/needle.rs"));
@@ -26466,7 +26462,8 @@ mod tests {
                 .unwrap()
                 .set_dir_for_tests(root.path().join("second"));
             let original = publish_direct_agent_resource(&first, "shared", "original needle");
-            let replacement = publish_direct_agent_resource(&second, "shared", "replacement needle");
+            let replacement =
+                publish_direct_agent_resource(&second, "shared", "replacement needle");
             assert_eq!(original.id, replacement.id);
             let calls = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&calls);
@@ -26474,8 +26471,12 @@ mod tests {
                 let first = observed.fetch_add(1, Ordering::SeqCst) == 0;
                 Box::pin(async move {
                     Some(
-                        if first { "first-session" } else { "second-session" }
-                            .to_string(),
+                        if first {
+                            "first-session"
+                        } else {
+                            "second-session"
+                        }
+                        .to_string(),
                     )
                 })
             }));
@@ -26526,7 +26527,9 @@ mod tests {
                 match name {
                     "read" => serde_json::json!({"path":path}),
                     "grep" => serde_json::json!({"pattern":"needle", "path":path}),
-                    "bash" => serde_json::json!({"command":"printf forbidden > started", "background":true}),
+                    "bash" => {
+                        serde_json::json!({"command":"printf forbidden > started", "background":true})
+                    }
                     _ => unreachable!("fixture tool"),
                 }
             };
@@ -26556,14 +26559,22 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(query_error.to_string().contains("PI_JOBS_SESSION_UNAVAILABLE"));
+            assert!(
+                query_error
+                    .to_string()
+                    .contains("PI_JOBS_SESSION_UNAVAILABLE")
+            );
             let bash_error = registry
                 .get("bash")
                 .unwrap()
                 .execute("unavailable-shell", request("bash"), None)
                 .await
                 .unwrap_err();
-            assert!(bash_error.to_string().contains("PI_JOBS_SESSION_UNAVAILABLE"));
+            assert!(
+                bash_error
+                    .to_string()
+                    .contains("PI_JOBS_SESSION_UNAVAILABLE")
+            );
 
             for name in ["read", "grep", "bash"] {
                 scope.bind(Arc::new(|| Box::pin(futures::future::pending())));
@@ -26671,11 +26682,8 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","stopReason":
         asupersync::test_utils::run_test(|| async {
             let root = tempfile::tempdir().unwrap();
             let owner = format!("direct-shell-{}", uuid::Uuid::new_v4());
-            let mut registry = direct_agent_resource_registry(
-                root.path(),
-                &owner,
-                &root.path().join("hub"),
-            );
+            let mut registry =
+                direct_agent_resource_registry(root.path(), &owner, &root.path().join("hub"));
             registry.push(Box::new(BashTool::with_artifact_root(
                 root.path(),
                 root.path(),

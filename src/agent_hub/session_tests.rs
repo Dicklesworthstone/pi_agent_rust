@@ -1,6 +1,8 @@
 //! Isolation at live session, invocation and native tool boundaries.
 
-use super::{AgentHubRegistry, ChildStatus, SharedHub, current_registry, enter_registry, with_registry};
+use super::{
+    AgentHubRegistry, ChildStatus, SharedHub, current_registry, enter_registry, with_registry,
+};
 use crate::jobs::JobSessionScope;
 use crate::tools::{HubTool, Tool};
 use serde_json::{Value, json};
@@ -45,7 +47,8 @@ impl Future for PollProbe {
 impl Drop for PollProbe {
     fn drop(&mut self) {
         assert_current(&self.hub);
-        self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -127,7 +130,10 @@ fn same_saved_session_isolated_by_live_scope_and_clones_retain_authority() {
     let first = JobSessionScope::fixed("saved-session");
     let second = JobSessionScope::fixed("saved-session");
     let first_hub = first.agent_hub_for_session("saved-session").unwrap();
-    let clone_hub = first.clone().agent_hub_for_session("saved-session").unwrap();
+    let clone_hub = first
+        .clone()
+        .agent_hub_for_session("saved-session")
+        .unwrap();
     let second_hub = second.agent_hub_for_session("saved-session").unwrap();
     let switched_hub = first.agent_hub_for_session("other-session").unwrap();
     assert!(Arc::ptr_eq(&first_hub, &clone_hub));
@@ -137,10 +143,18 @@ fn same_saved_session_isolated_by_live_scope_and_clones_retain_authority() {
 
     let retained = Arc::clone(&first_hub);
     futures::executor::block_on(with_registry(Arc::clone(&first_hub), async {
-        first.bind(Arc::new(|| Box::pin(async { Some("other-session".to_string()) })));
+        first.bind(Arc::new(|| {
+            Box::pin(async { Some("other-session".to_string()) })
+        }));
         assert_eq!(first.session_id().await.unwrap(), "other-session");
-        assert_eq!(first.invocation_session_id().await.unwrap(), "saved-session");
-        assert!(Arc::ptr_eq(&retained, &first.invocation_agent_hub().await.unwrap()));
+        assert_eq!(
+            first.invocation_session_id().await.unwrap(),
+            "saved-session"
+        );
+        assert!(Arc::ptr_eq(
+            &retained,
+            &first.invocation_agent_hub().await.unwrap()
+        ));
     }));
     assert!(Arc::ptr_eq(
         &switched_hub,
@@ -162,21 +176,33 @@ fn bound_hub_tools_isolate_roster_controls_transcripts_and_parent_inboxes() {
     let (first_id, foreign_id) = {
         let mut hub = first.lock().unwrap();
         let shared = hub.register("scout", "first private assignment").unwrap();
-        let foreign = hub.register("first-only", "foreign private assignment").unwrap();
-        hub.append_transcript(&shared.id, r#"{"type":"text","text":"first private transcript"}"#);
+        let foreign = hub
+            .register("first-only", "foreign private assignment")
+            .unwrap();
+        hub.append_transcript(
+            &shared.id,
+            r#"{"type":"text","text":"first private transcript"}"#,
+        );
         for index in 0..=super::MAX_QUEUE_PER_CHILD {
-            hub.bus_send("parent", &shared.id, &format!("first reply {index}")).unwrap();
+            hub.bus_send("parent", &shared.id, &format!("first reply {index}"))
+                .unwrap();
         }
         (shared.id, foreign.id)
     };
     let second_id = {
         let mut hub = second.lock().unwrap();
         let shared = hub.register("scout", "second private assignment").unwrap();
-        hub.append_transcript(&shared.id, r#"{"type":"text","text":"second private transcript"}"#);
+        hub.append_transcript(
+            &shared.id,
+            r#"{"type":"text","text":"second private transcript"}"#,
+        );
         hub.bus_send("parent", &shared.id, "second reply").unwrap();
         shared.id
     };
-    assert_eq!(first_id, second_id, "display ids may collide across parents");
+    assert_eq!(
+        first_id, second_id,
+        "display ids may collide across parents"
+    );
     let mut first_tool = HubTool::new(temp.path());
     first_tool.bind_job_session_scope(first_scope);
     let mut second_tool = HubTool::new(temp.path());
@@ -201,23 +227,67 @@ fn bound_hub_tools_isolate_roster_controls_transcripts_and_parent_inboxes() {
         );
         assert!(output.is_error, "foreign {action} must fail");
     }
-    assert_eq!(first.lock().unwrap().get(&foreign_id).unwrap().status, ChildStatus::Starting);
-    assert!(first.lock().unwrap().inbox(&foreign_id).is_empty());
-    let inbox = call(&second_tool, json!({"op":"agent","action":"inbox","name":"parent"}));
-    assert_eq!(inbox.details.as_ref().unwrap()["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(inbox.details.as_ref().unwrap()["messages"][0]["body"], "second reply");
     assert_eq!(
-        call(&second_tool, json!({"op":"agent","action":"inbox","name":"parent"})).details,
+        first.lock().unwrap().get(&foreign_id).unwrap().status,
+        ChildStatus::Starting
+    );
+    assert!(first.lock().unwrap().inbox(&foreign_id).is_empty());
+    let inbox = call(
+        &second_tool,
+        json!({"op":"agent","action":"inbox","name":"parent"}),
+    );
+    assert_eq!(
+        inbox.details.as_ref().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        inbox.details.as_ref().unwrap()["messages"][0]["body"],
+        "second reply"
+    );
+    assert_eq!(
+        call(
+            &second_tool,
+            json!({"op":"agent","action":"inbox","name":"parent"})
+        )
+        .details,
         inbox.details,
         "observing an inbox must not consume it",
     );
-    assert!(first.lock().unwrap().wait_snapshot("parent", None, 0).unwrap().dropped_through_cursor > 0);
-    assert_eq!(second.lock().unwrap().wait_snapshot("parent", None, 0).unwrap().dropped_through_cursor, 0);
+    assert!(
+        first
+            .lock()
+            .unwrap()
+            .wait_snapshot("parent", None, 0)
+            .unwrap()
+            .dropped_through_cursor
+            > 0
+    );
+    assert_eq!(
+        second
+            .lock()
+            .unwrap()
+            .wait_snapshot("parent", None, 0)
+            .unwrap()
+            .dropped_through_cursor,
+        0
+    );
 
-    let killed = call(&first_tool, json!({"op":"agent","action":"kill","name":first_id}));
+    let killed = call(
+        &first_tool,
+        json!({"op":"agent","action":"kill","name":first_id}),
+    );
     assert!(!killed.is_error);
-    assert_eq!(first.lock().unwrap().get(&first_id).unwrap().status, ChildStatus::Killed);
-    assert_eq!(second.lock().unwrap().get(&second_id).unwrap().status, ChildStatus::Starting);
+    assert_eq!(
+        first.lock().unwrap().get(&first_id).unwrap().status,
+        ChildStatus::Killed
+    );
+    assert_eq!(
+        second.lock().unwrap().get(&second_id).unwrap().status,
+        ChildStatus::Starting
+    );
 }
 
 #[cfg(unix)]
@@ -256,24 +326,27 @@ printf '{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop",
         success,
     );
     first_tool.bind_job_session_scope(first_scope.clone());
-    let mut second_tool = crate::subagents::SubagentTool::with_paths(
-        temp.path().to_path_buf(),
-        global,
-        failure,
-    );
+    let mut second_tool =
+        crate::subagents::SubagentTool::with_paths(temp.path().to_path_buf(), global, failure);
     second_tool.bind_job_session_scope(second_scope.clone());
-    let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
-    let completed = runtime.block_on(first_tool.execute(
-        "first-native",
-        json!({"agent":"scout","task":"first native task"}),
-        None,
-    )).unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let completed = runtime
+        .block_on(first_tool.execute(
+            "first-native",
+            json!({"agent":"scout","task":"first native task"}),
+            None,
+        ))
+        .unwrap();
     assert!(!completed.is_error);
-    let failed = runtime.block_on(second_tool.execute(
-        "second-native",
-        json!({"agent":"scout","task":"second native task"}),
-        None,
-    )).unwrap();
+    let failed = runtime
+        .block_on(second_tool.execute(
+            "second-native",
+            json!({"agent":"scout","task":"second native task"}),
+            None,
+        ))
+        .unwrap();
     assert!(failed.is_error);
     let first_entry = first.lock().unwrap().roster().pop().unwrap();
     let second_entry = second.lock().unwrap().roster().pop().unwrap();
@@ -284,17 +357,26 @@ printf '{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop",
 
     let mut hub_tool = HubTool::new(temp.path());
     hub_tool.bind_job_session_scope(first_scope);
-    let revived = runtime.block_on(hub_tool.execute(
-        "revive-native",
-        json!({"op":"agent","action":"revive","name":first_entry.id}),
-        None,
-    )).unwrap();
+    let revived = runtime
+        .block_on(hub_tool.execute(
+            "revive-native",
+            json!({"op":"agent","action":"revive","name":first_entry.id}),
+            None,
+        ))
+        .unwrap();
     assert!(!revived.is_error);
     let roster = first.lock().unwrap().roster();
     assert_eq!(roster.len(), 2);
-    assert!(roster.iter().any(|entry| entry.revived_from.as_deref() == Some(first_entry.id.as_str())));
+    assert!(
+        roster
+            .iter()
+            .any(|entry| entry.revived_from.as_deref() == Some(first_entry.id.as_str()))
+    );
     assert_eq!(second.lock().unwrap().roster().len(), 1);
-    assert_eq!(second.lock().unwrap().get(&second_entry.id).unwrap().status, ChildStatus::Failed);
+    assert_eq!(
+        second.lock().unwrap().get(&second_entry.id).unwrap().status,
+        ChildStatus::Failed
+    );
 
     let tan = runtime
         .block_on(first_tool.run_background_tan("bound SDK tangential work"))

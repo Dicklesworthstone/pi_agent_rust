@@ -1536,9 +1536,8 @@ fn direct_bound_eval_jobs_belong_to_the_same_live_scope_in_both_kernel_modes() -
     for mode in ["session", "per_call"] {
         let harness = Harness::new(&["owned completion"], false)?;
         let mut foreign_jobs = JobsTool::new();
-        foreign_jobs.bind_job_session_scope(crate::jobs::JobSessionScope::fixed(
-            &harness.host.owner,
-        ));
+        foreign_jobs
+            .bind_job_session_scope(crate::jobs::JobSessionScope::fixed(&harness.host.owner));
         runtime().block_on(async {
             let privacy = privacy();
             let protect = |parts: &[&str]| privacy.project_inputs(parts);

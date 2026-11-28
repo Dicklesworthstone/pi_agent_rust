@@ -3294,11 +3294,8 @@ impl AgentSessionHandle {
             crate::hub::begin_registry_shutdown(&self.session.agent.service_owner(""));
         let mut report = SessionResourceShutdown::default();
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        match asupersync::sync::OwnedMutexGuard::lock(
-            Arc::clone(&self.session.session),
-            cx.cx(),
-        )
-        .await
+        match asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&self.session.session), cx.cx())
+            .await
         {
             Ok(mut session) => {
                 if self.session.save_enabled() {
@@ -3369,10 +3366,7 @@ impl AgentSessionHandle {
             }
             Err(err) => {
                 let warning = format!("failed to lock session for resource shutdown: {err}");
-                tracing::warn!(
-                    event = "sdk.session.shutdown.store_failed",
-                    "{warning}"
-                );
+                tracing::warn!(event = "sdk.session.shutdown.store_failed", "{warning}");
                 report.fail(warning);
             }
         }
@@ -12737,8 +12731,7 @@ printf sdk-owned-command-key
                 let candidate_hub = candidate_scope
                     .agent_hub_for_session(&session_id)
                     .expect("candidate hub");
-                let active_jobs =
-                    sdk_owned_test_jobs(&active_scope, &session_id, directory.path());
+                let active_jobs = sdk_owned_test_jobs(&active_scope, &session_id, directory.path());
                 let candidate_jobs =
                     sdk_owned_test_jobs(&candidate_scope, &session_id, directory.path());
 
@@ -12761,13 +12754,11 @@ printf sdk-owned-command-key
                 };
                 assert!(report.completed_cleanly(), "{report:?}");
                 for job in candidate_jobs {
-                    let stopped =
-                        crate::jobs::wait(&session_id, &job.id, Duration::ZERO).unwrap();
+                    let stopped = crate::jobs::wait(&session_id, &job.id, Duration::ZERO).unwrap();
                     assert_eq!(stopped.status, crate::jobs::JobStatus::Killed.as_str());
                 }
                 for job in &active_jobs {
-                    let running =
-                        crate::jobs::wait(&session_id, &job.id, Duration::ZERO).unwrap();
+                    let running = crate::jobs::wait(&session_id, &job.id, Duration::ZERO).unwrap();
                     assert_eq!(running.status, crate::jobs::JobStatus::Running.as_str());
                 }
                 {
@@ -12788,8 +12779,7 @@ printf sdk-owned-command-key
                 }
                 assert!(active.shutdown_owned_resources().await.completed_cleanly());
                 for job in active_jobs {
-                    let stopped =
-                        crate::jobs::wait(&session_id, &job.id, Duration::ZERO).unwrap();
+                    let stopped = crate::jobs::wait(&session_id, &job.id, Duration::ZERO).unwrap();
                     assert_eq!(stopped.status, crate::jobs::JobStatus::Killed.as_str());
                 }
             });
@@ -12816,13 +12806,10 @@ printf sdk-owned-command-key
             drop(shutdown);
             drop(held_store);
             for job in jobs {
-                let stopped = crate::jobs::wait_async(
-                    &session_id,
-                    &job.id,
-                    Duration::from_secs(10),
-                )
-                .await
-                .expect("shutdown cancellation continues after future drop");
+                let stopped =
+                    crate::jobs::wait_async(&session_id, &job.id, Duration::from_secs(10))
+                        .await
+                        .expect("shutdown cancellation continues after future drop");
                 assert_eq!(stopped.status, crate::jobs::JobStatus::Killed.as_str());
             }
             let _scope = crate::agent_hub::enter_registry(hub);

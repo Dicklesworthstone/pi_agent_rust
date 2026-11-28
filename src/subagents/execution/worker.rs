@@ -2391,10 +2391,13 @@ done
         let fixture = Fixture::new(RPC_CHILD);
         let mut peer = Fixture::new(RPC_CHILD);
         peer.owner.clone_from(&fixture.owner);
-        peer.tool.bind_job_session_scope(crate::jobs::JobSessionScope::fixed(&peer.owner));
+        peer.tool
+            .bind_job_session_scope(crate::jobs::JobSessionScope::fixed(&peer.owner));
         let scope = fixture.tool.job_session_scope.clone();
         let hub = scope.agent_hub_for_session(&fixture.owner).unwrap();
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let started = fixture.call(json!({"operation":"worker_start", "agent":"worker", "task":"immediate answer"})).await;
             let worker = field(&started, "workerId");

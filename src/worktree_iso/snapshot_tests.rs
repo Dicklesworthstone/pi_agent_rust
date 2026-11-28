@@ -194,10 +194,9 @@ fn invalid_parent_references_are_never_treated_as_unborn_branches() {
                 "refs/heads/main",
                 git_ok(repo.path(), &["hash-object", "scaffold.txt"]).unwrap(),
             ),
-            "dangling-symbolic-branch" => (
-                "refs/heads/main",
-                "ref: refs/heads/absent\n".to_string(),
-            ),
+            "dangling-symbolic-branch" => {
+                ("refs/heads/main", "ref: refs/heads/absent\n".to_string())
+            }
             "non-branch-head" => ("HEAD", "ref: refs/tags/absent\n".to_string()),
             "detached-missing-head" => ("HEAD", missing_object),
             "malformed-head" => ("HEAD", "not-a-valid-head\n".to_string()),

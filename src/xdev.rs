@@ -582,7 +582,11 @@ impl Tool for XdevTool {
     }
 
     fn effects_for_input(&self, input: &Value) -> crate::tools::ToolEffects {
-        match input.get("action").and_then(Value::as_str).unwrap_or("list") {
+        match input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+        {
             "list" | "describe" | "promote" => crate::tools::ToolEffects::read(),
             // Only the Agent can resolve a run target's effects. Other hosts
             // must retain the conservative union rather than infer authority.

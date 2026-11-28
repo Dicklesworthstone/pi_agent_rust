@@ -243,7 +243,9 @@ pub(super) async fn load(
             })?;
         super::planning::restore(&mut state, cx)
             .await
-            .map_err(|error| HistoryError::internal(format!("Cannot restore session planning state: {error}")))?;
+            .map_err(|error| {
+                HistoryError::internal(format!("Cannot restore session planning state: {error}"))
+            })?;
         super::arm_acp_prewalk(&mut state, options)
             .await
             .map_err(|error| HistoryError::invalid(format!("Cannot arm prewalk: {error}")))?;
@@ -450,8 +452,9 @@ pub(super) async fn fork(
     let (mut candidate, save_enabled) =
         super::new_acp_session(options.session_dir.as_ref(), &options.config, &cwd);
     candidate.init_from_fork_plan(plan);
-    crate::plan::inherit_fork_checkpoint(&mut candidate, &source.header.id)
-        .map_err(|error| HistoryError::invalid(format!("Cannot inherit fork planning state: {error}")))?;
+    crate::plan::inherit_fork_checkpoint(&mut candidate, &source.header.id).map_err(|error| {
+        HistoryError::invalid(format!("Cannot inherit fork planning state: {error}"))
+    })?;
     // A new session receives exactly the request's workspace authority. ACP
     // does not currently offer additional roots, even if a terminal source did.
     candidate.set_additional_roots(&[]);
@@ -501,7 +504,9 @@ pub(super) async fn fork(
         })?;
     super::planning::restore(&mut state, cx)
         .await
-        .map_err(|error| HistoryError::internal(format!("Cannot restore fork planning state: {error}")))?;
+        .map_err(|error| {
+            HistoryError::internal(format!("Cannot restore fork planning state: {error}"))
+        })?;
     super::arm_acp_prewalk(&mut state, &options)
         .await
         .map_err(|error| HistoryError::invalid(format!("Cannot arm fork prewalk: {error}")))?;
@@ -1203,7 +1208,10 @@ mod tests {
                 assert_eq!(plans[0]["params"]["sessionId"], saved.header.id);
                 assert_eq!(plans[0]["params"]["update"], expected);
                 assert_eq!(notifications.len(), if replay { 5 } else { 2 });
-                assert_eq!(notifications.last().unwrap()["params"]["update"]["sessionUpdate"], "available_commands_update");
+                assert_eq!(
+                    notifications.last().unwrap()["params"]["update"]["sessionUpdate"],
+                    "available_commands_update"
+                );
                 assert!(
                     !serde_json::to_string(&notifications)
                         .unwrap()
