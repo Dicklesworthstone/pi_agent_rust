@@ -20,47 +20,78 @@ const MAX_COMPLETION_TOOL_CALLS: usize = 1024;
 
 type CompletionState = StreamState<stream::Empty<std::io::Result<Vec<u8>>>>;
 
-pub(super) fn wire_response(
+pub(in crate::providers) enum Dialect {
+    OpenAI {
+        audio_input: bool,
+        openrouter_origin: Option<String>,
+    },
+    Azure {
+        rates: Option<crate::provider::ModelCost>,
+    },
+}
+
+pub(in crate::providers) fn wire_response(
     response: Response,
     model: String,
     api: String,
     provider: String,
-    audio_input_in_request: bool,
     usage_observer: Option<crate::provider::UsageObserver>,
-    openrouter_origin: Option<String>,
+    mut dialect: Dialect,
 ) -> EventStream {
     // Create the guard before the first consumer poll: dropping an accepted
     // audio response must fence unknown billing even if its body is never read.
     let mut state = StreamState::new(SseStream::new(stream::empty()), model, api, provider);
-    state.audio_input_in_request = audio_input_in_request;
+    if let Dialect::OpenAI {
+        audio_input,
+        openrouter_origin,
+    } = &mut dialect
+    {
+        state.audio_input_in_request = *audio_input;
+        state.openrouter_reasoning = openrouter_origin
+            .take()
+            .map(openrouter::ReasoningDetails::new);
+    }
     state.usage_observer = usage_observer;
-    state.openrouter_reasoning = openrouter_origin.map(openrouter::ReasoningDetails::new);
-    let output = stream::unfold(Some((state, Some(response))), |active| async move {
-        let (mut state, response) = active?;
-        if let Some(response) = response {
-            let body = match response.bytes_limited(MAX_COMPLETION_BODY_BYTES).await {
-                Ok(body) => body,
-                Err(error) => return Some((Err(error), None)),
-            };
-            if let Err(error) = process_response(&mut state, &body) {
-                return Some((Err(error), None));
+    let output = stream::unfold(
+        Some((state, Some((response, dialect)))),
+        |active| async move {
+            let (mut state, response) = active?;
+            if let Some((response, dialect)) = response {
+                let body = match response.bytes_limited(MAX_COMPLETION_BODY_BYTES).await {
+                    Ok(body) => body,
+                    Err(error) => return Some((Err(error), None)),
+                };
+                let parsed = match dialect {
+                    Dialect::Azure { rates } => {
+                        process_azure_response(&mut state, &body, rates.as_ref())
+                    }
+                    Dialect::OpenAI { .. } => process_response(&mut state, &body),
+                };
+                if let Err(error) = parsed {
+                    return Some((Err(error), None));
+                }
             }
-        }
-        if state.ready_work_since_yield == MAX_READY_EVENTS_PER_YIELD {
-            yield_stream_turn().await;
-            state.ready_work_since_yield = 0;
-        }
-        let event = state.pending_events.pop_front()?;
-        state.ready_work_since_yield += 1;
-        let terminal = matches!(&event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
-        let active = (!terminal).then_some((state, None));
-        Some((Ok(event), active))
-    });
+            if state.ready_work_since_yield == MAX_READY_EVENTS_PER_YIELD {
+                yield_stream_turn().await;
+                state.ready_work_since_yield = 0;
+            }
+            let event = state.pending_events.pop_front()?;
+            state.ready_work_since_yield += 1;
+            let terminal = matches!(&event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            let active = (!terminal).then_some((state, None));
+            Some((Ok(event), active))
+        },
+    );
     Box::pin(output.fuse())
 }
 
 fn process_response(state: &mut CompletionState, body: &[u8]) -> Result<()> {
-    let response: CompletionResponse = serde_json::from_slice(body).map_err(|error| {
+    let response: CompletionResponse = decode(body)?;
+    finish_completion(state, response.choices, response.usage, response.error)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
+    serde_json::from_slice(body).map_err(|error| {
         // Neither parser diagnostics nor malformed opaque reasoning should
         // echo model output, credentials, or untrusted field values.
         Error::api(format!(
@@ -68,11 +99,48 @@ fn process_response(state: &mut CompletionState, body: &[u8]) -> Result<()> {
             error.line(),
             error.column()
         ))
-    })?;
-    let selected = if response.choices.len() > MAX_COMPLETION_CHOICES {
+    })
+}
+
+fn process_azure_response(
+    state: &mut CompletionState,
+    body: &[u8],
+    rates: Option<&crate::provider::ModelCost>,
+) -> Result<()> {
+    // Account for the raw Azure bill even if the completed message fails to
+    // decode. In particular, a duplicate usage field cannot be normalized by
+    // decoding the whole body through serde_json::Value.
+    let data =
+        std::str::from_utf8(body).map_err(|_| Error::api("Invalid Azure completion UTF-8"))?;
+    // Azure acknowledges the complete bill once, before content validation.
+    // The common Chat terminal path may otherwise acknowledge it a second time.
+    let observer = state.usage_observer.take();
+    crate::providers::azure::observe_usage(
+        data,
+        rates,
+        observer.as_ref(),
+        &mut state.partial.usage,
+    )?;
+    #[derive(Deserialize)]
+    struct AzureContent {
+        #[serde(default)]
+        choices: Vec<CompletionChoice>,
+        error: Option<OpenAIChunkError>,
+    }
+    let response: AzureContent = decode(body)?;
+    finish_completion(state, response.choices, None, response.error)
+}
+
+fn finish_completion(
+    state: &mut CompletionState,
+    choices: Vec<CompletionChoice>,
+    usage: Option<OpenAIUsage>,
+    error: Option<OpenAIChunkError>,
+) -> Result<()> {
+    let selected = if choices.len() > MAX_COMPLETION_CHOICES {
         Err(Error::api("OpenAI completion exceeds 256 choices"))
     } else {
-        select_primary_choice(response.choices, |choice| choice.index)
+        select_primary_choice(choices, |choice| choice.index)
             .map_err(|message| Error::api(format!("OpenAI completion choice error: {message}")))
             .and_then(|choice| {
                 choice
@@ -103,8 +171,8 @@ fn process_response(state: &mut CompletionState, body: &[u8]) -> Result<()> {
     state.process_chunk(
         OpenAIStreamChunk {
             choices,
-            usage: response.usage,
-            error: response.error,
+            usage,
+            error,
         },
         true,
     )?;
@@ -266,6 +334,20 @@ mod tests {
             .iter()
             .filter(|event| matches!(event, StreamEvent::ToolCallEnd { .. }))
             .count()
+    }
+
+    #[test]
+    fn azure_complete_preserves_billing_and_refuses_truncated_tool_calls() {
+        let mut state = state();
+        let body = reply(
+            json!({"role":"assistant", "tool_calls":[call("a", "{}")]}),
+            json!("length"),
+        );
+        process_azure_response(&mut state, body.to_string().as_bytes(), None).unwrap();
+        let message = finish(&state);
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(tool_ends(&state), 0);
+        assert!((message.usage.cost.total - 0.125).abs() < f64::EPSILON);
     }
 
     #[test]

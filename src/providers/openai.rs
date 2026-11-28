@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 #[path = "openai_completion.rs"]
-mod completion;
+pub(super) mod completion;
 #[path = "openai_deepseek.rs"]
 mod deepseek;
 #[path = "openai_openrouter.rs"]
@@ -1131,11 +1131,14 @@ impl Provider for OpenAIProvider {
                 self.model.clone(),
                 self.api().to_string(),
                 self.name().to_string(),
-                native_audio,
                 options.usage_observer.clone(),
-                self.is_openrouter()
-                    .then(|| openrouter::origin(&self.base_url))
-                    .flatten(),
+                completion::Dialect::OpenAI {
+                    audio_input: native_audio,
+                    openrouter_origin: self
+                        .is_openrouter()
+                        .then(|| openrouter::origin(&self.base_url))
+                        .flatten(),
+                },
             ));
         }
 

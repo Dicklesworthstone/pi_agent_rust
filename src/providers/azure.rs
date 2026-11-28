@@ -219,14 +219,15 @@ impl AzureOpenAIProvider {
             (token_limit, None)
         };
 
+        let stream = compat.and_then(|c| c.supports_streaming).unwrap_or(true);
         AzureRequest {
             messages,
             max_tokens,
             max_completion_tokens,
             temperature: options.temperature,
             tools,
-            stream: true,
-            stream_options: Some(AzureStreamOptions {
+            stream,
+            stream_options: stream.then_some(AzureStreamOptions {
                 include_usage: compat
                     .and_then(|c| c.supports_usage_in_streaming)
                     .unwrap_or(true),
@@ -344,10 +345,12 @@ impl Provider for AzureOpenAIProvider {
         let endpoint_url = self.endpoint_url();
 
         // Build request with Azure-specific headers (Content-Type set by .json() below)
-        let mut request = self
-            .client
-            .post(&endpoint_url)
-            .header("Accept", "text/event-stream");
+        let accept = if request_body.stream {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let mut request = self.client.post(&endpoint_url).header("Accept", accept);
 
         if let Some(auth_value) = auth_value {
             request = request.header("api-key", &auth_value); // Azure uses api-key header, not Authorization
@@ -378,12 +381,18 @@ impl Provider for AzureOpenAIProvider {
             &endpoint_url,
             &request_body,
             |value| {
-                super::validate_streamed_json_rewrite(
+                let mut value = super::validate_streamed_json_rewrite(
                     value,
                     &[],
                     &["messages"],
-                    &[("stream", serde_json::Value::Bool(true))],
-                )
+                    &[("stream", serde_json::Value::Bool(request_body.stream))],
+                )?;
+                if !request_body.stream
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.remove("stream_options");
+                }
+                Ok(value)
             },
         )
         .await;
@@ -405,7 +414,41 @@ impl Provider for AzureOpenAIProvider {
             ));
         }
 
-        // Create SSE stream for streaming responses.
+        let media_type = response
+            .headers()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        if media_type.as_deref().is_some_and(|mime| {
+            mime == "application/json"
+                || (mime.starts_with("application/") && mime.ends_with("+json"))
+        }) {
+            return Ok(super::openai::completion::wire_response(
+                response,
+                self.deployment.clone(),
+                self.api().to_string(),
+                self.name().to_string(),
+                options.usage_observer.clone(),
+                super::openai::completion::Dialect::Azure {
+                    rates: self.model_cost.clone(),
+                },
+            ));
+        }
+        if !request_body.stream {
+            return Err(Error::provider(
+                "azure-openai",
+                "Expected an application/json completion response",
+            ));
+        }
+
+        // Streaming deployments that omit Content-Type still use SSE.
         let event_source = SseStream::new(response.bytes_stream());
 
         // Create stream state
@@ -420,6 +463,28 @@ impl Provider for AzureOpenAIProvider {
 
         Ok(Box::pin(stream))
     }
+}
+
+pub(super) fn observe_usage(
+    data: &str,
+    rates: Option<&crate::provider::ModelCost>,
+    observer: Option<&crate::provider::UsageObserver>,
+    current: &mut Usage,
+) -> Result<()> {
+    let Some(usage) = usage::from_chunk(data, rates) else {
+        return Ok(());
+    };
+    // Replace the whole snapshot before the observer can fail. An earlier
+    // catalog estimate must never be mistaken for the latest reported bill.
+    *current = usage;
+    if let Some(observer) = observer {
+        if current.has_explicit_billing() {
+            observer.observe_authoritative(current)?;
+        } else {
+            observer.observe(current)?;
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -738,20 +803,12 @@ where
     #[allow(clippy::unnecessary_wraps, clippy::too_many_lines)]
     fn process_event(&mut self, data: &str) -> Result<()> {
         // A valid bill must survive malformed content in the same frame.
-        if let Some(usage) = usage::from_chunk(data, self.model_cost.as_ref()) {
-            // Replace the whole snapshot: an earlier catalog estimate must
-            // never be mistaken for a provider-reported bill on the next frame.
-            self.partial.usage = usage;
-            // Usage-only frames need not emit a public event. Acknowledge the
-            // cumulative amount before another read can stall or be cancelled.
-            if let Some(observer) = &self.usage_observer {
-                if self.partial.usage.has_explicit_billing() {
-                    observer.observe_authoritative(&mut self.partial.usage)?;
-                } else {
-                    observer.observe(&self.partial.usage)?;
-                }
-            }
-        }
+        observe_usage(
+            data,
+            self.model_cost.as_ref(),
+            self.usage_observer.as_ref(),
+            &mut self.partial.usage,
+        )?;
 
         let chunk: AzureStreamChunk = serde_json::from_str(data)
             .map_err(|e| Error::api(format!("JSON parse error: {e}\nData: {data}")))?;
@@ -1872,6 +1929,104 @@ mod tests {
             captured.headers.get("api-key").map(String::as_str),
             Some("azure-test-key")
         );
+    }
+
+    #[test]
+    fn complete_chat_response_preserves_deployment_tool_and_usage() {
+        let reply = json!({
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "Looking up the file.",
+                "tool_calls": [{"id": "read-1", "type": "function",
+                    "function": {"name": "read", "arguments": "{\"path\":\"notes\"}"}}]
+            }}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14,
+                      "prompt_tokens_details": {"cached_tokens": 4}, "cost": 0.125}
+        });
+        // Some deployments send a completed JSON object even when streaming
+        // is requested. The framing of this reply must work in both modes.
+        for streaming in [false, true] {
+            let (url, rx) =
+                spawn_test_server(200, "Application/JSON; charset=utf-8", &reply.to_string());
+            let provider = AzureOpenAIProvider::new("contoso", "company-deployment")
+                .with_endpoint_url(url)
+                .with_provider_name("tenant-route")
+                .with_compat(Some(CompatConfig {
+                    supports_streaming: Some(streaming),
+                    ..Default::default()
+                }));
+            let options = StreamOptions {
+                api_key: Some("azure-test-key".to_string()),
+                before_provider_request: Some(crate::provider::BeforeProviderRequestHook::new(
+                    move |event| {
+                        Box::pin(async move {
+                            let mut body = event.payload;
+                            body["stream"] = json!(!streaming);
+                            body["stream_options"] = json!({"include_usage": true});
+                            Some(body)
+                        })
+                    },
+                )),
+                ..Default::default()
+            };
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let events = runtime.block_on(async {
+                provider
+                    .stream(&Context::default(), &options)
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap()
+            });
+            let capture = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let request: Value = serde_json::from_str(&capture.body).unwrap();
+            assert_eq!(request["stream"], streaming);
+            assert_eq!(request.get("stream_options").is_some(), streaming);
+            assert_eq!(
+                capture.headers["accept"],
+                if streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }
+            );
+            assert_eq!(capture.headers["api-key"], "azure-test-key");
+            assert!(matches!(events.first(), Some(StreamEvent::Start { .. })));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, StreamEvent::ToolCallEnd { .. }))
+                    .count(),
+                1
+            );
+            let Some(StreamEvent::Done {
+                reason: StopReason::ToolUse,
+                message,
+            }) = events.last()
+            else {
+                panic!("expected one complete Azure tool response: {events:?}");
+            };
+            assert_eq!(message.model, "company-deployment");
+            assert_eq!(message.provider, "tenant-route");
+            assert_eq!(message.api, "azure-openai");
+            assert!(
+                matches!(&message.content[0], ContentBlock::Text(t) if t.text == "Looking up the file.")
+            );
+            assert!(
+                matches!(&message.content[1], ContentBlock::ToolCall(t) if t.id == "read-1" && t.arguments["path"] == "notes")
+            );
+            assert_eq!(
+                (
+                    message.usage.input,
+                    message.usage.cache_read,
+                    message.usage.output
+                ),
+                (8, 4, 2)
+            );
+            assert!((message.usage.cost.total - 0.125).abs() < f64::EPSILON);
+        }
     }
 
     #[test]
