@@ -76,17 +76,22 @@ impl Default for SseEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ChunkPrefix {
+    /// The first nonempty input may begin with a UTF-8 BOM.
+    StreamStart,
+    /// CR ended the last line. A leading LF belongs to that terminator.
+    AfterCr,
+    Ordinary,
+}
+
 /// Parser state for SSE stream.
 #[derive(Debug)]
 pub struct SseParser {
     buffer: String,
     current: SseEvent,
     has_data: bool,
-    /// Whether we've already stripped the BOM from the first feed.
-    bom_checked: bool,
-    /// A CR already ended the line. Consume a following LF, even if it
-    /// arrives in a later chunk, without interpreting it as a blank line.
-    skip_lf: bool,
+    prefix: ChunkPrefix,
     /// Per-event data accumulation cap in bytes.
     max_event_data_bytes: usize,
     /// A local limit failure poisons the parser until a new one is created.
@@ -99,8 +104,7 @@ impl Default for SseParser {
             buffer: String::new(),
             current: SseEvent::default(),
             has_data: false,
-            bom_checked: false,
-            skip_lf: false,
+            prefix: ChunkPrefix::StreamStart,
             max_event_data_bytes: MAX_EVENT_DATA_BYTES,
             failed: false,
         }
@@ -279,7 +283,6 @@ impl SseParser {
         self.buffer = String::new();
         self.current = SseEvent::default();
         self.has_data = false;
-        self.skip_lf = false;
         self.failed = true;
     }
 
@@ -289,7 +292,6 @@ impl SseParser {
     fn process_source<F>(
         source: &str,
         scan_start: usize,
-        bom_checked: &mut bool,
         current: &mut SseEvent,
         has_data: &mut bool,
         max_event_data_bytes: usize,
@@ -301,17 +303,6 @@ impl SseParser {
         let bytes = source.as_bytes();
         let mut start = 0usize;
         let mut search_pos = scan_start;
-
-        // Strip UTF-8 BOM from the beginning of the stream (SSE spec compliance).
-        if !*bom_checked && !source.is_empty() {
-            *bom_checked = true;
-            if source.starts_with('\u{FEFF}') {
-                start = 3;
-                if search_pos < 3 {
-                    search_pos = 3;
-                }
-            }
-        }
 
         // Use memchr2 to find either \r or \n
         while let Some(rel_pos) = memchr::memchr2(b'\r', b'\n', &bytes[search_pos..]) {
@@ -369,18 +360,21 @@ impl SseParser {
         if data.is_empty() {
             return Ok(());
         }
-        let data = if self.skip_lf {
-            data.strip_prefix('\n').unwrap_or(data)
-        } else {
-            data
+        let data = match self.prefix {
+            ChunkPrefix::StreamStart => data.strip_prefix('\u{feff}').unwrap_or(data),
+            ChunkPrefix::AfterCr => data.strip_prefix('\n').unwrap_or(data),
+            ChunkPrefix::Ordinary => data,
         };
-        self.skip_lf = data.ends_with('\r');
+        self.prefix = if data.ends_with('\r') {
+            ChunkPrefix::AfterCr
+        } else {
+            ChunkPrefix::Ordinary
+        };
         if self.buffer.is_empty() {
             // Fast path: process data directly without copying to buffer.
             let consumed = Self::process_source(
                 data,
                 0,
-                &mut self.bom_checked,
                 &mut self.current,
                 &mut self.has_data,
                 self.max_event_data_bytes,
@@ -402,7 +396,6 @@ impl SseParser {
             let consumed = Self::process_source(
                 &combined,
                 scan_start,
-                &mut self.bom_checked,
                 &mut self.current,
                 &mut self.has_data,
                 self.max_event_data_bytes,
@@ -436,6 +429,21 @@ impl SseParser {
             events.push(error.into_event());
         }
         events
+    }
+
+    /// Dispatch one event at a time from validated text. A borrowed chunk
+    /// may contain many events carrying the same large replay ID. Consumers
+    /// that stop at a matching response need never expand its suffix.
+    pub(crate) fn events<'a>(&'a mut self, text: &'a str) -> impl Iterator<Item = SseEvent> + 'a {
+        text.split_inclusive(['\r', '\n']).filter_map(|line| {
+            // One terminator can complete at most one event. The parser
+            // also recognizes a CRLF split between these slices.
+            let mut event = None;
+            match self.feed_into(line, |parsed| event = Some(parsed)) {
+                Ok(()) => event,
+                Err(error) => Some(error.into_event()),
+            }
+        })
     }
 
     /// Check if the parser has any pending data.

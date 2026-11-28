@@ -2215,7 +2215,9 @@ impl BoundedHttpSseDecoder {
         }
     }
 
-    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<crate::sse::SseEvent>> {
+    /// Validate the entire wire chunk before dispatch. Transfer its allocation
+    /// directly to the caller when it begins and ends on UTF-8 boundaries.
+    fn decode_chunk(&mut self, chunk: Vec<u8>) -> Result<String> {
         match &mut self.budget {
             HttpSseByteBudget::Response(received_bytes) => {
                 *received_bytes = received_bytes.checked_add(chunk.len()).ok_or_else(|| {
@@ -2230,51 +2232,46 @@ impl BoundedHttpSseDecoder {
             }
             HttpSseByteBudget::ServerEvents(budget) => {
                 budget
-                    .check(chunk)
+                    .check(&chunk)
                     .map_err(|error| tool_err("MCP_PROTOCOL", error.to_string()))?;
             }
         }
-        self.pending_utf8.extend_from_slice(chunk);
-        let valid_bytes = match std::str::from_utf8(&self.pending_utf8) {
-            Ok(_) => self.pending_utf8.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(error) => {
-                return Err(tool_err(
-                    "MCP_PROTOCOL",
-                    format!("SSE response is not valid UTF-8: {error}"),
-                ));
-            }
+        let bytes = if self.pending_utf8.is_empty() {
+            chunk
+        } else {
+            let mut bytes = std::mem::take(&mut self.pending_utf8);
+            bytes.extend(chunk);
+            bytes
         };
-        if valid_bytes == 0 {
-            return Ok(Vec::new());
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(text),
+            Err(error) if error.utf8_error().error_len().is_none() => {
+                let valid = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                self.pending_utf8 = bytes.split_off(valid);
+                String::from_utf8(bytes).map_err(|err| {
+                    tool_err("MCP_PROTOCOL", format!("invalid SSE UTF-8 prefix: {err}"))
+                })
+            }
+            Err(error) => Err(tool_err(
+                "MCP_PROTOCOL",
+                format!("SSE response is not valid UTF-8: {error}"),
+            )),
         }
-        let tail = self.pending_utf8.split_off(valid_bytes);
-        let text = std::str::from_utf8(&self.pending_utf8)
-            .map_err(|err| tool_err("MCP_PROTOCOL", format!("invalid SSE UTF-8: {err}")))?;
-        let events = self.parser.feed(text);
-        self.pending_utf8 = tail;
-        Ok(events)
     }
 
     fn retry_interval_ms(&self) -> Option<u64> {
         self.parser.retry_interval_ms()
     }
 
-    fn finish(&mut self) -> Result<Vec<crate::sse::SseEvent>> {
-        let mut events = Vec::new();
+    fn finish(&mut self) -> Result<Option<crate::sse::SseEvent>> {
         if !self.pending_utf8.is_empty() {
-            let text = std::str::from_utf8(&self.pending_utf8).map_err(|err| {
-                tool_err(
-                    "MCP_PROTOCOL",
-                    format!("SSE response ended with invalid UTF-8: {err}"),
-                )
-            })?;
-            events.extend(self.parser.feed(text));
+            return Err(tool_err(
+                "MCP_PROTOCOL",
+                "SSE response ended with invalid UTF-8: incomplete code point",
+            ));
         }
-        if let Some(event) = self.parser.flush() {
-            events.push(event);
-        }
-        Ok(events)
+        Ok(self.parser.flush())
     }
 }
 
@@ -3258,7 +3255,8 @@ impl HttpTransport {
             let chunk = chunk.map_err(|error| http_sse_read_error(error, "read SSE body"))?;
             // Reopening HTTP must not reset a logical request's body quota.
             cursor.charge_response_bytes(chunk.len())?;
-            for event in decoder.feed(&chunk)? {
+            let text = decoder.decode_chunk(chunk)?;
+            for event in decoder.parser.events(&text) {
                 if !cursor.accept(&event)? {
                     continue;
                 }
@@ -3272,16 +3270,13 @@ impl HttpTransport {
             // A retry-only control frame does not dispatch an SSE event.
             cursor.observe_retry(decoder.retry_interval_ms());
         }
-        for event in decoder.finish()? {
-            if !cursor.accept(&event)? {
-                continue;
-            }
-            if let Some(result) = self
+        if let Some(event) = decoder.finish()?
+            && cursor.accept(&event)?
+            && let Some(result) = self
                 .handle_sse_event(event, expected_id, wire_state)
                 .await?
-            {
-                return Ok(Some(result));
-            }
+        {
+            return Ok(Some(result));
         }
         cursor.observe_retry(decoder.retry_interval_ms());
         Ok(None)
@@ -3449,17 +3444,18 @@ impl HttpTransport {
         while let Some(chunk) = stream.next().await {
             let chunk =
                 chunk.map_err(|error| http_sse_read_error(error, "read server event stream"))?;
-            for event in decoder.feed(&chunk)? {
+            let text = decoder.decode_chunk(chunk)?;
+            for event in decoder.parser.events(&text) {
                 if cursor.accept(&event)? {
                     self.handle_server_stream_event(event, wire_state).await?;
                 }
             }
             cursor.observe_retry(decoder.retry_interval_ms());
         }
-        for event in decoder.finish()? {
-            if cursor.accept(&event)? {
-                self.handle_server_stream_event(event, wire_state).await?;
-            }
+        if let Some(event) = decoder.finish()?
+            && cursor.accept(&event)?
+        {
+            self.handle_server_stream_event(event, wire_state).await?;
         }
         cursor.observe_retry(decoder.retry_interval_ms());
         Ok(())
@@ -5042,6 +5038,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn http_sse_decodes_only_through_the_event_being_handled() {
+        for mut decoder in [
+            BoundedHttpSseDecoder::new(),
+            BoundedHttpSseDecoder::for_server_events(),
+        ] {
+            let wire = b"id: r1\r\ndata: first\r\n\r\nretry: 9000\ndata: later\n\n".to_vec();
+            let wire_ptr = wire.as_ptr();
+            let text = decoder.decode_chunk(wire).expect("valid chunk");
+            assert_eq!(text.as_ptr(), wire_ptr, "reuse the UTF-8 wire allocation");
+            let first = decoder.parser.events(&text).next().expect("first event");
+            assert_eq!(first.data, "first");
+            assert_eq!(first.id.as_deref(), Some("r1"));
+            assert!(first.id_was_explicit);
+            // A request can return now. A parser that eagerly expanded the
+            // entire transport chunk would have applied the later retry.
+            assert_eq!(decoder.retry_interval_ms(), None);
+        }
+    }
+
+    #[test]
+    fn http_sse_rejects_malformed_chunks_before_dispatch_and_partial_utf8_at_eof() {
+        let mut decoder = BoundedHttpSseDecoder::new();
+        let invalid = b"data: complete\n\n\xff".to_vec();
+        assert!(decoder.decode_chunk(invalid).is_err());
+        assert!(decoder.finish().unwrap().is_none());
+        let prefix = decoder.decode_chunk(b"data: x\xf0\x9f".to_vec()).unwrap();
+        assert!(decoder.parser.events(&prefix).next().is_none());
+        assert!(decoder.finish().is_err());
+    }
+
+    #[test]
     fn http_server_event_budget_resets_without_relaxing_post_response_limits() {
         let text = "snow 雪 résumé ".repeat(4096);
         for ending in ["\n", "\r\n", "\r"] {
@@ -5054,17 +5081,20 @@ pub(crate) mod tests {
             for _ in 0..count {
                 // Split UTF-8, CRLF, and the empty-line delimiter across feeds.
                 for chunk in wire.as_bytes().chunks(4093) {
-                    for event in server_events.feed(chunk).expect("bounded server event") {
+                    let part = server_events
+                        .decode_chunk(chunk.to_vec())
+                        .expect("bounded server event");
+                    for event in server_events.parser.events(&part) {
                         assert_eq!(event.data, text);
                         delivered += 1;
                     }
-                    if !response_refused && let Err(error) = response.feed(chunk) {
+                    if !response_refused && let Err(error) = response.decode_chunk(chunk.to_vec()) {
                         assert!(error.to_string().contains("SSE response exceeded"));
                         response_refused = true;
                     }
                 }
             }
-            for event in server_events.finish().expect("complete UTF-8") {
+            if let Some(event) = server_events.finish().expect("complete UTF-8") {
                 assert_eq!(event.data, text);
                 delivered += 1;
             }
@@ -5084,7 +5114,9 @@ pub(crate) mod tests {
         ] {
             let wire = format!("{prefix}{payload}{suffix}");
             let mut decoder = BoundedHttpSseDecoder::for_server_events();
-            let error = decoder.feed(wire.as_bytes()).expect_err("oversized event");
+            let error = decoder
+                .decode_chunk(wire.into_bytes())
+                .expect_err("oversized event");
             assert!(error.to_string().contains("MCP_PROTOCOL"), "{error}");
             assert!(error.to_string().contains("event exceeds"), "{error}");
             assert!(
@@ -5099,8 +5131,11 @@ pub(crate) mod tests {
         let mut decoder = BoundedHttpSseDecoder::for_server_events();
         let mut refused = false;
         for _ in 0..(MAX_HTTP_BODY / line.len() + 2) {
-            match decoder.feed(line.as_bytes()) {
-                Ok(events) => assert!(events.is_empty(), "no complete frame yet"),
+            match decoder.decode_chunk(line.as_bytes().to_vec()) {
+                Ok(text) => assert!(
+                    decoder.parser.events(&text).next().is_none(),
+                    "no complete frame yet"
+                ),
                 Err(error) => {
                     assert!(error.to_string().contains("event exceeds"), "{error}");
                     refused = true;
@@ -7581,12 +7616,10 @@ for line in sys.stdin:
             ("retry: 300\n\nretry: +1\n\n", 300),
         ] {
             let mut decoder = BoundedHttpSseDecoder::new();
-            assert!(
-                decoder
-                    .feed(body.as_bytes())
-                    .expect("control frame")
-                    .is_empty()
-            );
+            let text = decoder
+                .decode_chunk(body.as_bytes().to_vec())
+                .expect("control frame");
+            assert!(decoder.parser.events(&text).next().is_none());
             cursor.observe_retry(decoder.retry_interval_ms());
             assert_eq!(cursor.reconnect_delay(), Duration::from_millis(expected));
         }
