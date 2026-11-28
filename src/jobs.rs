@@ -286,7 +286,7 @@ impl JobSessionScope {
         self.lifecycle.ensure_open()?;
         self.lifecycle
             .active_invocations
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
                 active.checked_add(1)
             })
             .map_err(|_| {

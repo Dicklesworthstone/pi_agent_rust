@@ -7605,7 +7605,7 @@ mod tests {
                         stored
                             .entries
                             .iter()
-                            .map(|entry| entry.base().id.clone())
+                            .map(|entry| entry.base().id.clone().expect("saved entry id"))
                             .collect::<Vec<_>>(),
                     )
                 };
@@ -7660,7 +7660,12 @@ mod tests {
         runtime.block_on(async {
             let dir = tempfile::tempdir().expect("tempdir");
             let (mut session, provider, _) = public_recovery_fixture(dir.path());
-            assert!(session.revert_incomplete_response().await.expect("first rewind"));
+            assert!(
+                session
+                    .revert_incomplete_response()
+                    .await
+                    .expect("first rewind")
+            );
             assert!(
                 !session
                     .revert_incomplete_response()
@@ -12746,7 +12751,9 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     };
                     agent.plan_state().enter_planning();
                     if pending_review {
-                        agent.plan_state().submit_plan("Review this proposal".to_string());
+                        agent
+                            .plan_state()
+                            .submit_plan("Review this proposal".to_string());
                     }
                     let call = |arguments| {
                         if through_xdev {
@@ -12760,11 +12767,8 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                             }
                         }
                     };
-                    let (listed, failed) = execute_xdev_policy_call(
-                        &agent,
-                        call(json!({"action": "list"})),
-                    )
-                    .await;
+                    let (listed, failed) =
+                        execute_xdev_policy_call(&agent, call(json!({"action": "list"}))).await;
                     assert!(!failed, "{listed:?}");
                     assert_eq!(listed.details.as_ref().unwrap()["jobs"][0]["id"], task.id);
                     let (polled, failed) = execute_xdev_policy_call(
@@ -12796,11 +12800,8 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                         Box::pin(async move { Some(id) })
                     }));
                     foreign.plan_state().enter_planning();
-                    let (hidden, failed) = execute_xdev_policy_call(
-                        &foreign,
-                        call(json!({"action": "list"})),
-                    )
-                    .await;
+                    let (hidden, failed) =
+                        execute_xdev_policy_call(&foreign, call(json!({"action": "list"}))).await;
                     assert!(!failed, "{hidden:?}");
                     assert_eq!(hidden.details.as_ref().unwrap()["jobs"], json!([]));
                     let (hidden, failed) = execute_xdev_policy_call(
@@ -12811,7 +12812,9 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     assert!(failed && hidden.is_error);
                     assert!(assistant_text_content(&hidden.content).contains("PI_JOBS_UNKNOWN_ID"));
 
-                    release.send(()).expect("planning did not cancel owned work");
+                    release
+                        .send(())
+                        .expect("planning did not cancel owned work");
                     let (settled, failed) = execute_xdev_policy_call(
                         &agent,
                         call(json!({"action": "wait", "jobId": task.id, "timeoutMs": 10_000})),
@@ -12825,7 +12828,10 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                         let _hub_scope = crate::agent_hub::enter_registry(Arc::clone(&hub));
                         assert_eq!(crate::jobs::take_completion_notices(&owner).len(), 1);
                         assert!(crate::jobs::take_completion_notices(&owner).is_empty());
-                        assert_eq!(crate::jobs::list(&owner).expect("retained job")[0].id, task.id);
+                        assert_eq!(
+                            crate::jobs::list(&owner).expect("retained job")[0].id,
+                            task.id
+                        );
                     }
                     assert_eq!(
                         agent.plan_state().mode(),

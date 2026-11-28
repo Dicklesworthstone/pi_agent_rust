@@ -224,16 +224,15 @@ pub(super) async fn dispatch(
             return;
         }
     };
-    let state = match sessions.lock(cx).await {
-        Ok(sessions) => sessions.get(session_id).cloned(),
-        Err(_) => {
-            let _ = out.send(json_rpc_error(
-                id,
-                INTERNAL_ERROR,
-                "Session registry is unavailable",
-            ));
-            return;
-        }
+    let state = if let Ok(sessions) = sessions.lock(cx).await {
+        sessions.get(session_id).cloned()
+    } else {
+        let _ = out.send(json_rpc_error(
+            id,
+            INTERNAL_ERROR,
+            "Session registry is unavailable",
+        ));
+        return;
     };
     let Some(state) = state else {
         let _ = out.send(json_rpc_error(id, SESSION_NOT_FOUND, "Session not found"));
@@ -622,15 +621,12 @@ async fn review_pending(
     {
         return Ok(false);
     }
-    let response = match response {
-        Ok(Ok(value)) => value,
-        _ => {
-            let _ = out.send(json_rpc_notification(
-                "$/cancel_request",
-                json!({"requestId": request_id}),
-            ));
-            return Ok(false);
-        }
+    let Ok(Ok(response)) = response else {
+        let _ = out.send(json_rpc_notification(
+            "$/cancel_request",
+            json!({"requestId": request_id}),
+        ));
+        return Ok(false);
     };
     let approved = matches!(
         permission_response_to_decision(&response),
