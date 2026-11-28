@@ -300,6 +300,8 @@ class ClientRequest extends HttpEventEmitter {
     this._bodyError = null;
     this._ended = false;
     this._sent = false;
+    this._finished = false;
+    this._abortError = null;
     this._aborted = false;
     this._closed = false;
     this.destroyed = false;
@@ -324,8 +326,30 @@ class ClientRequest extends HttpEventEmitter {
     }
   }
 
-  write(chunk) {
-    if (this._ended || this._aborted || this._bodyError) return false;
+  get writableEnded() { return this._ended; }
+  get writableFinished() { return this._finished; }
+
+  _completeWrite(callback, error) {
+    if (typeof callback !== 'function') return;
+    queueMicrotask(() => {
+      const failure = error || this._bodyError || this._abortError;
+      if (failure) callback(failure);
+      else callback();
+    });
+  }
+
+  write(chunk, encoding, callback) {
+    if (typeof encoding === 'function') callback = encoding;
+    if (this._bodyError || this._aborted) {
+      this._completeWrite(callback, this._bodyError || this._abortError);
+      return false;
+    }
+    if (this._ended) {
+      const error = Object.assign(new Error('write after end'), { code: 'ERR_STREAM_WRITE_AFTER_END' });
+      this._completeWrite(callback, error);
+      if (!this._closed) queueMicrotask(() => this.destroy(error));
+      return false;
+    }
     const binary = __pi_http_is_binary_chunk(chunk);
     let part = binary ? __pi_http_to_uint8(chunk) : String(chunk);
     const remaining = __pi_http_request_limit - this._bodySize;
@@ -346,6 +370,7 @@ class ClientRequest extends HttpEventEmitter {
       const error = new RangeError('HTTP request body exceeds the configured byte limit');
       error.code = 'ERR_PIJS_BODY_TOO_LARGE';
       this._bodyError = error;
+      this._completeWrite(callback, error);
       this._clearBody();
       queueMicrotask(() => this.destroy(error));
       return false;
@@ -366,6 +391,9 @@ class ClientRequest extends HttpEventEmitter {
         this._body.length = 0;
       }
     }
+    // Producers may wait for this write before supplying the next chunk or
+    // calling end(). Acknowledgement means the bounded collector owns it.
+    this._completeWrite(callback);
     return true;
   }
 
@@ -381,7 +409,16 @@ class ClientRequest extends HttpEventEmitter {
     if (typeof chunk === 'function') { callback = chunk; chunk = undefined; }
     if (typeof _encoding === 'function') { callback = _encoding; }
     if (chunk) this.write(chunk);
-    if (typeof callback === 'function') this.once('finish', callback);
+    if (typeof callback === 'function') {
+      if (this._finished) queueMicrotask(() => callback());
+      else if (this._closed) this._completeWrite(callback);
+      else {
+        const onFinish = () => { this.removeListener('close', onClose); callback(); };
+        const onClose = () => { this.removeListener('finish', onFinish); this._completeWrite(callback); };
+        this.once('finish', onFinish);
+        this.once('close', onClose);
+      }
+    }
 
     this._ended = true;
     this._send();
@@ -397,6 +434,7 @@ class ClientRequest extends HttpEventEmitter {
     if (this._aborted || this._closed) return this;
     error = this._bodyError || error;
     this._aborted = true;
+    this._abortError = error || Object.assign(new Error('Request destroyed'), { code: 'ERR_STREAM_DESTROYED' });
     this.destroyed = true;
     this._clearTimeout();
     this._clearBody();
@@ -496,7 +534,15 @@ class ClientRequest extends HttpEventEmitter {
           ? __pi_http_join_bytes(chunks) : chunks.join('');
         this._clearBody();
         const fetchHttp = globalThis.__pi_fetch_for_node_http || globalThis.fetch;
-        Promise.resolve(fetchHttp(url, { method, headers, body, signal, timeout: this._timeoutMs || undefined })).then(async (response) => {
+        const dispatch = fetchHttp(url, { method, headers, body, signal, timeout: this._timeoutMs || undefined });
+        // Previously queued write callbacks must settle before finish. Schedule
+        // finish before a synchronously available response can reach observers.
+        queueMicrotask(() => {
+          if (this._aborted) return;
+          this._finished = true;
+          try { this.emit('finish'); } catch (error) { this.destroy(error); }
+        });
+        Promise.resolve(dispatch).then(async (response) => {
           if (this._aborted) { if (response.body) await response.body.cancel(); return; }
           // Take ownership before any header iterator or response listener
           // executes. A throw before getReader() used to orphan the body.
@@ -531,9 +577,6 @@ class ClientRequest extends HttpEventEmitter {
       queueMicrotask(() => this.destroy(new Error('HTTP requests require pi.http() hostcall')));
       return;
     }
-
-    try { this.emit('finish'); }
-    catch (error) { queueMicrotask(() => this.destroy(error)); }
   }
 
   _handleResponse(result) {

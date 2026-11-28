@@ -73,6 +73,68 @@ globalThis.__httpLifecycleCases = async function(http) {
     return events;
   }
   try {
+    await run('callback-driven upload can supply another chunk and end', async () => {
+      let body, writes = 0, ends = 0;
+      globalThis.__httpLifecycleFetch = (_url, opts) => { body = opts.body; return new Promise(() => {}); };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      req.write('first', error => {
+        check(!error, 'first write acknowledged'); writes++;
+        req.write(' second', 'utf8', secondError => {
+          check(!secondError, 'second write acknowledged'); writes++;
+          req.end(' third', () => ends++);
+        });
+      });
+      check(!req.writableEnded && writes === 0, 'callback is asynchronous');
+      await flush();
+      check(body === 'first second third' && writes === 2 && ends === 1, 'producer completed');
+      check(req.writableEnded && req.writableFinished, 'upload reached finish before response headers');
+      req.destroy();
+    });
+    await run('queued write callbacks precede finish', async () => {
+      globalThis.__httpLifecycleFetch = () => new Promise(() => {});
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      const order = [];
+      req.on('finish', () => order.push('finish'));
+      req.write('one', () => order.push('one'));
+      req.write('', () => order.push('empty'));
+      req.end('two', () => order.push('end'));
+      check(req.writableEnded && !req.writableFinished && !order.length, 'finish is deferred');
+      await flush();
+      check(order.join(',') === 'one,empty,finish,end', 'FIFO before finish, once each');
+      req.destroy();
+    });
+    await run('upload failures settle outstanding write and end callbacks', async () => {
+      for (const oversized of [false, true]) {
+        let fetches = 0;
+        globalThis.__httpLifecycleFetch = () => { fetches++; return new Promise(() => {}); };
+        const req = http.request('https://relay.invalid/', { method: 'POST' });
+        const events = observe(req), errors = [];
+        const reason = new Error('caller stopped upload');
+        req.write('prefix', e => errors.push(e));
+        if (oversized) req.write('x'.repeat(4096), e => errors.push(e));
+        else req.destroy(reason);
+        req.end(e => errors.push(e));
+        await flush();
+        const failure = oversized ? events.errors[0] : reason;
+        check(failure && errors.length === (oversized ? 3 : 2) && errors.every(e => e === failure),
+          'all pending producers receive the originating error');
+        check(!fetches && !req.writableFinished && events.closed === 1, 'failed prefix never sent');
+      }
+    });
+    await run('late writes and preflight failures wake callers', async () => {
+      globalThis.__httpLifecycleFetch = () => new Promise(() => {});
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      observe(req);
+      req.end(); await flush();
+      let late, preflight;
+      check(!req.write('late', e => { late = e; }), 'late write rejected');
+      const invalid = http.request('https://relay.invalid/', { rejectUnauthorized: false });
+      const events = observe(invalid);
+      invalid.end(e => { preflight = e; });
+      await flush();
+      check(late?.code === 'ERR_STREAM_WRITE_AFTER_END', 'late producer notified');
+      check(preflight && preflight === events.errors[0] && events.closed === 1, 'end reports preflight error');
+    });
     await run('oversized request writes stop before fetch or finish', async () => {
       for (const oversized of [false, true]) {
         let fetches = 0, finishes = 0;
@@ -680,7 +742,7 @@ fn node_http_terminal_lifecycle_contract() {
                 .expect("results");
             if !result.is_null() {
                 let cases = result.as_array().expect("case array");
-                assert_eq!(cases.len(), 37, "all cases must finish: {result}");
+                assert_eq!(cases.len(), 41, "all cases must finish: {result}");
                 assert!(
                     cases.iter().all(|case| case["passed"] == true),
                     "lifecycle failure: {result}"
