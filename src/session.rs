@@ -2095,7 +2095,7 @@ fn write_jsonl_append_bytes(file: &mut std::fs::File, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-fn session_persistence_lock_path(path: &Path) -> PathBuf {
+pub(crate) fn session_persistence_lock_path(path: &Path) -> PathBuf {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
     PathBuf::from(lock_path)

@@ -172,7 +172,6 @@ fn open_sqlite_connection_read_only(path: &Path) -> Result<SqliteConnection> {
     ensure_regular_sqlite_artifact_if_present(path)?;
     crate::session::ensure_session_file_readable(path).map_err(|err| Error::Io(Box::new(err)))?;
     if opened_sidecar_is_read_only(path)? {
-        let _uses_wal = sqlite_database_uses_wal(path)?;
         return open_read_only_snapshot(path);
     }
     let all_sidecars_exist = ensure_preexisting_sqlite_sidecar_access(path, false)?;
@@ -215,8 +214,10 @@ fn opened_sidecar_is_read_only(path: &Path) -> Result<bool> {
 /// ("recovery in progress"), so the copy is opened read-write; callers only
 /// read through it and it is discarded with the connection. Retain the
 /// rollback journal too: omitting it could expose pages whose transaction
-/// still requires recovery. Copying these files does not establish a coherent
-/// snapshot of a concurrently modified source.
+/// still requires recovery. Hold an existing Pi writer lock shared during
+/// copying. External writers and archives without a lock also get a check
+/// for observed file changes; this is not an engine transaction against an
+/// uncooperative writer.
 fn open_read_only_snapshot(path: &Path) -> Result<SqliteConnection> {
     // Check even the companions that the private connection reconstructs.
     // An early read-only WAL/SHM match must not bypass the source family's
@@ -241,23 +242,159 @@ fn open_read_only_snapshot(path: &Path) -> Result<SqliteConnection> {
         ))
     })?;
     let copy = snapshot.path().join(name);
-    for suffix in ["-wal-cert-head", "-wal-cert", "-wal", "-journal", ""] {
-        let source = append_sidecar_suffix(path, suffix);
-        if !suffix.is_empty() && !ensure_regular_sqlite_artifact_if_present(&source)? {
-            continue;
-        }
-        let mut reader = crate::session::open_existing_session_file_for_read(&source)?;
-        let mut writer = std::fs::File::create_new(append_sidecar_suffix(&copy, suffix))
-            .map_err(|err| Error::Io(Box::new(err)))?;
-        std::io::copy(&mut reader, &mut writer).map_err(|err| {
-            Error::session(format!("Failed to snapshot {}: {err}", source.display()))
-        })?;
-    }
+    copy_sqlite_snapshot(path, &copy)?;
+    // Validate exactly the bytes the engine will use, including after a
+    // name replacement between the initial access checks and capture.
+    sqlite_database_uses_wal(&copy)?;
     let conn = map_sqlite_result(SqliteConnection::open_read_write(&copy))?;
     Ok(SqliteConnection {
         _snapshot: Some(snapshot),
         ..conn
     })
+}
+
+const SNAPSHOT_FILES: [&str; 5] = ["-wal-cert-head", "-wal-cert", "-wal", "-journal", ""];
+
+#[derive(PartialEq, Eq)]
+struct SnapshotFileStamp {
+    identity: crate::file_identity::FileIdentity,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl SnapshotFileStamp {
+    fn at(path: &Path) -> Result<Option<Self>> {
+        if !ensure_regular_sqlite_artifact_if_present(path)? {
+            return Ok(None);
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok(Some(Self {
+            identity: crate::file_identity::FileIdentity::of_path_nofollow(path)?,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt as _;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
+        }))
+    }
+}
+
+fn snapshot_changed(path: &Path) -> Error {
+    Error::session(format!(
+        "SQLite snapshot source changed during capture: {}. Retry the read.",
+        path.display()
+    ))
+}
+
+struct SnapshotSource {
+    path: PathBuf,
+    target: PathBuf,
+    stamp: Option<SnapshotFileStamp>,
+}
+
+fn snapshot_sources(path: &Path, copy: &Path) -> Result<Vec<SnapshotSource>> {
+    SNAPSHOT_FILES
+        .iter()
+        .map(|suffix| {
+            let source = append_sidecar_suffix(path, suffix);
+            let stamp = SnapshotFileStamp::at(&source)?;
+            if suffix.is_empty() && stamp.is_none() {
+                return Err(snapshot_changed(&source));
+            }
+            Ok(SnapshotSource {
+                path: source,
+                target: append_sidecar_suffix(copy, suffix),
+                stamp,
+            })
+        })
+        .collect()
+}
+
+fn copy_sqlite_snapshot(path: &Path, copy: &Path) -> Result<()> {
+    let lock_path = crate::session::session_persistence_lock_path(path);
+    let lock_stamp = SnapshotFileStamp::at(&lock_path)?;
+    let _reader_lease = if let Some(stamp) = &lock_stamp {
+        match crate::session::open_existing_session_file_for_read(&lock_path) {
+            Ok(file) => {
+                if crate::file_identity::FileIdentity::of_open_file(&file)? != stamp.identity {
+                    return Err(snapshot_changed(&lock_path));
+                }
+                fs4::FileExt::try_lock_shared(&file).map_err(|err| {
+                    Error::session(format!(
+                        "Cannot acquire read lock for SQLite snapshot {}: {err}. Retry the read.",
+                        path.display()
+                    ))
+                })?;
+                Some(file)
+            }
+            // A copied archive may include another user's private lock. The
+            // database and its readable sidecars remain eligible for verified copy.
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    // Take the complete inventory before copying any one member. In
+    // particular, a checkpoint can replace the WAL and database as a pair.
+    let sources = snapshot_sources(path, copy)?;
+    for source in &sources {
+        if let Some(stamp) = &source.stamp {
+            let reader = crate::session::open_existing_session_file_for_read(&source.path)?;
+            if crate::file_identity::FileIdentity::of_open_file(&reader)? != stamp.identity {
+                return Err(snapshot_changed(&source.path));
+            }
+            let mut writer = std::fs::File::create_new(&source.target)?;
+            if std::io::copy(&mut reader.take(stamp.len), &mut writer)? != stamp.len {
+                return Err(snapshot_changed(&source.path));
+            }
+        }
+    }
+    verify_sqlite_snapshot(&sources)?;
+    if SnapshotFileStamp::at(&lock_path)? != lock_stamp {
+        return Err(snapshot_changed(&lock_path));
+    }
+    Ok(())
+}
+
+fn verify_sqlite_snapshot(sources: &[SnapshotSource]) -> Result<()> {
+    // Compare bytes as well as metadata. Filesystems may report equal
+    // modification times for different, same-length writes. Fixed lengths
+    // also bound this pass if a WAL continues to grow.
+    let mut source_bytes = vec![0; 64 * 1024];
+    let mut copied_bytes = vec![0; source_bytes.len()];
+    for source in sources {
+        if let Some(stamp) = &source.stamp {
+            let mut reader = crate::session::open_existing_session_file_for_read(&source.path)?;
+            if crate::file_identity::FileIdentity::of_open_file(&reader)? != stamp.identity {
+                return Err(snapshot_changed(&source.path));
+            }
+            let mut copy = std::fs::File::open(&source.target)?;
+            let mut remaining = stamp.len;
+            while remaining > 0 {
+                let n = usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(source_bytes.len());
+                reader.read_exact(&mut source_bytes[..n])?;
+                copy.read_exact(&mut copied_bytes[..n])?;
+                if source_bytes[..n] != copied_bytes[..n] {
+                    return Err(snapshot_changed(&source.path));
+                }
+                remaining -= n as u64;
+            }
+        }
+    }
+    for source in sources {
+        if SnapshotFileStamp::at(&source.path)? != source.stamp {
+            return Err(snapshot_changed(&source.path));
+        }
+    }
+    Ok(())
 }
 
 fn sqlite_database_uses_wal(path: &Path) -> Result<bool> {
@@ -1998,6 +2135,78 @@ mod tests {
             result.expect("readable existing WAL and SHM must support a read-only open");
         assert_eq!(loaded_header.id, header.id);
         assert_eq!(loaded_entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_snapshot_refuses_active_writer_then_loads_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.sqlite");
+        let header = SessionHeader::default();
+        let entries = [message_entry()];
+        futures::executor::block_on(save_session(&path, &header, &entries, true)).unwrap();
+        let _wal_mode = UnixModeGuard::apply(&append_sidecar_suffix(&path, "-wal"), 0o400);
+
+        let writer = crate::session::lock_session_persistence(&path).unwrap();
+        for error in [
+            load_session_header(&path).unwrap_err(),
+            futures::executor::block_on(load_session_meta(&path)).unwrap_err(),
+            futures::executor::block_on(load_session(&path)).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot acquire read lock for SQLite snapshot")
+            );
+        }
+        drop(writer);
+        let (loaded, history) = futures::executor::block_on(load_session(&path)).unwrap();
+        assert_eq!(loaded.id, header.id);
+        assert_eq!(
+            serde_json::to_value(history).unwrap(),
+            serde_json::to_value(entries).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_snapshot_rejects_wal_family_changes_after_copy() {
+        for change in ["rewrite", "replace", "remove", "create", "checkpoint"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let target = dir.path().join("copy");
+            let wal = append_sidecar_suffix(&path, "-wal");
+            let journal = append_sidecar_suffix(&path, "-journal");
+            std::fs::write(&path, b"main").unwrap();
+            std::fs::write(&wal, b"frames").unwrap();
+            let sources = snapshot_sources(&path, &target).unwrap();
+            copy_sqlite_snapshot(&path, &target).unwrap();
+            verify_sqlite_snapshot(&sources).unwrap();
+            assert!(!crate::session::session_persistence_lock_path(&path).exists());
+
+            match change {
+                "rewrite" => {
+                    std::fs::write(&wal, b"FRAMES").unwrap();
+                    // Even with stamps freshly observed after the same-size
+                    // rewrite, the earlier private bytes cannot pass validation.
+                    let same_stamps = snapshot_sources(&path, &target).unwrap();
+                    assert!(verify_sqlite_snapshot(&same_stamps).is_err());
+                }
+                "replace" => {
+                    let replacement = dir.path().join("replacement");
+                    std::fs::write(&replacement, b"frames").unwrap();
+                    std::fs::rename(replacement, &wal).unwrap();
+                }
+                "remove" => std::fs::remove_file(&wal).unwrap(),
+                "create" => std::fs::write(&journal, b"undo").unwrap(),
+                "checkpoint" => {
+                    std::fs::write(&path, b"next").unwrap();
+                    std::fs::write(&wal, b"").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(verify_sqlite_snapshot(&sources).is_err(), "{change}");
+        }
     }
 
     #[cfg(unix)]
