@@ -486,9 +486,7 @@ mod tests {
             assert_eq!(roster.metadata["scope"], "parentSession");
         }
         let _scope = crate::agent_hub::enter_registry(second);
-        let error = resolve(&private_child.id)
-            .err()
-            .expect("foreign child is not visible");
+        let error = resolve(&private_child.id).expect_err("foreign child is not visible");
         assert!(error.to_string().contains("PI_URL_AGENT_NOT_FOUND"));
     }
 

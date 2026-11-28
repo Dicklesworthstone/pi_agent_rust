@@ -130,6 +130,7 @@ fn same_saved_session_isolated_by_live_scope_and_clones_retain_authority() {
     let first = JobSessionScope::fixed("saved-session");
     let second = JobSessionScope::fixed("saved-session");
     let first_hub = first.agent_hub_for_session("saved-session").unwrap();
+    #[allow(clippy::redundant_clone)] // Explicitly verifies cloned scopes share the same live hub.
     let clone_hub = first
         .clone()
         .agent_hub_for_session("saved-session")
@@ -328,7 +329,7 @@ printf '{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop",
     first_tool.bind_job_session_scope(first_scope.clone());
     let mut second_tool =
         crate::subagents::SubagentTool::with_paths(temp.path().to_path_buf(), global, failure);
-    second_tool.bind_job_session_scope(second_scope.clone());
+    second_tool.bind_job_session_scope(second_scope);
     let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .build()
         .unwrap();
