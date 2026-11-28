@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub(crate) mod bash_session;
 mod client_files;
 mod client_terminals;
+mod grep_context;
 mod interim_response;
 mod structured_json;
 mod structured_sqlite;
@@ -2110,8 +2111,6 @@ const TOOL_OUTPUT_CACHE_MAX_ENTRY_BYTES: usize = DEFAULT_MAX_BYTES + 64 * 1024;
 const TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES: usize = 2048;
 const TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
 const TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES: u64 = 2 * 1024 * 1024;
-const GREP_CONTEXT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const GREP_CONTEXT_MAX_LINES: usize = 200_000;
 const RECURSIVE_SCAN_IGNORE_CONTROL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(unix)]
@@ -2361,24 +2360,6 @@ where
         cwd.join(path)
     };
     open_regular_file_within_roots_with(&path, &[cwd.to_path_buf()], before_open)
-}
-
-fn read_scoped_file_capped_sync(
-    path: &Path,
-    cwd: &Path,
-    max_bytes: u64,
-) -> std::io::Result<Vec<u8>> {
-    let file = open_scoped_regular_file_for_read_with(path, cwd, || {})?;
-    let mut contents = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut contents)?;
-    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} exceeds {max_bytes} bytes", path.display()),
-        ));
-    }
-    Ok(contents)
 }
 
 pub(crate) fn read_file_capped_within_roots_sync(
@@ -16403,9 +16384,8 @@ impl Tool for GrepTool {
             return Ok(output);
         }
 
-        let mut output_builder = HeadTruncatingLineWriter::new(DEFAULT_MAX_BYTES);
-        let mut artifact_source = String::new();
-        let mut lines_truncated = false;
+        let mut rendered = grep_context::GrepContextOutput::new();
+        let context_owner = AgentCx::for_current_or_request();
 
         // Group matches by file to merge overlapping context windows
         let mut file_order: Vec<PathBuf> = Vec::new();
@@ -16440,87 +16420,58 @@ impl Tool for GrepTool {
                 .remove(&file_path)
                 .ok_or_else(|| Error::tool("grep", "missing logical scanner result path"))?;
             let relative_path = format_grep_path(&logical_path, cwd_scope.logical_path());
-            // A pinned regular-file root renders context from the held
-            // descriptor so a post-pin rename/symlink swap of the logical
-            // path cannot redirect or break the read.
-            let lines = if scoped_root.is_file_root() {
-                get_pinned_file_lines_async(&scoped_root).await
-            } else {
-                get_file_lines_async(&file_path, &scan_read_scope).await
-            };
-
-            if lines.is_empty() {
-                if let Some(first_match) = match_lines.first() {
-                    let line = format!(
-                        "{relative_path}:{first_match}: (unable to read file or too large)"
-                    );
-                    output_builder.push_line(&line);
-                    append_artifact_source_line(&mut artifact_source, &line);
-                }
-                continue;
-            }
-
             match_lines.sort_unstable();
             match_lines.dedup();
-
-            let mut blocks: Vec<(usize, usize)> = Vec::new();
-            for &line_number in &match_lines {
-                let start = if context_value > 0 {
-                    line_number.saturating_sub(context_value).max(1)
-                } else {
-                    line_number
-                };
-                let end = if context_value > 0 {
-                    line_number.saturating_add(context_value).min(lines.len())
-                } else {
-                    line_number
-                };
-
-                if let Some(last_block) = blocks.last_mut()
-                    && start <= last_block.1.saturating_add(1)
-                {
-                    last_block.1 = last_block.1.max(end);
-                    continue;
-                }
-                blocks.push((start, end));
-            }
-
-            for (i, (start, end)) in blocks.into_iter().enumerate() {
-                if i > 0 {
-                    output_builder.push_line("--");
-                    append_artifact_source_line(&mut artifact_source, "--");
-                }
-                for current in start..=end {
-                    let line_text = lines.get(current - 1).map_or("", String::as_str);
-                    let sanitized = line_text.replace('\r', "");
-                    let truncated = truncate_line(&sanitized, GREP_MAX_LINE_LENGTH);
-                    if truncated.was_truncated {
-                        lines_truncated = true;
-                    }
-
-                    if input.hashline {
-                        let line_idx = current - 1; // 0-indexed for hashline
-                        let tag = format_hashline_tag(line_idx, &sanitized);
-                        let line = if match_lines.binary_search(&current).is_ok() {
-                            format!("{relative_path}:{tag}: {}", truncated.text)
-                        } else {
-                            format!("{relative_path}-{tag}- {}", truncated.text)
-                        };
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    } else if match_lines.binary_search(&current).is_ok() {
-                        let line = format!("{relative_path}:{current}: {}", truncated.text);
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    } else {
-                        let line = format!("{relative_path}-{current}- {}", truncated.text);
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    }
-                }
+            let first_match = match_lines[0];
+            let hashline = input.hashline;
+            let scope = scan_read_scope.clone();
+            let owner = context_owner.clone();
+            let display_path = relative_path.clone();
+            // Unix file operands were searched through this held descriptor.
+            // Windows pins ancestors and reopens the logical file as before.
+            let file_root = scoped_root.is_file_root();
+            #[cfg(unix)]
+            let pinned = file_root.then(|| scoped_root.handle.try_clone());
+            let (updated, result) = asupersync::runtime::spawn_blocking_io(move || {
+                #[cfg(not(unix))]
+                let pinned = file_root.then(|| open_regular_file_for_capped_read(&logical_path));
+                let file = pinned.unwrap_or_else(|| {
+                    open_scoped_regular_file_for_read_with(&file_path, &scope, || {})
+                });
+                let result = file.and_then(|file| {
+                    rendered.render(
+                        file,
+                        &display_path,
+                        &match_lines,
+                        context_value,
+                        hashline,
+                        &owner,
+                    )
+                });
+                Ok((rendered, result))
+            })
+            .await
+            .map_err(|error| Error::tool("grep", error_for_line_output(&error)))?;
+            rendered = updated;
+            context_owner
+                .checkpoint()
+                .map_err(|_| Error::tool("grep", "Command cancelled"))?;
+            if let Err(error) = result {
+                tracing::debug!(
+                    "Failed to render grep result {relative_path}: {}",
+                    error_for_line_output(&error)
+                );
+                rendered.push(&format!(
+                    "{relative_path}:{first_match}: (unable to read file)"
+                ));
             }
         }
 
+        let grep_context::GrepContextOutput {
+            preview: output_builder,
+            artifact: artifact_source,
+            lines_truncated,
+        } = rendered;
         // Apply byte truncation while writing, avoiding a second joined copy.
         let mut truncation = output_builder.finish();
 
@@ -19503,137 +19454,6 @@ fn format_grep_path(file_path: &Path, cwd: &Path) -> String {
     }
 
     path_for_line_output(file_path)
-}
-
-async fn get_file_lines_async(path: &Path, cwd: &Path) -> Vec<String> {
-    // Match Node's `readFileSync(..., "utf-8")` behavior: decode lossily rather than failing.
-    // Open the exact result path without following a terminal link and
-    // verify its descriptor identity against the scoped path snapshot.
-    // This prevents a concurrent workspace mutation from swapping an rg
-    // result to an out-of-scope file between search and context rendering.
-    let path_for_read = path.to_path_buf();
-    let cwd_for_read = cwd.to_path_buf();
-    let bytes = match asupersync::runtime::spawn_blocking_io(move || {
-        read_scoped_file_capped_sync(&path_for_read, &cwd_for_read, GREP_CONTEXT_MAX_FILE_BYTES)
-    })
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::debug!(
-                "Failed to read grep file {}: {}",
-                path_for_line_output(path),
-                error_for_line_output(&err)
-            );
-            return Vec::new();
-        }
-    };
-    split_grep_context_lines(&bytes, path)
-}
-
-/// Render grep context lines for a pinned regular-file scan root by reading
-/// the held descriptor itself (offset-independent `read_at`/`seek_read`), so
-/// a rename/symlink swap of the logical path after pinning cannot redirect or
-/// break context rendering.
-async fn get_pinned_file_lines_async(scoped_root: &ScopedScanRoot) -> Vec<String> {
-    let logical = scoped_root.logical_path().to_path_buf();
-    #[cfg(unix)]
-    let handle = match scoped_root.handle.try_clone() {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::debug!(
-                "Failed to clone pinned grep file handle {}: {}",
-                path_for_line_output(&logical),
-                error_for_line_output(&err)
-            );
-            return Vec::new();
-        }
-    };
-    #[cfg(unix)]
-    let bytes = {
-        let read = asupersync::runtime::spawn_blocking_io(move || {
-            use std::os::unix::fs::FileExt as _;
-
-            let cap = usize::try_from(GREP_CONTEXT_MAX_FILE_BYTES).unwrap_or(usize::MAX);
-            let mut bytes = Vec::new();
-            let mut offset = 0u64;
-            // Heap-allocated: 64KiB on the stack trips clippy::large_stack_arrays.
-            let mut chunk = vec![0u8; 64 * 1024];
-            loop {
-                let read = handle.read_at(&mut chunk, offset)?;
-                if read == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..read]);
-                offset = offset.saturating_add(read as u64);
-                if bytes.len() > cap {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("pinned grep file exceeds {GREP_CONTEXT_MAX_FILE_BYTES} bytes"),
-                    ));
-                }
-            }
-            Ok(bytes)
-        })
-        .await;
-        match read {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to read pinned grep file {}: {}",
-                    path_for_line_output(&logical),
-                    error_for_line_output(&err)
-                );
-                return Vec::new();
-            }
-        }
-    };
-    // Windows pins parent components rather than the file itself; the
-    // logical-path read below matches the platform's established posture.
-    #[cfg(not(unix))]
-    let bytes = {
-        let path_for_read = logical.clone();
-        match asupersync::runtime::spawn_blocking_io(move || {
-            read_file_capped_sync(&path_for_read, GREP_CONTEXT_MAX_FILE_BYTES)
-        })
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to read pinned grep file {}: {}",
-                    path_for_line_output(&logical),
-                    error_for_line_output(&err)
-                );
-                return Vec::new();
-            }
-        }
-    };
-    split_grep_context_lines(&bytes, &logical)
-}
-
-/// Lossily decode grep file bytes into display lines, normalizing `\r`
-/// variants and enforcing [`GREP_CONTEXT_MAX_LINES`].
-fn split_grep_context_lines(bytes: &[u8], path: &Path) -> Vec<String> {
-    let content = String::from_utf8_lossy(bytes);
-    let mut lines = Vec::new();
-    for line in content.split('\n') {
-        let trimmed = line.strip_suffix('\r').unwrap_or(line);
-        for piece in trimmed.split('\r') {
-            if lines.len() == GREP_CONTEXT_MAX_LINES {
-                tracing::debug!(
-                    "Refusing to materialize more than {GREP_CONTEXT_MAX_LINES} grep context lines from {}",
-                    path_for_line_output(path)
-                );
-                return Vec::new();
-            }
-            lines.push(piece.to_string());
-        }
-    }
-    if content.ends_with('\n') && lines.last().is_some_and(std::string::String::is_empty) {
-        lines.pop();
-    }
-    lines
 }
 
 fn find_fd_binary() -> Option<&'static str> {
@@ -23098,7 +22918,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_get_file_lines_async_unreadable_file_returns_empty() {
+    fn grep_context_rejects_an_unreadable_file() {
         asupersync::test_utils::run_test(|| async {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("secret.txt");
@@ -23114,14 +22934,14 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
 
-            let lines = get_file_lines_async(&path, tmp.path()).await;
-            assert!(lines.is_empty());
+            let err = open_scoped_regular_file_for_read_with(&path, tmp.path(), || {}).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         });
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_get_file_lines_async_unsearchable_parent_returns_empty() {
+    fn grep_context_rejects_an_unsearchable_parent() {
         asupersync::test_utils::run_test(|| async {
             let tmp = tempfile::tempdir().expect("create temp dir");
             let locked_dir = tmp.path().join("locked");
@@ -23138,8 +22958,8 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
 
-            let lines = get_file_lines_async(&path, tmp.path()).await;
-            assert!(lines.is_empty());
+            let err = open_scoped_regular_file_for_read_with(&path, tmp.path(), || {}).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         });
     }
 
@@ -27141,6 +26961,59 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","stopReason":
                     || text.to_lowercase().contains("no results"),
                 "expected no-match indication, got: {text}"
             );
+        });
+    }
+
+    #[test]
+    fn grep_renders_late_matches_and_edit_anchors_in_large_files() {
+        asupersync::test_utils::run_test(|| async {
+            for backend in [SearchBackend::Inproc, SearchBackend::External] {
+                if backend == SearchBackend::External && !rg_available() {
+                    continue;
+                }
+                let tmp = tempfile::tempdir().unwrap();
+                let log = tmp.path().join("large.txt");
+                let mut writer = std::io::BufWriter::new(std::fs::File::create(&log).unwrap());
+                for _ in 0..200_000 {
+                    writer
+                        .write_all(b"completed compilation of a dependency in the project\r\n")
+                        .unwrap();
+                }
+                writer
+                    .write_all(b"before\r\nneedle one\r\nbetween\r\nneedle two\r\nafter")
+                    .unwrap();
+                writer.flush().unwrap();
+                drop(writer);
+                assert!(std::fs::metadata(&log).unwrap().len() > 10 * 1024 * 1024);
+                let tool = GrepTool::with_backend(tmp.path(), backend);
+                for (path, hashline) in [("large.txt", false), (".", true)] {
+                    let out = tool
+                        .execute(
+                            "large-log",
+                            serde_json::json!({
+                                "pattern": "needle", "path": path, "context": 1, "hashline": hashline
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let text = get_text(&out.content);
+                    let mut expected = Vec::new();
+                    for (idx, line) in ["before", "needle one", "between", "needle two", "after"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let tag = if hashline {
+                            format_hashline_tag(200_000 + idx, line)
+                        } else {
+                            (200_001 + idx).to_string()
+                        };
+                        let sep = if line.starts_with("needle") { ':' } else { '-' };
+                        expected.push(format!("large.txt{sep}{tag}{sep} {line}"));
+                    }
+                    assert_eq!(text, expected.join("\n"), "{backend:?} {path}");
+                }
+            }
         });
     }
 
