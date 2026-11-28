@@ -41,6 +41,7 @@ pub const IMPORT_SCHEMA: &str = "pi.session_import.v1";
 /// Conversion semantics, included in provenance and content-addressed ids.
 const IMPORT_FORMAT_REVISION: u32 = 2;
 const CLAUDE_IMPORT_FORMAT_REVISION: u32 = 3;
+const CODEX_CHECKPOINT_FORMAT_REVISION: u32 = 3;
 const MAX_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -77,22 +78,27 @@ impl ImportSource {
     }
 }
 
-const fn format_revision(source: ImportSource) -> u32 {
+const fn format_revision(source: ImportSource, has_checkpoint: bool) -> u32 {
     match source {
         ImportSource::Claude => CLAUDE_IMPORT_FORMAT_REVISION,
+        ImportSource::Codex if has_checkpoint => CODEX_CHECKPOINT_FORMAT_REVISION,
         ImportSource::Codex => IMPORT_FORMAT_REVISION,
     }
 }
 
-fn session_id_for(source: ImportSource, content: &[u8], selected_leaf: Option<&str>) -> String {
+fn session_id_for(
+    source: ImportSource,
+    content: &[u8],
+    selected_leaf: Option<&str>,
+    revision: u32,
+) -> String {
     let mut digest = sha2::Sha256::new();
     digest.update(IMPORT_SCHEMA.as_bytes());
-    digest.update(format_revision(source).to_be_bytes());
+    digest.update(revision.to_be_bytes());
     digest.update(source.as_str().as_bytes());
     digest.update([0]);
     if source == ImportSource::Claude {
-        // Delimit raw bytes from the selected leaf without changing existing
-        // Codex revision-2 identities.
+        // Delimit raw bytes from the selected leaf.
         digest.update(
             u64::try_from(content.len())
                 .unwrap_or(u64::MAX)
@@ -195,10 +201,12 @@ pub fn import_claude_branch(
     )
 }
 
-/// Import a Codex rollout, including function/custom-tool calls and outputs.
+/// Import the latest Codex replacement history and its subsequent rollout.
+/// Superseded response items survive as audit attachments.
 ///
 /// # Errors
-/// See [`import_claude`].
+/// See [`import_claude`]. A rollback or a summary-only compaction requires a
+/// later explicit replacement history to establish the surviving context.
 pub fn import_codex(path: &Path, target_dir: Option<&Path>) -> Result<ImportOutcome> {
     import_bytes(
         ImportSource::Codex,
@@ -296,7 +304,8 @@ fn import_bytes(
     // Resolve/validate ancestry before scanning or creating a destination.
     // An old flattened import must not mask this conversion's corrected path.
     let history = history::History::prepare(source, raw, selected_leaf)?;
-    let id = session_id_for(source, raw, history.leaf.as_deref());
+    let revision = format_revision(source, history.codex_checkpoint.is_some());
+    let id = session_id_for(source, raw, history.leaf.as_deref(), revision);
     let target_root =
         target_dir.map_or_else(crate::config::Config::sessions_dir, Path::to_path_buf);
     if let Some(existing_path) = find_imported_session(&target_root, &id)? {
@@ -326,7 +335,7 @@ fn import_bytes(
         "foreign_import".to_string(),
         Some(json!({
             "schema": IMPORT_SCHEMA,
-            "formatRevision": format_revision(source),
+            "formatRevision": revision,
             "source": source.as_str(),
             "originalPath": original_path.display().to_string(),
             "sourceSha256": crate::package_manager::hex_encode(&sha2::Sha256::digest(raw)),
@@ -419,11 +428,11 @@ fn parse_import_lines(
         let source_line = &history.lines[index];
         let line_no = source_line.number - 1;
         let line = source_line.bytes;
-        if history.excluded(index) {
+        if let Some(reason) = history.exclusion_reason(index) {
             record_unmappable_line(
                 session,
                 line_no,
-                "outside the selected Claude message ancestry",
+                reason,
                 line,
                 &mut unresolved_lines,
                 &mut report,
@@ -441,7 +450,11 @@ fn parse_import_lines(
             );
             continue;
         };
-        let converted = reader.convert(&entry);
+        let converted = if history.codex_checkpoint == Some(index) {
+            parse_codex_checkpoint(&mut reader, &entry, line_no + 1, &mut records, &mut report)
+        } else {
+            reader.convert(&entry)
+        };
         if !converted.notes.is_empty() {
             record_unmappable_line(
                 session,
@@ -481,6 +494,41 @@ fn parse_import_lines(
         unresolved_lines,
         report,
     }
+}
+
+fn parse_codex_checkpoint(
+    reader: &mut conversion::ForeignReader,
+    entry: &Value,
+    line: usize,
+    records: &mut Vec<transcript::SourceRecord>,
+    report: &mut Vec<String>,
+) -> conversion::ConvertedEntry {
+    let mut checkpoint = conversion::ConvertedEntry {
+        metadata: true,
+        ..Default::default()
+    };
+    let mut count = 0_usize;
+    for item in reader.checkpoint_items(entry) {
+        count += 1;
+        if !item.notes.is_empty() {
+            checkpoint.notes.push(format!(
+                "replacement item {count}: {}",
+                item.notes.join("; ")
+            ));
+        }
+        if !item.messages.is_empty() {
+            // Each replacement item has its own protocol boundary, even
+            // though the source format puts the entire array on one line.
+            records.push(transcript::SourceRecord {
+                line,
+                messages: item.messages,
+            });
+        }
+    }
+    report.push(format!(
+        "line {line}: selected Codex replacement history with {count} item(s)"
+    ));
+    checkpoint
 }
 
 fn record_unmappable_line(
@@ -593,13 +641,133 @@ mod tests {
     }
 
     #[test]
+    fn codex_reopens_only_the_last_checkpoint_and_its_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("codex.jsonl");
+        let old_call = json!({"type":"response_item","payload":{
+            "type":"function_call","name":"old_tool","call_id":"reused","arguments":"{}"
+        }});
+        let checkpoint = json!({"type":"compacted","timestamp":42,"payload":{
+            "message":"audit-only summary",
+            "replacement_history":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"retained request"}]},
+                {"type":"future_item","opaque":"preserve this field"},
+                {"type":"function_call","name":"read","call_id":"reused","arguments":"{}"}
+            ]
+        }});
+        let rows = [
+            json!({"type":"compacted","payload":{"replacement_history":[
+                {"type":"message","role":"user","content":"obsolete checkpoint"}
+            ]}}),
+            old_call.clone(),
+            json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+            checkpoint.clone(),
+            json!({"type":"response_item","payload":{
+                "type":"function_call_output","call_id":"reused","output":"tool output"
+            }}),
+            json!({"type":"response_item","payload":{
+                "type":"message","role":"assistant","content":[{"type":"output_text","text":"latest answer"}]
+            }}),
+            json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":0}}),
+        ];
+        let raw = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&source, &raw).expect("write");
+        let outcome = import_codex(&source, Some(dir.path())).expect("import");
+        assert_eq!(outcome.imported, 4, "{:?}", outcome.report);
+        assert_eq!(outcome.skipped, 3, "{:?}", outcome.report);
+        let session =
+            futures::executor::block_on(Session::open(&outcome.session_path)).expect("reopen");
+        let messages = session.to_messages_for_current_path();
+        assert!(matches!(&messages[0], Message::User(user) if user.timestamp == 42));
+        assert!(matches!(&messages[2], Message::ToolResult(result) if result.tool_name == "read"));
+        let context = serde_json::to_string(&messages).expect("context");
+        assert!(context.contains("retained request") && context.contains("latest answer"));
+        for excluded in [
+            "old_tool",
+            "obsolete checkpoint",
+            "audit-only summary",
+            "preserve this field",
+        ] {
+            assert!(!context.contains(excluded), "{excluded}");
+        }
+        let saved = std::fs::read_to_string(&outcome.session_path).expect("saved");
+        let attachments: Vec<String> = saved
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|row| row.pointer("/data/raw")?.as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            attachments,
+            [
+                rows[0].to_string(),
+                old_call.to_string(),
+                checkpoint.to_string()
+            ]
+        );
+        let prior = session_id_for(ImportSource::Codex, raw.as_bytes(), None, 2);
+        assert_ne!(outcome.session_id, prior);
+        let again = import_codex(&source, Some(dir.path())).expect("re-import");
+        assert!(again.already_imported);
+        assert_eq!(again.session_id, outcome.session_id);
+    }
+
+    #[test]
+    fn empty_codex_checkpoint_discards_every_earlier_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("codex.jsonl");
+        let raw = format!(
+            "{}\n{}",
+            codex_fixture(),
+            json!({"type":"compacted","payload":{"message":"audit only","replacement_history":[]}})
+        );
+        std::fs::write(&source, raw).expect("write");
+        let outcome = import_codex(&source, Some(dir.path())).expect("import");
+        assert_eq!(outcome.imported, 0);
+        let session =
+            futures::executor::block_on(Session::open(&outcome.session_path)).expect("reopen");
+        assert!(session.to_messages_for_current_path().is_empty());
+    }
+
+    #[test]
+    fn ambiguous_or_oversized_codex_history_fails_before_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("codex.jsonl");
+        let target = dir.path().join("destination");
+        let checkpoint =
+            json!({"type":"compacted","payload":{"message":"","replacement_history":[]}});
+        let rollback =
+            json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}});
+        for raw in [
+            rollback.to_string(),
+            format!("{checkpoint}\n{rollback}"),
+            r#"{"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1,"num_turns":0}}"#.to_string(),
+            r#"{"type":"response_item","type":"compacted","payload":{"replacement_history":[]}}"#.to_string(),
+            json!({"type":"compacted","payload":{"message":"legacy summary"}}).to_string(),
+            json!({"type":"compacted","payload":{"replacement_history":{}}}).to_string(),
+            format!(
+                r#"{{"type":"compacted","payload":{{"replacement_history":[{}null]}}}}"#,
+                "null,".repeat(250_000)
+            ),
+        ] {
+            std::fs::write(&source, raw).expect("write");
+            let error = import_codex(&source, Some(&target)).expect_err("requires a valid history");
+            assert!(error.to_string().contains("PI_IMPORT_HISTORY"), "{error}");
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
     fn ids_are_stable_source_specific_and_have_content_specific_filename_prefixes() {
-        let first = session_id_for(ImportSource::Claude, b"a", None);
-        assert_eq!(first, session_id_for(ImportSource::Claude, b"a", None));
-        assert_ne!(first, session_id_for(ImportSource::Codex, b"a", None));
+        let first = session_id_for(ImportSource::Claude, b"a", None, 3);
+        assert_eq!(first, session_id_for(ImportSource::Claude, b"a", None, 3));
+        assert_ne!(first, session_id_for(ImportSource::Codex, b"a", None, 2));
         assert_ne!(
             &first[..8],
-            &session_id_for(ImportSource::Claude, b"b", None)[..8]
+            &session_id_for(ImportSource::Claude, b"b", None, 3)[..8]
         );
         assert!(!first.starts_with("import-"));
     }
@@ -608,7 +776,7 @@ mod tests {
     fn header_probe_requires_an_exact_header_id() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("session.jsonl");
-        let id = session_id_for(ImportSource::Codex, b"fixture", None);
+        let id = session_id_for(ImportSource::Codex, b"fixture", None, 2);
         std::fs::write(&path, json!({"id": "other", "description": id}).to_string())
             .expect("write");
         assert!(!header_has_id(&path, &id));

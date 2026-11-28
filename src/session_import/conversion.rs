@@ -36,10 +36,27 @@ impl ForeignReader {
     }
 
     pub(super) fn convert(&mut self, entry: &Value) -> ConvertedEntry {
-        let mut converted = match self.source {
+        let converted = match self.source {
             ImportSource::Claude => convert_claude(entry),
             ImportSource::Codex => convert_codex(entry),
         };
+        self.resolve_tool_names(converted)
+    }
+
+    pub(super) fn checkpoint_items<'a>(
+        &'a mut self,
+        entry: &'a Value,
+    ) -> impl Iterator<Item = ConvertedEntry> + 'a {
+        let ts = timestamp(entry);
+        entry
+            .pointer("/payload/replacement_history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(move |payload| self.resolve_tool_names(convert_codex_payload(payload, ts)))
+    }
+
+    fn resolve_tool_names(&mut self, mut converted: ConvertedEntry) -> ConvertedEntry {
         // Results identify the call, not necessarily its name. Resolve names
         // across records and across all results in one Claude user envelope.
         for message in &mut converted.messages {
@@ -347,7 +364,11 @@ fn convert_codex(entry: &Value) -> ConvertedEntry {
             .push("response_item has no object payload".into());
         return converted;
     };
-    let ts = timestamp(entry);
+    convert_codex_payload(payload, timestamp(entry))
+}
+
+fn convert_codex_payload(payload: &Value, ts: i64) -> ConvertedEntry {
+    let mut converted = ConvertedEntry::default();
     match payload.get("type").and_then(Value::as_str) {
         Some("message") => {
             let role = payload

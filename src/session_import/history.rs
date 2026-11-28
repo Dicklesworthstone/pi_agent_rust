@@ -26,6 +26,8 @@ pub(super) struct History<'a> {
     pub order: Vec<usize>,
     pub leaf: Option<String>,
     pub branches: usize,
+    /// Zero-based source index of the authoritative Codex replacement.
+    pub codex_checkpoint: Option<usize>,
     excluded: HashSet<usize>,
 }
 
@@ -87,6 +89,7 @@ impl<'a> History<'a> {
             lines,
             leaf: None,
             branches: 0,
+            codex_checkpoint: None,
             excluded: HashSet::new(),
         };
         if source == ImportSource::Claude {
@@ -95,8 +98,95 @@ impl<'a> History<'a> {
             return Err(invalid(
                 "explicit branch selection requires a Claude transcript",
             ));
+        } else {
+            history.codex_checkpoint = history.select_codex_checkpoint()?;
         }
         Ok(history)
+    }
+
+    fn select_codex_checkpoint(&self) -> Result<Option<usize>> {
+        #[derive(serde::Deserialize)]
+        struct Envelope<T> {
+            payload: T,
+        }
+        #[derive(serde::Deserialize)]
+        struct Rollback {
+            num_turns: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct Replacement {
+            // IgnoredAny has zero size. Count items before materializing a
+            // potentially huge JSON array from a single source line.
+            replacement_history: Vec<serde::de::IgnoredAny>,
+        }
+
+        // A complete replacement supersedes all earlier compactions and
+        // rollbacks. Only its suffix can invalidate it. Codex rollback counts
+        // real user turns, which cannot be inferred from response roles alone.
+        for (index, line) in self.lines.iter().enumerate().rev() {
+            let Ok(kind) = serde_json::from_slice::<CodexKind>(line.bytes) else {
+                if serde_json::from_slice::<Value>(line.bytes).is_ok_and(|value| value.is_object())
+                    && serde_json::from_slice::<UniqueRoot>(line.bytes).is_err()
+                {
+                    return Err(invalid("ambiguous fields in Codex history envelope"));
+                }
+                continue;
+            };
+            match kind.name.as_str() {
+                "compacted" => {
+                    let replacement = serde_json::from_slice::<Envelope<Replacement>>(line.bytes)
+                        .map_err(|_| {
+                            invalid(&format!(
+                                "Codex compaction on line {} requires an explicit replacement history array",
+                                line.number
+                            ))
+                        })?;
+                    if replacement.payload.replacement_history.len()
+                        > MAX_RECORDS - (self.lines.len() - 1)
+                    {
+                        return Err(invalid("expanded Codex history exceeds the record limit"));
+                    }
+                    return Ok(Some(index));
+                }
+                "event_msg" => {
+                    let Ok(event) = serde_json::from_slice::<Envelope<CodexKind>>(line.bytes)
+                    else {
+                        if serde_json::from_slice::<Envelope<Value>>(line.bytes)
+                            .is_ok_and(|entry| entry.payload.is_object())
+                            && serde_json::from_slice::<Envelope<UniqueRoot>>(line.bytes).is_err()
+                        {
+                            return Err(invalid("ambiguous fields in Codex history event"));
+                        }
+                        continue;
+                    };
+                    if event.payload.name == "thread_rolled_back"
+                        && !serde_json::from_slice::<Envelope<Rollback>>(line.bytes)
+                            .is_ok_and(|row| row.payload.num_turns == 0)
+                    {
+                        return Err(invalid(&format!(
+                            "Codex rollback on line {} requires turn-aware replay or a later replacement history",
+                            line.number
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn exclusion_reason(&self, index: usize) -> Option<&'static str> {
+        if self.excluded(index) {
+            Some("outside the selected Claude message ancestry")
+        } else if self.codex_checkpoint.is_some_and(|cut| index < cut)
+            && serde_json::from_slice::<CodexKind>(self.lines[index].bytes)
+                .ok()
+                .is_none_or(|kind| matches!(kind.name.as_str(), "response_item" | "compacted"))
+        {
+            Some("superseded by Codex replacement history")
+        } else {
+            None
+        }
     }
 
     pub(super) fn excluded(&self, line: usize) -> bool {
@@ -291,6 +381,12 @@ impl<'a> History<'a> {
         self.leaf = Some(nodes[leaf].id.clone());
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+struct CodexKind {
+    #[serde(rename = "type")]
+    name: String,
 }
 
 struct UniqueRoot;
