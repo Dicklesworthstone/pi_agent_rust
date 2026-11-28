@@ -18331,6 +18331,11 @@ class Readable extends Stream {
         catch (cause) { done(cause); }
       }, cause => callback(error || __streamToError(cause)));
     };
+    // A failed producer must wake an idle or backpressured Node consumer.
+    // Keep successful EOF demand-driven: a final read may still own a chunk.
+    reader.closed?.catch(error => {
+      if (!released && !readable.destroyed) readable.destroy(__streamToError(error));
+    });
     (async () => {
       try {
         while (await readable._waitForRead()) {
@@ -18702,6 +18707,7 @@ class Writable extends Stream {
     }
     let writer;
     let released = false;
+    let closing = false;
     const release = () => {
       if (released) return;
       released = true;
@@ -18715,6 +18721,7 @@ class Writable extends Stream {
           .catch((err) => callback(__streamToError(err)));
       },
       final(callback) {
+        closing = true;
         Promise.resolve().then(() => writer.close())
           .then(() => {
             release();
@@ -18731,6 +18738,13 @@ class Writable extends Stream {
     });
     // Validate options before taking exclusive ownership of the Web writer.
     writer = webWritable.getWriter();
+    writer.closed?.then(() => {
+      if (!closing && !released && !writable.destroyed) {
+        writable.destroy(__streamError("ERR_STREAM_PREMATURE_CLOSE", "Web writable closed before end"));
+      }
+    }, error => {
+      if (!released && !writable.destroyed) writable.destroy(__streamToError(error));
+    });
     return writable;
   }
 
@@ -33323,10 +33337,11 @@ mod tests {
         // Pipe fanout waits for every sink and retains asynchronous teardown errors.
         // Web writable bridges await write callbacks and own abort cleanup.
         // Pipeline abortion waits for teardown; finished owns only its observer.
+        // Idle Web adapters observe producer errors and release their locks.
         (
             "node:stream",
-            66_733,
-            "9957b823290a5d7e03aefc52d9d7dade1dfbcd6e3a405472cdc9f68f98d4d3a9",
+            67_380,
+            "7d59302f4d6cf3193c953a1b8da02a8ee0521bc77cb557fee04fedca3353fab3",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
@@ -49340,6 +49355,69 @@ globalThis.__spawn_abort_result = result;
             assert_eq!(result["closes"], json!(1));
             assert_eq!(result["destroyed"], json!(true));
         });
+    }
+
+    #[test]
+    fn pijs_idle_node_adapters_release_failed_web_endpoints() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, promises } = await import('node:stream');
+for (const [Web, Adapter] of [[ReadableStream, Readable], [WritableStream, Writable]]) {
+    for (const alreadyFailed of [false, true]) {
+        const failure = new Error('producer failed');
+        let controller, io = 0;
+        const web = new Web({ start(c) { controller = c; }, pull() { io++; }, write() { io++; } },
+            { highWaterMark: 0 });
+        if (alreadyFailed) controller.error(failure);
+        const node = Adapter.fromWeb(web);
+        const errors = [], closes = [];
+        node.on('error', error => errors.push(error));
+        node.on('close', () => closes.push(web.locked));
+        const outcome = promises.finished(node);
+        if (!alreadyFailed) controller.error(failure);
+        await rejectsWith(outcome, failure, 'finished reports the original Web failure');
+        check(errors.length === 1 && errors[0] === failure, 'one Node error per Web failure');
+        check(closes.length === 1 && !closes[0] && !web.locked, 'lock released before close');
+        check(io === 0, 'terminal observation does not read or write');
+    }
+}
+// A failed destination must tear down even when the source never produces a chunk.
+let controller, cancelled = 0;
+const web = new WritableStream({ start(c) { controller = c; } });
+const source = new Readable({ read() {}, destroy(error, done) { cancelled++; done(error); } });
+const sink = Writable.fromWeb(web);
+const pipe = promises.pipeline(source, sink);
+const failure = new Error('sink disconnected');
+controller.error(failure);
+await rejectsWith(pipe, failure, 'idle pipeline wakes on destination failure');
+check(cancelled === 1 && source.closed && sink.closed && !web.locked, 'both pipeline owners retired');
+
+const closed = new WritableStream();
+await closed.close();
+const premature = Writable.fromWeb(closed);
+const retired = new Promise(resolve => premature.once('close', resolve));
+const result = await settle(promises.finished(premature), 'previously closed destination');
+check(!result.ok && result.error.code === 'ERR_STREAM_PREMATURE_CLOSE', 'unexpected closure is reported');
+await success(retired, 'release previously closed destination');
+check(premature.closed && !closed.locked, 'unexpected closure releases the writer');
+
+// A successful closed promise can precede delivery of the final read or close callback.
+const buffered = new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(42)); c.close(); } });
+const input = Readable.fromWeb(buffered);
+await tick();
+const bytes = [];
+for await (const chunk of input) bytes.push(...chunk);
+check(bytes.join(',') === '42' && !buffered.locked, 'final queued bytes survive successful Web EOF');
+const output = new WritableStream({ write(chunk) { bytes.push(...chunk); } });
+const dest = Writable.fromWeb(output);
+const finish = promises.finished(dest);
+dest.end(Uint8Array.of(43));
+await success(finish, 'owned writer close');
+check(bytes.join(',') === '42,43' && dest.writableFinished && !output.locked, 'owned close succeeds');
+return checks;
+",
+            22,
+        );
     }
 
     #[test]
