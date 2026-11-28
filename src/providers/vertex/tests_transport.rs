@@ -594,14 +594,14 @@ fn global_vertex_routes_use_the_global_host_for_both_publishers() {
     ] {
         let provider = VertexProvider::new("test-model").with_publisher(publisher);
         assert_eq!(
-            provider.streaming_url("p", "global"),
+            provider.generation_url("p", "global"),
             format!(
                 "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/{publisher}/models/test-model:{method}"
             )
         );
         assert!(
             provider
-                .streaming_url("p", "us-east5")
+                .generation_url("p", "us-east5")
                 .starts_with("https://us-east5-aiplatform.googleapis.com/")
         );
     }
@@ -640,6 +640,6 @@ fn custom_vertex_endpoints_are_not_rewritten_by_transport_selection() {
         let provider = VertexProvider::new("test-model")
             .with_publisher(publisher)
             .with_endpoint_url(endpoint);
-        assert_eq!(provider.streaming_url("ignored", "global"), endpoint);
+        assert_eq!(provider.generation_url("ignored", "global"), endpoint);
     }
 }
