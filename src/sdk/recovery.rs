@@ -35,7 +35,8 @@ fn fence_session_persistence<T>(
 }
 
 /// One logical SDK call owns its terminal event, not any provider attempt.
-/// In particular, the raw AgentEnd precedes AgentSession's persistence step.
+/// Retries and recovery belong to the outer SDK turn even after each native
+/// attempt has persisted its own result.
 struct LogicalTurn {
     output: EventCallback,
     state: Arc<Mutex<LogicalTurnState>>,

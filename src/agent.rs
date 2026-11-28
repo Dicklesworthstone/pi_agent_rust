@@ -8415,9 +8415,11 @@ pub(crate) fn append_advisor_input_reset(
 /// One host-visible turn can contain a completed attempt plus advisor-driven
 /// continuations. Keep its terminal event until the final durable result;
 /// ordinary message/tool events and native extension lifecycle still stream.
+/// This boundary applies even when no advisor is configured: a completed
+/// provider response does not acknowledge the later Session or cost save.
 struct AdvisorTurn {
     on_event: AgentEventHandler,
-    terminal: Option<Arc<StdMutex<Option<AgentEvent>>>>,
+    terminal: Arc<StdMutex<Option<AgentEvent>>>,
     unpersisted_tool_effects: Arc<AtomicBool>,
     admission: ProviderAdmissionGate,
     cost_budget: Option<crate::cost::CostBudget>,
@@ -8429,10 +8431,7 @@ impl AdvisorTurn {
     fn new(session: &AgentSession, on_event: AgentEventHandler) -> Self {
         Self {
             on_event,
-            terminal: session
-                .advisor
-                .as_ref()
-                .map(|_| Arc::new(StdMutex::new(None))),
+            terminal: Arc::new(StdMutex::new(None)),
             unpersisted_tool_effects: Arc::clone(&session.agent.unpersisted_tool_effects),
             admission: session.provider_admission.clone(),
             cost_budget: session.agent.cost_budget().cloned(),
@@ -8448,10 +8447,7 @@ impl AdvisorTurn {
     }
 
     fn event_handler(&self) -> AgentEventHandler {
-        let Some(terminal) = &self.terminal else {
-            return Arc::clone(&self.on_event);
-        };
-        let terminal = Arc::clone(terminal);
+        let terminal = Arc::clone(&self.terminal);
         let on_event = Arc::clone(&self.on_event);
         Arc::new(move |event| {
             if let AgentEvent::AgentEnd {
@@ -8505,19 +8501,18 @@ impl AdvisorTurn {
     }
 
     fn finish(self, result: Result<AssistantMessage>) -> Result<AssistantMessage> {
-        if let Some(terminal) = &self.terminal {
-            let held = terminal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(mut event) = held {
-                if let Err(failure) = &result
-                    && let AgentEvent::AgentEnd { error, .. } = &mut event
-                {
-                    *error = Some(failure.to_string());
-                }
-                (self.on_event)(event);
+        let held = self
+            .terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut event) = held {
+            if let Err(failure) = &result
+                && let AgentEvent::AgentEnd { error, .. } = &mut event
+            {
+                *error = Some(failure.to_string());
             }
+            (self.on_event)(event);
         }
         result
     }
@@ -8540,10 +8535,8 @@ impl Drop for AdvisorTurn {
                 budget.quarantine(message);
             }
         }
-        let Some(terminal) = &self.terminal else {
-            return;
-        };
-        let held = terminal
+        let held = self
+            .terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -8556,7 +8549,8 @@ impl Drop for AdvisorTurn {
         }
         if let Some(mut event) = held {
             // The native attempt already produced this terminal, but its
-            // owning future was abandoned during review or publication.
+            // owning future was abandoned during persistence, review, or
+            // publication.
             if let AgentEvent::AgentEnd { error, .. } = &mut event {
                 error.get_or_insert_with(|| "Aborted".to_string());
             }
@@ -21602,6 +21596,283 @@ mod turn_event_tests {
             ];
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NativeTerminalEntry {
+        Text,
+        Content,
+        Continue,
+        Custom,
+    }
+
+    async fn terminal_test_session(cwd: &Path, saving: bool) -> AgentSession {
+        let mut stored = if saving {
+            Session::create_with_dir(Some(cwd.join("sessions")))
+        } else {
+            Session::in_memory()
+        };
+        stored.set_autosave_durability_mode(crate::session::AutosaveDurabilityMode::Strict);
+        // Continuation must have an accepted request to resume. The other
+        // entrypoints also retain this history, independently of their input.
+        stored.append_model_message(Message::User(UserMessage {
+            content: UserContent::Text("existing request".to_string()),
+            timestamp: 0,
+        }));
+        if saving {
+            stored.save().await.expect("save the existing request");
+        }
+        AgentSession::new(
+            Agent::new(
+                Arc::new(SingleShotProvider),
+                ToolRegistry::new(&[], cwd, None),
+                AgentConfig::default(),
+            ),
+            Arc::new(Mutex::new(stored)),
+            saving,
+            ResolvedCompactionSettings {
+                enabled: false,
+                ..ResolvedCompactionSettings::default()
+            },
+        )
+    }
+
+    async fn run_terminal_test_turn(
+        session: &mut AgentSession,
+        entry: NativeTerminalEntry,
+        on_event: AgentEventHandler,
+    ) -> Result<AssistantMessage> {
+        let on_event = move |event| on_event(event);
+        match entry {
+            NativeTerminalEntry::Text => session.run_text("request".to_string(), on_event).await,
+            NativeTerminalEntry::Content => {
+                session
+                    .run_with_content(
+                        vec![ContentBlock::Text(TextContent::new("request"))],
+                        on_event,
+                    )
+                    .await
+            }
+            NativeTerminalEntry::Continue => session.run_continue_with_abort(None, on_event).await,
+            NativeTerminalEntry::Custom => {
+                session
+                    .run_custom_message_with_abort(
+                        Message::Custom(CustomMessage {
+                            content: "extension request".to_string(),
+                            custom_type: "terminal-test".to_string(),
+                            display: true,
+                            details: None,
+                            timestamp: 0,
+                        }),
+                        None,
+                        on_event,
+                    )
+                    .await
+            }
+        }
+    }
+
+    fn disk_has_terminal_response(path: &Path) -> bool {
+        std::fs::read_to_string(path)
+            .expect("read the saved JSONL transcript")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid session row"))
+            .any(|row| {
+                row["type"] == "message"
+                    && row["message"]["role"] == "assistant"
+                    && row["message"]["content"][0]["text"] == "hello"
+            })
+    }
+
+    #[test]
+    fn native_agent_end_observes_the_completed_session_without_an_advisor() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for saving in [false, true] {
+                for entry in [
+                    NativeTerminalEntry::Text,
+                    NativeTerminalEntry::Content,
+                    NativeTerminalEntry::Continue,
+                    NativeTerminalEntry::Custom,
+                ] {
+                    let directory = tempfile::tempdir().expect("tempdir");
+                    let mut session = terminal_test_session(directory.path(), saving).await;
+                    assert!(session.advisor.is_none());
+                    let store = Arc::clone(&session.session);
+                    let events = Arc::new(StdMutex::new(Vec::new()));
+                    let observed = Arc::clone(&events);
+                    let on_event: AgentEventHandler = Arc::new(move |event| {
+                        if let AgentEvent::AgentEnd { error, .. } = &event {
+                            assert!(error.is_none(), "{entry:?}: {error:?}");
+                            let stored = store.try_lock().expect("terminal releases the store");
+                            assert!(
+                                stored.to_messages_for_current_path().iter().any(|message| {
+                                    matches!(
+                                        message,
+                                        Message::Assistant(message)
+                                            if matches!(message.content.as_slice(), [ContentBlock::Text(text)] if text.text == "hello")
+                                    )
+                                }),
+                                "{entry:?}: completion cannot precede the live transcript append"
+                            );
+                            if saving {
+                                assert!(
+                                    disk_has_terminal_response(stored.path.as_ref().unwrap()),
+                                    "{entry:?}: completion cannot precede its durable response"
+                                );
+                            }
+                        }
+                        observed.lock().unwrap().push(event);
+                    });
+                    let result = run_terminal_test_turn(&mut session, entry, on_event)
+                        .await
+                        .expect("completed native turn");
+                    assert_eq!(result.stop_reason, StopReason::Stop);
+                    let events = events.lock().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+                            .count(),
+                        1,
+                        "{entry:?}: exactly one terminal"
+                    );
+                    assert!(matches!(
+                        events.last(),
+                        Some(AgentEvent::AgentEnd { error: None, .. })
+                    ));
+                    assert!(events.iter().any(|event| matches!(
+                        event,
+                        AgentEvent::MessageEnd {
+                            message: Message::Assistant(_)
+                        }
+                    )));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn native_agent_end_reports_the_final_save_failure_for_every_entrypoint() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeTerminalEntry::Text,
+                NativeTerminalEntry::Content,
+                NativeTerminalEntry::Continue,
+                NativeTerminalEntry::Custom,
+            ] {
+                let directory = tempfile::tempdir().expect("tempdir");
+                let blocked = directory.path().join("directory-not-session.jsonl");
+                std::fs::create_dir(&blocked).expect("blocked save destination");
+                let mut session = terminal_test_session(directory.path(), true).await;
+                let store = Arc::clone(&session.session);
+                let original_path = store.try_lock().unwrap().path.clone().unwrap();
+                let events = Arc::new(StdMutex::new(Vec::new()));
+                let observed = Arc::clone(&events);
+                let injected = Arc::new(AtomicBool::new(false));
+                let inject_once = Arc::clone(&injected);
+                let on_event: AgentEventHandler = Arc::new(move |event| {
+                    if matches!(
+                        &event,
+                        AgentEvent::MessageEnd { message: Message::Assistant(message) }
+                            if message.stop_reason == StopReason::Stop
+                    ) {
+                        assert!(!inject_once.swap(true, Ordering::SeqCst));
+                        // Real filesystem failure after provider completion,
+                        // before its final transcript transaction.
+                        store.try_lock().unwrap().path = Some(blocked.clone());
+                    }
+                    observed.lock().unwrap().push(event);
+                });
+                let error = run_terminal_test_turn(&mut session, entry, on_event)
+                    .await
+                    .expect_err("the final save must fail");
+                assert!(injected.load(Ordering::SeqCst));
+                assert!(error.is_session_persistence(), "{entry:?}: {error}");
+                assert!(!disk_has_terminal_response(&original_path));
+                {
+                    let events = events.lock().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+                            .count(),
+                        1,
+                        "{entry:?}: no premature or duplicate terminal"
+                    );
+                    assert!(matches!(
+                        events.last(),
+                        Some(AgentEvent::AgentEnd { error: Some(terminal), .. })
+                            if terminal == &error.to_string()
+                    ));
+                }
+                let again = session
+                    .run_text("must remain fenced".to_string(), |_| {
+                        panic!("failed durability must refuse admission before events")
+                    })
+                    .await
+                    .expect_err("native re-entry remains quarantined");
+                assert!(again.is_session_persistence());
+            }
+        });
+    }
+
+    #[test]
+    fn native_terminal_guard_preserves_drop_and_callback_panic_boundaries() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let session = terminal_test_session(directory.path(), false).await;
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let observed = Arc::clone(&events);
+            let turn = AdvisorTurn::new(
+                &session,
+                Arc::new(move |event| {
+                    observed.lock().unwrap().push(event);
+                }),
+            );
+            let terminal = AgentEvent::AgentEnd {
+                session_id: Arc::from("native-terminal"),
+                messages: vec![Message::assistant(assistant_message("hello"))],
+                error: None,
+            };
+            turn.event_handler()(terminal.clone());
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "completion is still owned by the pending save"
+            );
+            drop(turn);
+            assert!(matches!(
+                events.lock().unwrap().as_slice(),
+                [AgentEvent::AgentEnd { error: Some(error), .. }] if error == "Aborted"
+            ));
+
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&callbacks);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let turn = AdvisorTurn::new(
+                    &session,
+                    Arc::new(move |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("host callback failed");
+                    }),
+                );
+                turn.event_handler()(terminal);
+                // Unwind after the terminal is held, before it is published.
+                turn.event_handler()(AgentEvent::CostWarning {
+                    spent: 1.0,
+                    threshold: 1.0,
+                    message: "post-response accounting".to_string(),
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(
+                callbacks.load(Ordering::SeqCst),
+                1,
+                "drop must not call a panicking host again"
+            );
+        });
     }
 
     struct PauseThenStopProvider {

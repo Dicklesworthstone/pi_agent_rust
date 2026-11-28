@@ -19,7 +19,7 @@ pub(crate) mod provider_code;
 
 /// Collect provider attempts into one externally visible logical turn.
 ///
-/// An attempt's `AgentEnd` is emitted before its session save, and recovery
+/// Native attempts publish `AgentEnd` after their session save, but recovery
 /// may continue through more attempts. Hosts must finish this state only
 /// after observing the final durable outcome and closing recovery events.
 /// Message and tool events continue streaming while their terminal payload
