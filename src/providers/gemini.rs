@@ -4,7 +4,7 @@
 //! supporting streaming responses and function calling (tool use).
 
 use crate::error::{Error, Result};
-use crate::http::client::{Client, RequestBuilder};
+use crate::http::client::{Client, RequestBuilder, Response};
 use crate::model::{
     AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, ToolCall, ToolResultMessage,
     Usage, UserContent,
@@ -13,8 +13,8 @@ use crate::models::CompatConfig;
 use crate::provider::{Context, Provider, StreamOptions, ToolDef};
 use crate::sse::SseStream;
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::{self, Stream};
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -38,6 +38,104 @@ pub(crate) const DEFAULT_MAX_TOKENS: u32 = 8192;
 // ============================================================================
 // Gemini Provider
 // ============================================================================
+
+/// Native Developer API and Google-publisher Vertex expose the same pair of
+/// generation RPCs with a shared request and response schema.
+#[derive(Clone, Copy)]
+pub(super) enum GenerationMode {
+    Streaming,
+    Complete,
+}
+
+impl GenerationMode {
+    pub(super) fn configured(compat: Option<&CompatConfig>) -> Self {
+        if compat.and_then(|config| config.supports_streaming) == Some(false) {
+            Self::Complete
+        } else {
+            Self::Streaming
+        }
+    }
+
+    pub(super) const fn method(self) -> &'static str {
+        match self {
+            Self::Streaming => "streamGenerateContent?alt=sse",
+            Self::Complete => "generateContent",
+        }
+    }
+
+    pub(super) const fn accept(self) -> &'static str {
+        match self {
+            Self::Streaming => "text/event-stream",
+            Self::Complete => "application/json",
+        }
+    }
+
+    pub(super) fn decode(
+        self,
+        response: Response,
+        model: String,
+        api: String,
+        provider: String,
+        observer: Option<crate::provider::UsageObserver>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+        // Some gateways return one completed reply to a streaming request.
+        // Decode according to the actual media type when it is supplied.
+        let mime = response
+            .headers()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        let json = mime.as_ref().is_some_and(|value| {
+            value == "application/json"
+                || (value.starts_with("application/") && value.ends_with("+json"))
+        });
+        if matches!(self, Self::Complete) && mime.is_some() && !json {
+            return Err(Error::provider(
+                provider,
+                "Expected a JSON generateContent response",
+            ));
+        }
+        if json || matches!(self, Self::Complete) {
+            // Buffer only on the consumer's first poll, preserving cancellation
+            // while waiting for a complete reply and the HTTP idle timeout.
+            let output = stream::once(async move {
+                const MAX_COMPLETION_BODY_BYTES: usize = 8 * 1024 * 1024;
+                let body = response.bytes_limited(MAX_COMPLETION_BODY_BYTES).await?;
+                let mut state =
+                    StreamState::new(SseStream::new(stream::empty()), model, api, provider)
+                        .with_usage_observer(observer);
+                state.process_completion(&body)?;
+                Ok::<_, Error>(state.into_stream(false))
+            });
+            return Ok(Box::pin(output.try_flatten().fuse()));
+        }
+        let state = StreamState::new(
+            SseStream::new(response.bytes_stream()),
+            model,
+            api,
+            provider,
+        )
+        .with_usage_observer(observer);
+        Ok(Box::pin(state.into_stream(false)))
+    }
+}
+
+/// The public agent events can carry a retained snapshot of the growing
+/// message. Charge up to start/delta/end per part plus the turn boundaries,
+/// using the entire wire body as a conservative size for each snapshot.
+fn completion_parts_fit(body_bytes: usize, parts: usize) -> bool {
+    const MAX_PARTS: usize = 4096;
+    const MAX_REPLAY_BYTES: usize = 128 * 1024 * 1024;
+    let events = parts.saturating_mul(3).saturating_add(2);
+    parts <= MAX_PARTS && body_bytes.saturating_mul(events) <= MAX_REPLAY_BYTES
+}
 
 /// Google Gemini API provider.
 pub struct GeminiProvider {
@@ -115,11 +213,12 @@ impl GeminiProvider {
         &self,
         url: &str,
         headers: &HashMap<String, String>,
+        mode: GenerationMode,
     ) -> Result<RequestBuilder<'_>> {
         let mut request = self
             .client
             .post(url)
-            .header("Accept", "text/event-stream")
+            .header("Accept", mode.accept())
             .header("Content-Type", "application/json");
         for (name, value) in headers {
             request = request.try_header(name, value)?;
@@ -129,6 +228,10 @@ impl GeminiProvider {
 
     /// Build the streaming URL.
     pub fn streaming_url(&self) -> String {
+        self.generation_url(GenerationMode::Streaming)
+    }
+
+    fn generation_url(&self, mode: GenerationMode) -> String {
         let base = {
             let trimmed = self.base_url.trim();
             if trimmed.is_empty() {
@@ -148,7 +251,7 @@ impl GeminiProvider {
         if self.google_cli_mode {
             format!("{base}/v1internal:streamGenerateContent?alt=sse")
         } else {
-            format!("{base}/models/{}:streamGenerateContent?alt=sse", self.model)
+            format!("{base}/models/{}:{}", self.model, mode.method())
         }
     }
 
@@ -282,7 +385,8 @@ impl Provider for GeminiProvider {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
         let request_body = self.build_request(context, options);
         let request_body = reasoning::prepare_request(&self.model, options, &request_body)?;
-        let url = self.streaming_url();
+        let mode = GenerationMode::configured(self.compat.as_ref());
+        let url = self.generation_url(mode);
         let mut headers = super::resolve_request_headers(
             self.compat
                 .as_ref()
@@ -408,7 +512,7 @@ impl Provider for GeminiProvider {
         // project. Never resolve the same raw header layer a second time.
         let upload_auth = files::UploadAuth::from_resolved_headers(&headers);
         // Reject invalid/over-budget request headers before uploading media.
-        let _ = self.developer_request(&url, &headers)?;
+        let _ = self.developer_request(&url, &headers, mode)?;
 
         let rewritten_body = super::offer_before_provider_request(
             options,
@@ -432,7 +536,7 @@ impl Provider for GeminiProvider {
             )
             .await?;
         let response = loop {
-            let request = self.developer_request(&url, &headers)?.json(&body)?;
+            let request = self.developer_request(&url, &headers, mode)?.json(&body)?;
             let response = Box::pin(request.send()).await?;
             let status = response.status();
             if (200..300).contains(&status) {
@@ -464,20 +568,13 @@ impl Provider for GeminiProvider {
             ));
         };
 
-        // Create SSE stream for streaming responses.
-        let event_source = SseStream::new(response.bytes_stream());
-
-        // Create stream state
-        let model = self.model.clone();
-        let api = self.api().to_string();
-        let provider = self.name().to_string();
-        let cloud_cli_mode = self.google_cli_mode;
-
-        let stream = StreamState::new(event_source, model, api, provider)
-            .with_usage_observer(options.usage_observer.clone())
-            .into_stream(cloud_cli_mode);
-
-        Ok(Box::pin(stream))
+        mode.decode(
+            response,
+            self.model.clone(),
+            self.api().to_string(),
+            self.name().to_string(),
+            options.usage_observer.clone(),
+        )
     }
 }
 
@@ -677,9 +774,54 @@ where
         self.process_response(response)
     }
 
-    fn process_response(&mut self, response: GeminiStreamResponse) -> Result<()> {
+    fn process_completion(&mut self, body: &[u8]) -> Result<()> {
+        // Serde also accepts positional arrays for structs. Only a native
+        // GenerateContentResponse object owns a completed turn.
+        if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(Error::api("Expected a Gemini completion JSON object"));
+        }
+        // Account for an intact usage receipt even when a sibling content
+        // field is malformed. Successful replies require only one decode.
+        let mut response: GeminiStreamResponse = match serde_json::from_slice(body) {
+            Ok(response) => response,
+            Err(error) => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Receipt {
+                    usage_metadata: Option<GeminiUsageMetadata>,
+                }
+                if let Ok(receipt) = serde_json::from_slice::<Receipt>(body) {
+                    self.observe_usage(receipt.usage_metadata)?;
+                }
+                return Err(wire::response_parse_error(error));
+            }
+        };
+        self.observe_usage(response.usage_metadata.take())?;
+        // A single JSON body can expand into many public events. Bound the
+        // batch before building their content snapshots.
+        if response.candidates.as_deref().is_some_and(|candidates| {
+            candidates.len() > 256
+                || candidates.iter().any(|candidate| {
+                    candidate.index.unwrap_or(0) == 0
+                        && candidate.content.as_ref().is_some_and(|content| {
+                            !completion_parts_fit(body.len(), content.parts.len())
+                        })
+                })
+        }) {
+            return Err(Error::api(
+                "Gemini completion exceeds the candidate or event replay limit",
+            ));
+        }
+        self.process_response(response)?;
+        // Validate the whole reply before releasing even the first tool event.
+        let terminal = self.finish_at_eof()?;
+        self.pending_events.push_back(terminal);
+        Ok(())
+    }
+
+    fn observe_usage(&mut self, metadata: Option<GeminiUsageMetadata>) -> Result<()> {
         // Usage chunks are cumulative and can omit individual counters.
-        if let Some(metadata) = response.usage_metadata {
+        if let Some(metadata) = metadata {
             self.usage_state.update(
                 &mut self.partial.usage,
                 metadata.prompt_token_count,
@@ -692,6 +834,12 @@ where
                 observer.observe(&self.partial.usage)?;
             }
         }
+
+        Ok(())
+    }
+
+    fn process_response(&mut self, response: GeminiStreamResponse) -> Result<()> {
+        self.observe_usage(response.usage_metadata)?;
 
         // A blocked prompt arrives as `promptFeedback.blockReason` with no
         // candidates and no finishReason: terminal, and an error rather
@@ -2686,8 +2834,207 @@ mod tests {
 
     #[derive(Debug)]
     struct CapturedRequest {
+        request_line: String,
         headers: HashMap<String, String>,
         body: String,
+    }
+
+    #[test]
+    fn native_routes_decode_complete_json_with_tools_thoughts_and_usage() {
+        let body = json!({
+            "candidates": [
+                {"index": 1, "content": {"parts": [{"text": "alternate"}]}, "finishReason": "STOP"},
+                {"index": 0, "content": {"parts": [
+                    {"text": "working", "thought": true, "thoughtSignature": "dGhvdWdodA=="},
+                    {"text": "checking"},
+                    {"functionCall": {"id": "r1", "name": "read", "args": {"path": "a.txt"}},
+                     "thoughtSignature": "Y2FsbA=="}
+                ]}, "finishReason": "STOP"}
+            ],
+            "usageMetadata": {"promptTokenCount": 11, "cachedContentTokenCount": 3,
+                              "candidatesTokenCount": 5, "thoughtsTokenCount": 2,
+                              "totalTokenCount": 18}
+        })
+        .to_string();
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for (vertex, streaming) in [(false, false), (true, false), (false, true)] {
+            let (base, requests) = spawn_test_server(200, "Application/JSON; charset=utf-8", &body);
+            let compat = Some(CompatConfig {
+                supports_streaming: Some(streaming),
+                ..Default::default()
+            });
+            let provider: Box<dyn Provider> = if vertex {
+                Box::new(
+                    crate::providers::vertex::VertexProvider::new("gemini-test")
+                        .with_project("p")
+                        .with_endpoint_url(format!("{base}/vertex:generateContent"))
+                        .with_compat(compat),
+                )
+            } else {
+                Box::new(
+                    GeminiProvider::new("gemini-test")
+                        .with_base_url(base)
+                        .with_compat(compat),
+                )
+            };
+            let events = runtime.block_on(async {
+                provider
+                    .stream(
+                        &Context::default(),
+                        &StreamOptions {
+                            api_key: Some("test-key".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("start request")
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .expect("complete response")
+            });
+            let request = requests
+                .recv_timeout(Duration::from_secs(2))
+                .expect("request");
+            let target = match (vertex, streaming) {
+                (true, _) => "/vertex:generateContent",
+                (false, true) => "/models/gemini-test:streamGenerateContent?alt=sse",
+                (false, false) => "/models/gemini-test:generateContent",
+            };
+            assert_eq!(request.request_line, format!("POST {target} HTTP/1.1"));
+            let accept = if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            assert_eq!(request.headers["accept"], accept);
+            let Some(StreamEvent::Done {
+                reason: StopReason::ToolUse,
+                message,
+            }) = events.last()
+            else {
+                panic!("missing tool completion: {events:?}");
+            };
+            assert_eq!(message.provider, provider.name());
+            assert_eq!(
+                (
+                    message.usage.input,
+                    message.usage.cache_read,
+                    message.usage.output,
+                    message.usage.total_tokens,
+                ),
+                (8, 3, 7, 18)
+            );
+            let [
+                ContentBlock::Thinking(thought),
+                ContentBlock::Text(text),
+                ContentBlock::ToolCall(call),
+            ] = message.content.as_slice()
+            else {
+                panic!("unexpected primary response: {:?}", message.content);
+            };
+            assert_eq!(thought.thinking_signature.as_deref(), Some("dGhvdWdodA=="));
+            assert_eq!(text.text, "checking");
+            assert_eq!(call.id, "r1");
+            assert_eq!(call.arguments["path"], "a.txt");
+            assert_eq!(call.thought_signature.as_deref(), Some("Y2FsbA=="));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallEnd {
+                    content_index: 2,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn complete_json_bounds_replay_of_a_large_prefix_before_queueing_events() {
+        let mut parts = vec![json!({"text": "a".repeat(512 * 1024)})];
+        parts.extend((0..100).map(|_| json!({"text": "b", "thoughtSignature": "c2ln"})));
+        let body = json!({
+            "candidates": [{"content": {"parts": parts}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 12}
+        })
+        .to_string();
+        let mut state = StreamState::new(
+            SseStream::new(stream::empty()),
+            "gemini-test".into(),
+            "google-generative-ai".into(),
+            "google".into(),
+        );
+        let error = state.process_completion(body.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("event replay limit"));
+        assert!(state.pending_events.is_empty());
+        assert!(state.partial.content.is_empty());
+        assert_eq!(state.partial.usage.input, 12);
+        assert!(completion_parts_fit(8 * 1024 * 1024, 1));
+        assert!(!completion_parts_fit(8 * 1024 * 1024, 4096));
+        assert!(!completion_parts_fit(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn complete_json_validates_the_entire_batch_before_emitting_events() {
+        let call = json!({"functionCall": {"id": "one", "name": "read", "args": {}}});
+        let receipt = json!({"promptTokenCount": 17, "candidatesTokenCount": 3});
+        let failed = [
+            json!({"content": {"parts": [call]}}),
+            json!({"content": {"parts": [call, call]}, "finishReason": "STOP"}),
+            json!({"content": {"parts": [call, {"thought": "invalid", "text": "private"}]},
+                   "finishReason": "STOP"}),
+        ];
+        for candidate in failed {
+            let mut state = StreamState::new(
+                SseStream::new(stream::empty()),
+                "gemini-test".into(),
+                "google-generative-ai".into(),
+                "google".into(),
+            );
+            let raw = json!({"usageMetadata": receipt, "candidates": [candidate]}).to_string();
+            assert!(state.process_completion(raw.as_bytes()).is_err());
+            assert_eq!(state.partial.usage.total_tokens, 20);
+        }
+
+        let mut state = StreamState::new(
+            SseStream::new(stream::empty()),
+            "gemini-test".into(),
+            "google-generative-ai".into(),
+            "google".into(),
+        );
+        let positional =
+            json!([[{"content": {"parts": [call]}, "finishReason": "STOP"}], null, null]);
+        assert!(
+            state
+                .process_completion(positional.to_string().as_bytes())
+                .is_err()
+        );
+        let truncated =
+            json!({"candidates": [{"content": {"parts": [call]}, "finishReason": "MAX_TOKENS"}]});
+        state
+            .process_completion(truncated.to_string().as_bytes())
+            .unwrap();
+        assert!(matches!(
+            state.pending_events.pop_front(),
+            Some(StreamEvent::Done { reason: StopReason::Error, message }) if message.content.is_empty()
+        ));
+        assert!(state.pending_events.is_empty());
+
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let body = json!({"candidates": [{"content": {"parts": [call]}}]}).to_string();
+        let (base, _requests) = spawn_test_server(200, "application/json", &body);
+        let provider = GeminiProvider::new("gemini-test").with_base_url(base);
+        runtime.block_on(async {
+            let options = StreamOptions {
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            };
+            let mut events = provider
+                .stream(&Context::default(), &options)
+                .await
+                .unwrap();
+            assert!(events.next().await.unwrap().is_err());
+            assert!(events.next().await.is_none());
+            assert!(events.next().await.is_none());
+        });
     }
 
     #[test]
@@ -2988,6 +3335,11 @@ mod tests {
         }
 
         tx.send(CapturedRequest {
+            request_line: header_text
+                .lines()
+                .next()
+                .expect("request line")
+                .to_string(),
             headers,
             body: String::from_utf8_lossy(&request_body).to_string(),
         })

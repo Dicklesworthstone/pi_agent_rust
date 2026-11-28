@@ -17,11 +17,12 @@ use crate::model::StreamEvent;
 use crate::model::{ContentBlock, StopReason, TextContent};
 use crate::models::CompatConfig;
 use crate::provider::{Context, Provider, StreamOptions};
+#[cfg(any(test, feature = "fuzzing"))]
+use crate::providers::gemini::StreamState;
 use crate::providers::gemini::{
     self, GeminiContent, GeminiFunctionCallingConfig, GeminiGenerationConfig, GeminiPart,
-    GeminiRequest, GeminiTool, GeminiToolConfig, StreamState,
+    GeminiRequest, GeminiTool, GeminiToolConfig, GenerationMode,
 };
-use crate::sse::SseStream;
 use async_trait::async_trait;
 #[cfg(test)]
 use futures::StreamExt;
@@ -151,11 +152,11 @@ impl VertexProvider {
             .unwrap_or_else(|_| VERTEX_DEFAULT_REGION.to_string())
     }
 
-    /// Build the streaming endpoint URL.
+    /// Build the configured generation endpoint URL.
     ///
     /// Google models: `.../publishers/google/models/{model}:streamGenerateContent`
     /// Anthropic models: `.../publishers/anthropic/models/{model}:streamRawPredict`
-    fn streaming_url(&self, project: &str, location: &str) -> String {
+    fn generation_url(&self, project: &str, location: &str) -> String {
         if let Some(url) = &self.endpoint_url_override {
             return url.clone();
         }
@@ -163,7 +164,7 @@ impl VertexProvider {
         let method = if self.publisher == "anthropic" {
             "streamRawPredict"
         } else {
-            "streamGenerateContent?alt=sse"
+            GenerationMode::configured(self.compat.as_ref()).method()
         };
         // Global requests use the unprefixed host, not the non-existent
         // global-aiplatform.googleapis.com endpoint.
@@ -278,7 +279,7 @@ impl Provider for VertexProvider {
         })?;
         let project = self.resolve_project()?;
         let location = self.resolve_location();
-        let url = self.streaming_url(&project, &location);
+        let url = self.generation_url(&project, &location);
 
         if self.publisher == "anthropic" {
             let provider = super::anthropic::AnthropicProvider::new(self.model.clone())
@@ -292,7 +293,8 @@ impl Provider for VertexProvider {
         // Apply the same native thinking contract as Developer API and CLI.
         let request_body = self.build_gemini_request(context, options);
         let request_body = gemini::reasoning::prepare_request(&self.model, options, &request_body)?;
-        let mut request = self.client.post(&url).header("Accept", "text/event-stream");
+        let mode = GenerationMode::configured(self.compat.as_ref());
+        let mut request = self.client.post(&url).header("Accept", mode.accept());
         if let Some(headers) = self
             .compat
             .as_ref()
@@ -339,19 +341,13 @@ impl Provider for VertexProvider {
             ));
         }
 
-        // Google-native Vertex shares the exact decoder, content lifecycle,
-        // usage state and terminal-error handling with the other Google routes.
-        let state = StreamState::new(
-            SseStream::new(response.bytes_stream()),
+        mode.decode(
+            response,
             self.model.clone(),
             self.api().to_string(),
             self.name().to_string(),
-        );
-        Ok(Box::pin(
-            state
-                .with_usage_observer(options.usage_observer.clone())
-                .into_stream(false),
-        ))
+            options.usage_observer.clone(),
+        )
     }
 }
 
@@ -523,10 +519,22 @@ mod tests {
             .with_project("my-project")
             .with_location("us-central1");
 
-        let url = provider.streaming_url("my-project", "us-central1");
+        let url = provider.generation_url("my-project", "us-central1");
         assert_eq!(
             url,
             "https://us-central1-aiplatform.googleapis.com/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn google_publisher_uses_generate_content_on_a_nonstreaming_route() {
+        let provider = VertexProvider::new("gemini-test").with_compat(Some(CompatConfig {
+            supports_streaming: Some(false),
+            ..Default::default()
+        }));
+        assert_eq!(
+            provider.generation_url("p", "global"),
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-test:generateContent"
         );
     }
 
@@ -537,7 +545,7 @@ mod tests {
             .with_location("europe-west1")
             .with_publisher("anthropic");
 
-        let url = provider.streaming_url("my-project", "europe-west1");
+        let url = provider.generation_url("my-project", "europe-west1");
         assert_eq!(
             url,
             "https://europe-west1-aiplatform.googleapis.com/v1/projects/my-project/locations/europe-west1/publishers/anthropic/models/claude-sonnet-4-20250514:streamRawPredict"
@@ -549,7 +557,7 @@ mod tests {
         let provider =
             VertexProvider::new("gemini-2.0-flash").with_endpoint_url("http://127.0.0.1:8080/mock");
 
-        let url = provider.streaming_url("ignored", "ignored");
+        let url = provider.generation_url("ignored", "ignored");
         assert_eq!(url, "http://127.0.0.1:8080/mock");
     }
 
