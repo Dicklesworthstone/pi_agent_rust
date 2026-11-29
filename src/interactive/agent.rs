@@ -3313,6 +3313,9 @@ After approving access in the browser, press Enter in Pi to complete login."
         }.to_string());
         if let Some(message) = self.messages.get_mut(card.message_index) {
             message.content = lines.join("\n");
+            // Streaming reuses the finalized-message prefix without checking
+            // content hashes. In-place cursor and checkbox edits invalidate it.
+            self.message_render_cache.invalidate_prefix();
         }
     }
 
@@ -3452,6 +3455,7 @@ After approving access in the browser, press Enter in Pi to complete login."
         content.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
         if let Some(message) = self.messages.get_mut(nav.message_index) {
             message.content = content;
+            self.message_render_cache.invalidate_prefix();
         }
     }
 
@@ -5298,6 +5302,77 @@ mod stream_delta_batcher_tests {
     fn build_test_app() -> PiApp {
         let (app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
         app
+    }
+
+    #[test]
+    fn ask_navigation_updates_rendered_cursor_and_checks_during_streaming() {
+        let mut app = build_test_app();
+        let ask_tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        ask_tool.register_channel_ui_request_for_tests("streaming-ask");
+        app.ask_tool = Some(ask_tool);
+        app.agent_state = AgentState::Processing;
+        app.current_response = "Streaming response".to_string();
+        let request = serde_json::from_value(json!({
+            "questions": [{
+                "question": "Choose tools?",
+                "multi": true,
+                "options": [{"label": "Alpha"}, {"label": "Beta"}]
+            }]
+        }))
+        .expect("valid ask request");
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+            id: "streaming-ask".to_string(),
+            request,
+        }));
+        let before = app.build_conversation_content();
+        assert!(before.contains("> [ ] 1) Alpha"), "{before}");
+        assert!(app.prefix_cache_valid_for_test(), "prime the streaming cache");
+        let message_count = app.messages.len();
+
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        let moved = app.build_conversation_content();
+        assert!(moved.contains("> [ ] 2) Beta"), "{moved}");
+        assert!(!moved.contains("> [ ] 1) Alpha"), "{moved}");
+        assert!(app.prefix_cache_valid_for_test());
+
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+        let checked = app.build_conversation_content();
+        assert!(checked.contains("> [x] 2) Beta"), "{checked}");
+        assert!(!checked.contains("> [ ] 2) Beta"), "{checked}");
+        assert_eq!(app.messages.len(), message_count);
+        assert!(
+            app.active_ask_ui.is_some(),
+            "navigation must not answer the card"
+        );
+    }
+
+    #[test]
+    fn extension_navigation_updates_rendered_cursor_with_a_cached_thinking_tail() {
+        for (method, initial, moved) in [
+            ("select", "> 1) Alpha", "> 2) Beta"),
+            ("confirm", "> 2) No", "> 1) Yes"),
+        ] {
+            let mut app = build_test_app();
+            app.agent_state = AgentState::Processing;
+            app.current_thinking = "Pending reasoning".to_string();
+            app.thinking_visible = false;
+            let _ = app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+                "streaming-extension",
+                method,
+                json!({"title": "Choose?", "options": ["Alpha", "Beta"]}),
+            )));
+            let before = app.build_conversation_content();
+            assert!(before.contains(initial), "{method}: {before}");
+            assert!(app.prefix_cache_valid_for_test(), "prime the streaming cache");
+            let message_count = app.messages.len();
+
+            let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+            let after = app.build_conversation_content();
+            assert!(after.contains(moved), "{method}: {after}");
+            assert!(!after.contains(initial), "{method}: {after}");
+            assert_eq!(app.messages.len(), message_count);
+            assert!(app.active_extension_ui.is_some());
+        }
     }
 
     #[test]

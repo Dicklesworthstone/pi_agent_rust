@@ -4907,13 +4907,27 @@ impl PiFtuiModel {
         }
     }
 
-    /// Intercept only unmodified navigation keys while the reply editor is
-    /// empty. Typed numbers, labels, and arbitrary Other text remain editable.
+    /// Physical Enter/Escape belong to the card even with custom editor
+    /// bindings. Arrows and Space select options only while the reply editor
+    /// is empty, leaving typed numbers, labels, and Other text editable.
     fn handle_ask_navigation(&mut self, key: &ftui::KeyEvent) -> bool {
-        if !key.modifiers.is_empty() || !self.input.text().trim().is_empty() {
+        if !key.modifiers.is_empty() || self.active_ask.is_none() {
             return false;
         }
-        let Some(ask) = self.active_ask.as_mut() else { return false };
+        if key.code == KeyCode::Escape {
+            self.cancel_active_ask();
+            return true;
+        }
+        if !self.input.text().trim().is_empty() {
+            if key.code == KeyCode::Enter {
+                self.submit_ask_answer();
+                return true;
+            }
+            return false;
+        }
+        let Some(ask) = self.active_ask.as_mut() else {
+            return false;
+        };
         let question = &ask.request.request.questions[ask.question_index];
         let count = question.options.len();
         if count == 0 { return false; }
@@ -4982,15 +4996,27 @@ impl PiFtuiModel {
         }
     }
 
-    /// The input editor retains priority when text is present, so explicit
-    /// yes/no, numeric selectors, and custom input remain fully compatible.
+    /// Confirmation and selection cards own physical Enter/Escape regardless
+    /// of editor bindings. Text input/editor requests keep their submission
+    /// behavior, and typed replies retain normal editing keys.
     fn handle_ext_navigation(&mut self, key: &ftui::KeyEvent) -> bool {
-        if !key.modifiers.is_empty() || !self.input.text().trim().is_empty() {
+        if !key.modifiers.is_empty() || self.active_ext.is_none() {
             return false;
+        }
+        if key.code == KeyCode::Escape {
+            self.cancel_active_ext();
+            return true;
         }
         let Some(request) = self.active_ext.as_ref() else { return false };
         let Some(nav) = self.active_ext_navigation.as_mut() else { return false };
         if request.id != nav.request_id { return false; }
+        if !self.input.text().trim().is_empty() {
+            if key.code == KeyCode::Enter {
+                self.submit_ext_answer();
+                return true;
+            }
+            return false;
+        }
         let choices = match request.method.as_str() {
             "confirm" => 2,
             "select" => request.payload.get("options").and_then(serde_json::Value::as_array).map_or(0, Vec::len),
@@ -5024,6 +5050,16 @@ impl PiFtuiModel {
                 request_id,
                 response: AskResponse { answers, dismissed },
             });
+        }
+    }
+
+    fn cancel_active_ask(&mut self) {
+        if let Some(ask) = self.active_ask.take() {
+            self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
+            self.scroll_from_tail = 0;
+            self.send_ask_reply(ask.request.id, Vec::new(), true);
+            self.input.set_text("");
+            self.maybe_activate_queued_ext();
         }
     }
 
@@ -7560,9 +7596,6 @@ impl PiFtuiModel {
                 if !key_event_is_input(key) {
                     return Cmd::none();
                 }
-                if self.handle_ask_navigation(key) || self.handle_ext_navigation(key) {
-                    return Cmd::none();
-                }
                 // OMP semantics, independent of the catalog: ctrl+c clears
                 // the editor, and a second press within the window quits. A
                 // single stray press used to end the session, draft and all.
@@ -7669,6 +7702,13 @@ impl PiFtuiModel {
                     // A picker selection may have armed a busy operation
                     // (model switch, session load); start its spinner chain.
                     return self.take_busy_tick();
+                }
+
+                // A visible picker/custom overlay owns the keyboard ahead
+                // of any question card underneath it. Otherwise the card's
+                // advertised keys take precedence over editor bindings.
+                if self.handle_ask_navigation(key) || self.handle_ext_navigation(key) {
+                    return Cmd::none();
                 }
 
                 // Resolve through the shared keybinding catalog so user
@@ -7871,14 +7911,7 @@ impl PiFtuiModel {
                         return Cmd::quit();
                     }
                     Some(AppAction::Interrupt) if self.active_ask.is_some() => {
-                        // Escape dismisses the pending ask card.
-                        if let Some(ask) = self.active_ask.take() {
-                            self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
-                            self.scroll_from_tail = 0;
-                            self.send_ask_reply(ask.request.id, Vec::new(), true);
-                            self.input.set_text("");
-                            self.maybe_activate_queued_ext();
-                        }
+                        self.cancel_active_ask();
                         return Cmd::none();
                     }
                     Some(AppAction::Interrupt) if self.active_ext.is_some() => {
@@ -22528,6 +22561,143 @@ mod tests {
         type_str(&mut sim, "custom input");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("custom input")));
+    }
+
+    #[test]
+    fn ask_modal_keys_preserve_typed_answers_and_drafts_with_remapped_editor() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_ask_reply_channel(reply_tx)
+            .with_keybindings(keybindings_from_json(r#"{"submit": [], "interrupt": []}"#));
+        model.input.set_text("parked draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+
+        for (id, raw, multi, selected, other) in [
+            ("number", "2", false, vec!["two"], None),
+            ("multiple", "1, 3", true, vec!["one", "three"], None),
+            ("other", "custom answer", false, Vec::new(), Some("custom answer")),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                id,
+                vec![question("Choose?", &["one", "two", "three"], multi)],
+            ))));
+            assert!(sim.model().input.is_empty());
+            type_str(&mut sim, raw);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = reply_rx.try_recv().expect("physical Enter answers the card");
+            assert_eq!(reply.request_id, id);
+            assert!(!reply.response.dismissed);
+            assert_eq!(reply.response.answers[0].selected, selected);
+            assert_eq!(reply.response.answers[0].other.as_deref(), other);
+            assert_eq!(sim.model().input.text(), "parked draft");
+        }
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "cancel",
+            vec![question("Choose?", &["one", "two"], false)],
+        ))));
+        type_str(&mut sim, "unfinished answer");
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("physical Escape cancels the card");
+        assert!(reply.response.dismissed);
+        assert!(reply.response.answers.is_empty());
+        assert!(sim.model().active_ask.is_none());
+        assert_eq!(sim.model().input.text(), "parked draft");
+        assert!(reply_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn extension_modal_keys_preserve_typed_choices_with_remapped_editor() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_ext_reply_channel(reply_tx)
+            .with_keybindings(keybindings_from_json(r#"{"submit": [], "interrupt": []}"#));
+        model.input.set_text("parked draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+
+        for (method, payload, expected) in [
+            (
+                "confirm",
+                serde_json::json!({"title": "Approve?"}),
+                serde_json::json!(false),
+            ),
+            (
+                "select",
+                serde_json::json!({
+                    "title": "Target",
+                    "options": [
+                        {"label": "Staging", "value": "stage"},
+                        {"label": "Production", "value": "prod"}
+                    ]
+                }),
+                serde_json::json!("prod"),
+            ),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+                ExtensionUiRequest::new(method, method, payload),
+            )));
+            type_str(&mut sim, "2");
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = reply_rx.try_recv().expect("typed choice submitted");
+            assert_eq!(reply.value, Some(expected));
+            assert!(!reply.cancelled);
+            assert_eq!(sim.model().input.text(), "parked draft");
+        }
+
+        for method in ["confirm", "select", "input", "editor"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+                ExtensionUiRequest::new(
+                    method,
+                    method,
+                    serde_json::json!({"title": "Cancel?", "options": ["one", "two"]}),
+                ),
+            )));
+            type_str(&mut sim, "unfinished reply");
+            sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+            let reply = reply_rx.try_recv().expect("Escape cancels every prompt kind");
+            assert!(reply.cancelled);
+            assert!(reply.value.is_none());
+            assert!(sim.model().active_ext.is_none());
+            assert!(sim.model().active_ext_navigation.is_none());
+            assert_eq!(sim.model().input.text(), "parked draft");
+        }
+    }
+
+    #[test]
+    fn prompt_navigation_waits_until_the_visible_picker_closes() {
+        for close_key in [KeyCode::Enter, KeyCode::Escape] {
+            let (_agent_tx, agent_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+            let mut model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+            model.picker = Some(PickerOverlay::new(
+                "Theme",
+                vec!["dark".to_string(), "light".to_string()],
+                Vec::new(),
+                PickerKind::Theme,
+            ));
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                "under-picker",
+                vec![question("Choose?", &["one", "two"], false)],
+            ))));
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            assert_eq!(sim.model().picker.as_ref().unwrap().selected, 1);
+            assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
+            sim.inject_event(key(close_key, Modifiers::empty()));
+            assert!(sim.model().picker.is_none());
+            assert!(sim.model().active_ask.is_some());
+            assert!(reply_rx.try_recv().is_err(), "picker keys must not answer the question");
+
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = reply_rx.try_recv().expect("question regains keyboard focus");
+            assert_eq!(reply.response.answers[0].selected, vec!["two"]);
+        }
     }
 
     #[test]

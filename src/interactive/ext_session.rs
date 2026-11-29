@@ -688,7 +688,9 @@ pub fn parse_extension_ui_response(
         "confirm" => {
             let value = match trimmed.to_lowercase().as_str() {
                 "y" | "yes" | "true" | "1" => true,
-                "n" | "no" | "false" | "0" => false,
+                // The keyboard picker labels No as option 2. Keep 0 as the
+                // legacy numeric alias while accepting the displayed number.
+                "n" | "no" | "false" | "0" | "2" => false,
                 _ => {
                     return Err("Invalid confirmation. Enter yes/no, or 'cancel'.".to_string());
                 }
@@ -1256,6 +1258,43 @@ mod tests {
             format_extension_ui_prompt(&request),
             "[trusted-extension] select: Choose\n  1) First forged visible\n\nEnter a number, label, or 'cancel'."
         );
+    }
+
+    #[test]
+    fn confirmation_numbers_match_picker_choices_and_preserve_legacy_aliases() {
+        for request in [
+            ExtensionUiRequest::new("numeric-confirm", "confirm", json!({})),
+            ExtensionUiRequest::new_capability_prompt(
+                "numeric-capability",
+                "test-extension",
+                "exec",
+                json!({}),
+            ),
+        ] {
+            for (input, allow) in [("1", true), ("2", false), ("0", false), ("no", false)] {
+                let response = parse_extension_ui_response(&request, input)
+                    .expect("displayed and legacy numeric choices must parse");
+                assert_eq!(response.id, request.id);
+                assert!(!response.cancelled);
+                let expected = if request.is_capability_prompt() {
+                    json!({"allow": allow, "persist": false, "remember": false})
+                } else {
+                    json!(allow)
+                };
+                assert_eq!(response.value, Some(expected), "input: {input}");
+            }
+
+            for invalid in ["3", "-1", "", "2nd"] {
+                assert!(
+                    parse_extension_ui_response(&request, invalid).is_err(),
+                    "out-of-range or incomplete input must not resolve: {invalid:?}"
+                );
+            }
+            let cancelled = parse_extension_ui_response(&request, "cancel")
+                .expect("cancel remains a dismissal");
+            assert!(cancelled.cancelled);
+            assert!(cancelled.value.is_none());
+        }
     }
 
     #[test]

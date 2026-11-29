@@ -4194,14 +4194,6 @@ impl PiApp {
                 return self.handle_capability_prompt_key(key);
             }
 
-            // Ask cards own the arrows and Space while the reply editor is
-            // empty. Typed numbers/labels/free text retain the old path.
-            if self.handle_ask_card_navigation(key)
-                || self.handle_extension_card_navigation(key)
-            {
-                return None;
-            }
-
             // Branch picker modal captures all input while active.
             if self.branch_picker.is_some() {
                 return self.handle_branch_picker_key(key);
@@ -4461,6 +4453,15 @@ impl PiApp {
                         return None;
                     }
                 }
+            }
+
+            // Prompt navigation follows modal pickers so an arrow or Enter
+            // cannot answer a card hidden behind a selector. It still takes
+            // priority over editor bindings and completion acceptance.
+            if self.handle_ask_card_navigation(key)
+                || self.handle_extension_card_navigation(key)
+            {
+                return None;
             }
 
             // Handle autocomplete navigation when dropdown is open.

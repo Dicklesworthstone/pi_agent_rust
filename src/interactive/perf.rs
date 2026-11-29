@@ -1666,6 +1666,13 @@ impl MessageRenderCache {
         // with the current generation — no explicit flag needed.
     }
 
+    /// Rebuild the finalized-message prefix after an in-place message edit.
+    /// Keep individual entries: changed content misses its hash key, while
+    /// unchanged transcript messages retain their rendered output.
+    pub(super) fn invalidate_prefix(&self) {
+        self.prefix_message_count.set(0);
+    }
+
     /// Clear all cached entries and the prefix. Used on `/clear` or
     /// conversation reset.
     pub(super) fn clear(&self) {
@@ -1768,7 +1775,7 @@ impl MessageRenderCache {
     /// message count. The prefix is stale when:
     /// - The message count changed (messages added/removed)
     /// - The render-cache generation advanced (theme/resize/toggle)
-    /// - The prefix is empty and there are messages to render
+    /// - The prefix was explicitly invalidated after an in-place edit
     pub(super) const fn prefix_valid(&self, message_count: usize) -> bool {
         message_count > 0
             && self.prefix_message_count.get() == message_count
@@ -3182,6 +3189,43 @@ mod tests {
         // Simulate theme change / resize / toggle
         cache.invalidate_all();
         assert!(!cache.prefix_valid(3));
+    }
+
+    #[test]
+    fn prefix_invalidation_preserves_unchanged_message_entries() {
+        let cache = MessageRenderCache::new();
+        let history = ConversationMessage::new(MessageRole::User, "Prior turn".to_string(), None);
+        let mut card =
+            ConversationMessage::new(MessageRole::System, "> 1) Alpha".to_string(), None);
+        let history_key = MessageRenderCache::compute_key(&history, false, true);
+        let card_key = MessageRenderCache::compute_key(&card, false, true);
+        cache.put(0, history_key.clone(), "rendered-history\n".to_string());
+        cache.put(1, card_key, "rendered-alpha".to_string());
+        cache.prefix_set("rendered-history\nrendered-alpha", 2);
+        assert!(cache.prefix_valid(2));
+
+        card.content = "> 2) Beta".to_string();
+        let updated_key = MessageRenderCache::compute_key(&card, false, true);
+        cache.invalidate_prefix();
+        assert!(!cache.prefix_valid(2));
+        assert!(
+            !cache.prefix_valid(0),
+            "an invalidated prefix is never reusable"
+        );
+
+        let mut rebuilt = String::new();
+        assert!(cache.append_cached(&mut rebuilt, 0, &history_key));
+        assert_eq!(rebuilt, "rendered-history\n");
+        assert!(!cache.append_cached(&mut rebuilt, 1, &updated_key));
+        assert_eq!(
+            rebuilt, "rendered-history\n",
+            "a miss must not append stale text"
+        );
+        cache.put(1, updated_key.clone(), "rendered-beta".to_string());
+        assert!(cache.append_cached(&mut rebuilt, 1, &updated_key));
+        cache.prefix_set(&rebuilt, 2);
+        assert!(cache.prefix_valid(2));
+        assert_eq!(cache.prefix_get(), "rendered-history\nrendered-beta");
     }
 
     #[test]
