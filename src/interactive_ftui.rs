@@ -4621,7 +4621,7 @@ impl PiFtuiModel {
                     self.autocomplete.close();
                     self.capture_preexisting_card_draft();
                     self.push_ask_card(&request, 0);
-                    let card_entry = self.transcript.len() - 1;
+                    let card_entry = self.transcript.len().saturating_sub(1);
                     self.active_ask = Some(ActiveAsk {
                         request,
                         question_index: 0,
@@ -4875,12 +4875,21 @@ impl PiFtuiModel {
 
     /// Update the visible option cursor without appending a new transcript entry.
     fn refresh_ask_card(&mut self) {
-        let Some(ask) = self.active_ask.as_ref() else { return };
-        let question = &ask.request.request.questions[ask.question_index];
+        let Some(ask) = self.active_ask.as_ref() else {
+            return;
+        };
+        let Some(question) = ask.request.request.questions.get(ask.question_index) else {
+            return;
+        };
         let mut lines: Vec<String> = crate::ask::format_question_card(
-            question, ask.question_index, ask.request.request.questions.len(),
-        ).lines().map(str::to_string).collect();
-        for (i, _) in question.options.iter().enumerate() {
+            question,
+            ask.question_index,
+            ask.request.request.questions.len(),
+        )
+        .lines()
+        .map(str::to_string)
+        .collect();
+        for i in 0..question.options.len() {
             let prefix = format!("  {}) ", i + 1);
             if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
                 let rest = line.strip_prefix(&prefix).unwrap_or("").to_string();
@@ -4894,7 +4903,8 @@ impl PiFtuiModel {
             }
         }
         lines.push(if question.multi {
-            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)".to_string()
+            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
+                .to_string()
         } else {
             "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)".to_string()
         });
@@ -4928,9 +4938,13 @@ impl PiFtuiModel {
         let Some(ask) = self.active_ask.as_mut() else {
             return false;
         };
-        let question = &ask.request.request.questions[ask.question_index];
+        let Some(question) = ask.request.request.questions.get(ask.question_index) else {
+            return false;
+        };
         let count = question.options.len();
-        if count == 0 { return false; }
+        if count == 0 {
+            return false;
+        }
         match key.code {
             KeyCode::Up => ask.selected = (ask.selected + count - 1) % count,
             KeyCode::Down => ask.selected = (ask.selected + 1) % count,
@@ -4943,10 +4957,16 @@ impl PiFtuiModel {
             }
             KeyCode::Enter => {
                 let answer = if question.multi {
-                    if ask.checked.is_empty() { return true; }
+                    if ask.checked.is_empty() {
+                        return true;
+                    }
                     let mut choices = ask.checked.clone();
                     choices.sort_unstable();
-                    choices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ")
+                    choices
+                        .iter()
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 } else {
                     (ask.selected + 1).to_string()
                 };
@@ -4965,14 +4985,24 @@ impl PiFtuiModel {
     /// Redraw only the active extension card; never mutate a retired prompt's
     /// transcript entry or append a new entry for each arrow press.
     fn refresh_ext_card(&mut self) {
-        let Some(request) = self.active_ext.as_ref() else { return };
-        let Some(nav) = self.active_ext_navigation.as_ref() else { return };
-        if request.id != nav.request_id { return; }
+        let Some(request) = self.active_ext.as_ref() else {
+            return;
+        };
+        let Some(nav) = self.active_ext_navigation.as_ref() else {
+            return;
+        };
+        if request.id != nav.request_id {
+            return;
+        }
         let mut text = format_extension_ui_prompt(request).trim_end().to_string();
         match request.method.as_str() {
             "confirm" => {
-                text.push_str("\n");
-                text.push_str(if nav.selected == 0 { "> 1) Yes\n  2) No" } else { "  1) Yes\n> 2) No" });
+                text.push('\n');
+                text.push_str(if nav.selected == 0 {
+                    "> 1) Yes\n  2) No"
+                } else {
+                    "  1) Yes\n> 2) No"
+                });
             }
             "select" => {
                 let prefix = format!("  {}) ", nav.selected + 1);
@@ -5007,9 +5037,15 @@ impl PiFtuiModel {
             self.cancel_active_ext();
             return true;
         }
-        let Some(request) = self.active_ext.as_ref() else { return false };
-        let Some(nav) = self.active_ext_navigation.as_mut() else { return false };
-        if request.id != nav.request_id { return false; }
+        let Some(request) = self.active_ext.as_ref() else {
+            return false;
+        };
+        let Some(nav) = self.active_ext_navigation.as_mut() else {
+            return false;
+        };
+        if request.id != nav.request_id {
+            return false;
+        }
         if !self.input.text().trim().is_empty() {
             if key.code == KeyCode::Enter {
                 self.submit_ext_answer();
@@ -5019,16 +5055,26 @@ impl PiFtuiModel {
         }
         let choices = match request.method.as_str() {
             "confirm" => 2,
-            "select" => request.payload.get("options").and_then(serde_json::Value::as_array).map_or(0, Vec::len),
+            "select" => request
+                .payload
+                .get("options")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
             _ => 0,
         };
-        if choices == 0 { return false; }
+        if choices == 0 {
+            return false;
+        }
         match key.code {
             KeyCode::Up => nav.selected = (nav.selected + choices - 1) % choices,
             KeyCode::Down => nav.selected = (nav.selected + 1) % choices,
             KeyCode::Enter => {
                 let answer = if request.method == "confirm" {
-                    if nav.selected == 0 { "yes".to_string() } else { "no".to_string() }
+                    if nav.selected == 0 {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    }
                 } else {
                     (nav.selected + 1).to_string()
                 };
@@ -5133,7 +5179,7 @@ impl PiFtuiModel {
                     ask.question_index = next;
                     ask.selected = 0;
                     ask.checked.clear();
-                    ask.card_entry = self.transcript.len() - 1;
+                    ask.card_entry = self.transcript.len().saturating_sub(1);
                     self.active_ask = Some(ask);
                     self.refresh_ask_card();
                 } else {
@@ -8537,13 +8583,23 @@ impl PiFtuiModel {
         self.active_ext_navigation = match request.method.as_str() {
             // Confirmations default to the safe, non-approving choice.
             "confirm" => Some(ActiveExtNavigation {
-                request_id: request.id.clone(), selected: 1,
-                card_entry: self.transcript.len() - 1,
+                request_id: request.id.clone(),
+                selected: 1,
+                card_entry: self.transcript.len().saturating_sub(1),
             }),
-            "select" if request.payload.get("options").and_then(serde_json::Value::as_array).is_some_and(|options| !options.is_empty()) => Some(ActiveExtNavigation {
-                request_id: request.id.clone(), selected: 0,
-                card_entry: self.transcript.len() - 1,
-            }),
+            "select"
+                if request
+                    .payload
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|options| !options.is_empty()) =>
+            {
+                Some(ActiveExtNavigation {
+                    request_id: request.id.clone(),
+                    selected: 0,
+                    card_entry: self.transcript.len().saturating_sub(1),
+                })
+            }
             _ => None,
         };
         self.active_ext = Some(request);
@@ -22427,14 +22483,16 @@ mod tests {
         sim.init();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
-            "keyboard", vec![
+            "keyboard",
+            vec![
                 question("Pick?", &["one", "two", "three"], false),
                 question("Several?", &["alpha", "beta", "gamma"], true),
             ],
         ))));
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 1);
-        let card = &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
+        let card =
+            &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
         assert!(card.contains("> 2) two"), "{card}");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert_eq!(sim.model().active_ask.as_ref().unwrap().question_index, 1);
@@ -22457,15 +22515,22 @@ mod tests {
         sim.init();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
-            "multi-wrap", vec![question("Choose?", &["first", "second", "third"], true)],
+            "multi-wrap",
+            vec![question("Choose?", &["first", "second", "third"], true)],
         ))));
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-        assert!(reply_rx.try_recv().is_err(), "empty selection is not a response");
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "empty selection is not a response"
+        );
         sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
         assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 2);
         sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
         sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
-        assert!(sim.model().active_ask.as_ref().unwrap().checked.is_empty(), "Space toggles off");
+        assert!(
+            sim.model().active_ask.as_ref().unwrap().checked.is_empty(),
+            "Space toggles off"
+        );
         sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
@@ -22484,17 +22549,28 @@ mod tests {
         sim.init();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
-            "other", vec![question("Choose?", &["yes", "no"], false)],
+            "other",
+            vec![question("Choose?", &["yes", "no"], false)],
         ))));
         type_str(&mut sim, "custom answer");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let reply = reply_rx.try_recv().expect("custom answer");
-        assert_eq!(reply.response.answers[0].other.as_deref(), Some("custom answer"));
+        assert_eq!(
+            reply.response.answers[0].other.as_deref(),
+            Some("custom answer")
+        );
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
-            "escape", vec![question("Choose?", &["yes", "no"], false)],
+            "escape",
+            vec![question("Choose?", &["yes", "no"], false)],
         ))));
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
-        assert!(reply_rx.try_recv().expect("escape reply").response.dismissed);
+        assert!(
+            reply_rx
+                .try_recv()
+                .expect("escape reply")
+                .response
+                .dismissed
+        );
     }
 
     #[test]
@@ -22505,26 +22581,45 @@ mod tests {
         let mut sim = ProgramSimulator::new(model);
         sim.init();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
-        let confirm = |id| ExtensionUiRequest::new(
-            id, "confirm", serde_json::json!({"title":"Run a command?","message":"Approve?"}),
-        );
+        let confirm = |id| {
+            ExtensionUiRequest::new(
+                id,
+                "confirm",
+                serde_json::json!({"title":"Run a command?","message":"Approve?"}),
+            )
+        };
         sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("deny"))));
-        let nav = sim.model().active_ext_navigation.as_ref().expect("confirm has focus");
+        let nav = sim
+            .model()
+            .active_ext_navigation
+            .as_ref()
+            .expect("confirm has focus");
         assert_eq!(nav.selected, 1, "confirm must default to No");
-        assert!(sim.model().transcript[nav.card_entry].text.contains("> 2) No"));
+        assert!(
+            sim.model().transcript[nav.card_entry]
+                .text
+                .contains("> 2) No")
+        );
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let denied = reply_rx.try_recv().expect("no response");
         assert_eq!(denied.value, Some(serde_json::Value::Bool(false)));
         assert!(!denied.cancelled);
 
-        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("allow"))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm(
+            "allow",
+        ))));
         sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
-        assert_eq!(sim.model().active_ext_navigation.as_ref().unwrap().selected, 0);
+        assert_eq!(
+            sim.model().active_ext_navigation.as_ref().unwrap().selected,
+            0
+        );
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let allowed = reply_rx.try_recv().expect("yes response");
         assert_eq!(allowed.value, Some(serde_json::Value::Bool(true)));
 
-        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("escape"))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm(
+            "escape",
+        ))));
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
         assert!(reply_rx.try_recv().expect("escape reply").cancelled);
         assert!(sim.model().active_ext_navigation.is_none());
@@ -22538,29 +22633,48 @@ mod tests {
         let mut sim = ProgramSimulator::new(model);
         sim.init();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
-        let select = |id| ExtensionUiRequest::new(id, "select", serde_json::json!({
-            "title":"Target",
-            "options":[{"label":"Staging","value":"stage"},{"label":"Production","value":"prod"}]
-        }));
+        let select = |id| {
+            ExtensionUiRequest::new(
+                id,
+                "select",
+                serde_json::json!({
+                    "title":"Target",
+                    "options":[{"label":"Staging","value":"stage"},{"label":"Production","value":"prod"}]
+                }),
+            )
+        };
         sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(select("arrow"))));
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         let nav = sim.model().active_ext_navigation.as_ref().unwrap();
-        assert!(sim.model().transcript[nav.card_entry].text.contains("> 2) Production"));
+        assert!(
+            sim.model().transcript[nav.card_entry]
+                .text
+                .contains("> 2) Production")
+        );
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("prod")));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!("prod"))
+        );
 
         sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(select("typed"))));
         type_str(&mut sim, "1");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("stage")));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!("stage"))
+        );
 
         sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
-            ExtensionUiRequest::new("free", "input", serde_json::json!({"title":"Text"}))
+            ExtensionUiRequest::new("free", "input", serde_json::json!({"title":"Text"})),
         )));
         assert!(sim.model().active_ext_navigation.is_none());
         type_str(&mut sim, "custom input");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("custom input")));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!("custom input"))
+        );
     }
 
     #[test]
@@ -22577,7 +22691,13 @@ mod tests {
         for (id, raw, multi, selected, other) in [
             ("number", "2", false, vec!["two"], None),
             ("multiple", "1, 3", true, vec!["one", "three"], None),
-            ("other", "custom answer", false, Vec::new(), Some("custom answer")),
+            (
+                "other",
+                "custom answer",
+                false,
+                Vec::new(),
+                Some("custom answer"),
+            ),
         ] {
             sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
                 id,
@@ -22586,7 +22706,9 @@ mod tests {
             assert!(sim.model().input.is_empty());
             type_str(&mut sim, raw);
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-            let reply = reply_rx.try_recv().expect("physical Enter answers the card");
+            let reply = reply_rx
+                .try_recv()
+                .expect("physical Enter answers the card");
             assert_eq!(reply.request_id, id);
             assert!(!reply.response.dismissed);
             assert_eq!(reply.response.answers[0].selected, selected);
@@ -22600,7 +22722,9 @@ mod tests {
         ))));
         type_str(&mut sim, "unfinished answer");
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
-        let reply = reply_rx.try_recv().expect("physical Escape cancels the card");
+        let reply = reply_rx
+            .try_recv()
+            .expect("physical Escape cancels the card");
         assert!(reply.response.dismissed);
         assert!(reply.response.answers.is_empty());
         assert!(sim.model().active_ask.is_none());
@@ -22658,7 +22782,9 @@ mod tests {
             )));
             type_str(&mut sim, "unfinished reply");
             sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
-            let reply = reply_rx.try_recv().expect("Escape cancels every prompt kind");
+            let reply = reply_rx
+                .try_recv()
+                .expect("Escape cancels every prompt kind");
             assert!(reply.cancelled);
             assert!(reply.value.is_none());
             assert!(sim.model().active_ext.is_none());
@@ -22691,11 +22817,16 @@ mod tests {
             sim.inject_event(key(close_key, Modifiers::empty()));
             assert!(sim.model().picker.is_none());
             assert!(sim.model().active_ask.is_some());
-            assert!(reply_rx.try_recv().is_err(), "picker keys must not answer the question");
+            assert!(
+                reply_rx.try_recv().is_err(),
+                "picker keys must not answer the question"
+            );
 
             sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-            let reply = reply_rx.try_recv().expect("question regains keyboard focus");
+            let reply = reply_rx
+                .try_recv()
+                .expect("question regains keyboard focus");
             assert_eq!(reply.response.answers[0].selected, vec!["two"]);
         }
     }

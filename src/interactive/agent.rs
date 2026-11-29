@@ -3288,12 +3288,21 @@ After approving access in the browser, press Enter in Pi to complete login."
     /// Update only the current ask message so arrow presses neither grow the
     /// transcript nor rewrite a later async agent message.
     pub(super) fn refresh_active_ask_card(&mut self) {
-        let Some(card) = self.active_ask_ui.as_ref() else { return };
-        let Some(question) = card.request.request.questions.get(card.question_index) else { return };
+        let Some(card) = self.active_ask_ui.as_ref() else {
+            return;
+        };
+        let Some(question) = card.request.request.questions.get(card.question_index) else {
+            return;
+        };
         let mut lines: Vec<String> = crate::ask::format_question_card(
-            question, card.question_index, card.request.request.questions.len(),
-        ).lines().map(str::to_string).collect();
-        for (i, _) in question.options.iter().enumerate() {
+            question,
+            card.question_index,
+            card.request.request.questions.len(),
+        )
+        .lines()
+        .map(str::to_string)
+        .collect();
+        for i in 0..question.options.len() {
             let prefix = format!("  {}) ", i + 1);
             if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
                 let rest = line.strip_prefix(&prefix).unwrap_or("").to_string();
@@ -3306,11 +3315,14 @@ After approving access in the browser, press Enter in Pi to complete login."
                 };
             }
         }
-        lines.push(if question.multi {
-            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
-        } else {
-            "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
-        }.to_string());
+        lines.push(
+            if question.multi {
+                "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
+            } else {
+                "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
+            }
+            .to_string(),
+        );
         if let Some(message) = self.messages.get_mut(card.message_index) {
             message.content = lines.join("\n");
             // Streaming reuses the finalized-message prefix without checking
@@ -3429,13 +3441,19 @@ After approving access in the browser, press Enter in Pi to complete login."
     /// Redraw the focused extension row in place; the original host formatter
     /// remains authoritative for provenance and sanitization.
     pub(super) fn refresh_active_extension_card(&mut self) {
-        let Some(request) = self.active_extension_ui.as_ref() else { return };
-        let Some(nav) = self.active_extension_ui_navigation.as_ref() else { return };
-        if request.id != nav.request_id { return; }
+        let Some(request) = self.active_extension_ui.as_ref() else {
+            return;
+        };
+        let Some(nav) = self.active_extension_ui_navigation.as_ref() else {
+            return;
+        };
+        if request.id != nav.request_id {
+            return;
+        }
         let mut content = format_extension_ui_prompt(request).trim_end().to_string();
         match request.method.as_str() {
             "confirm" => {
-                content.push_str("\n");
+                content.push('\n');
                 content.push_str(if nav.selected == 0 {
                     "> 1) Yes\n  2) No"
                 } else {
@@ -3623,13 +3641,19 @@ After approving access in the browser, press Enter in Pi to complete login."
                     selected: 1,
                     message_index,
                 }),
-                "select" if next.payload.get("options")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|options| !options.is_empty()) => Some(ActiveExtensionNavigation {
+                "select"
+                    if next
+                        .payload
+                        .get("options")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|options| !options.is_empty()) =>
+                {
+                    Some(ActiveExtensionNavigation {
                         request_id: next.id.clone(),
                         selected: 0,
                         message_index,
-                    }),
+                    })
+                }
                 _ => None,
             };
             self.active_extension_ui = Some(next);
@@ -5326,7 +5350,10 @@ mod stream_delta_batcher_tests {
         }));
         let before = app.build_conversation_content();
         assert!(before.contains("> [ ] 1) Alpha"), "{before}");
-        assert!(app.prefix_cache_valid_for_test(), "prime the streaming cache");
+        assert!(
+            app.prefix_cache_valid_for_test(),
+            "prime the streaming cache"
+        );
         let message_count = app.messages.len();
 
         let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
@@ -5363,7 +5390,10 @@ mod stream_delta_batcher_tests {
             )));
             let before = app.build_conversation_content();
             assert!(before.contains(initial), "{method}: {before}");
-            assert!(app.prefix_cache_valid_for_test(), "prime the streaming cache");
+            assert!(
+                app.prefix_cache_valid_for_test(),
+                "prime the streaming cache"
+            );
             let message_count = app.messages.len();
 
             let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));

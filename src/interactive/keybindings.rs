@@ -1449,8 +1449,7 @@ mod tests {
         let mut app = build_test_app(current.clone(), vec![current]);
         let dir = tempfile::tempdir().expect("keybindings directory");
         let path = dir.path().join("keybindings.json");
-        std::fs::write(&path, r#"{"submit": [], "interrupt": []}"#)
-            .expect("write keybindings");
+        std::fs::write(&path, r#"{"submit": [], "interrupt": []}"#).expect("write keybindings");
         app.keybindings = KeyBindings::load(&path).expect("load keybindings");
         app
     }
@@ -1544,7 +1543,14 @@ mod tests {
         app.extensions = Some(manager.clone());
 
         for (id, method, input, key, expected, cancelled) in [
-            ("select", "select", "2", KeyType::Enter, Some(json!("b")), false),
+            (
+                "select",
+                "select",
+                "2",
+                KeyType::Enter,
+                Some(json!("b")),
+                false,
+            ),
             (
                 "confirm",
                 "confirm",
@@ -1563,17 +1569,19 @@ mod tests {
                 true,
             ),
         ] {
-            let mut pending = Box::pin(manager.request_ui(
-                ExtensionUiRequest::new(
-                    id,
-                    method,
-                    json!({"title": "Choose", "options": [
-                        {"label": "Alpha", "value": "a"},
-                        {"label": "Beta", "value": "b"}
-                    ]}),
-                )
-                .with_timeout_ms(5_000),
-            ));
+            let mut pending = Box::pin(
+                manager.request_ui(
+                    ExtensionUiRequest::new(
+                        id,
+                        method,
+                        json!({"title": "Choose", "options": [
+                            {"label": "Alpha", "value": "a"},
+                            {"label": "Beta", "value": "b"}
+                        ]}),
+                    )
+                    .with_timeout_ms(5_000),
+                ),
+            );
             let request = runtime().block_on(async {
                 assert!(futures::poll!(pending.as_mut()).is_pending());
                 rx.recv(&Cx::for_request())
@@ -1655,18 +1663,20 @@ mod tests {
                     assert_eq!(card.selected, 0);
                     assert!(card.checked.is_empty());
                     assert!(app.dismiss_active_ask_ui());
-                    let _ = app.handle_pi_message(PiMsg::ExtensionUiRequest(
-                        ExtensionUiRequest::new(
+                    let _ =
+                        app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
                             "modified-extension",
                             "confirm",
                             json!({"title": "Approve?"}),
-                        ),
-                    ));
+                        )));
                 }
                 InputCardKind::Extension => {
                     assert!(app.active_extension_ui.is_some());
                     assert_eq!(
-                        app.active_extension_ui_navigation.as_ref().unwrap().selected,
+                        app.active_extension_ui_navigation
+                            .as_ref()
+                            .unwrap()
+                            .selected,
                         1
                     );
                 }
