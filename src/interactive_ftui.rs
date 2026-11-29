@@ -16313,6 +16313,9 @@ mod tests {
             ),
             question_index: 0,
             answers: Vec::new(),
+            selected: 0,
+            checked: Vec::new(),
+            card_entry: 0,
         });
         model.input.set_text("local answer");
         for input in [web_key("y"), web_key("Enter"), WebRemoteInput::Abort] {
@@ -31669,6 +31672,9 @@ mod tests {
                             ),
                             question_index: 0,
                             answers: Vec::new(),
+                            selected: 0,
+                            checked: Vec::new(),
+                            card_entry: 0,
                         });
                     }
                     "extension" => {

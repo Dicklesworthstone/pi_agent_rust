@@ -3318,7 +3318,7 @@ After approving access in the browser, press Enter in Pi to complete login."
 
     /// Handle one line of input for the active ask card. Returns `true`
     /// when the input was consumed by the card.
-    fn handle_ask_ui_input(&mut self, message: &str) -> bool {
+    pub(super) fn handle_ask_ui_input(&mut self, message: &str) -> bool {
         let Some(mut card) = self.active_ask_ui.take() else {
             return false;
         };
@@ -3457,7 +3457,7 @@ After approving access in the browser, press Enter in Pi to complete login."
 
     /// Resolve an ACTIVE extension text-card by parsing the editor line.
     /// Mirrors the ask-side bookkeeping (bd-1qol9).
-    fn resolve_active_extension_ui_with_line(&mut self, message: &str) -> bool {
+    pub(super) fn resolve_active_extension_ui_with_line(&mut self, message: &str) -> bool {
         let Some(active) = self.active_extension_ui.take() else {
             return false;
         };
