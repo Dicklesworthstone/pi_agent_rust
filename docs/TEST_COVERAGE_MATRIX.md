@@ -728,8 +728,11 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/acp/client_files/tests.rs` | Test suite for `src/acp/client_files.rs` | Test module. |
 | `src/acp/client_terminals.rs` | ACP editor-mediated client terminal bridge | `src/acp/client_terminals/tests.rs`. |
 | `src/acp/client_terminals/tests.rs` | Test suite for `src/acp/client_terminals.rs` | Test module. |
+| `src/acp/elicitation.rs` | Native clarification questions over ACP negotiated form elicitation | Unit (in-module tests); `src/acp/recovery_tests.rs`. |
+| `src/acp/planning.rs` | ACP v1 editor plan selection and exact-proposal review | Unit; `src/acp/recovery_tests.rs`. |
 | `src/agent/sampling.rs` | Agent sampling bridge for MCP/extension completion requests | Unit; exercised through `src/agent.rs` and MCP sampling suites. |
 | `src/agent_hub/ipc/cost.rs` | Child-to-parent cost accounting over authenticated hub IPC | Unit; exercised through `tests/agent_hub.rs`. |
+| `src/agent_hub/session_tests.rs` | Test suite for live session, invocation, and native tool hub isolation | Test module. |
 | `src/agent_hub/wait/result_tests.rs` | Test suite for hub wait result projection | Test module. |
 | `src/archive_read/tar.rs` | Bounded read-only TAR archive navigation | `src/archive_read/tar/tests.rs`. |
 | `src/archive_read/tar/tests.rs` | Test suite for `src/archive_read/tar.rs` | Test module. |
@@ -777,6 +780,7 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/tools/bash_capture_tests.rs` | Test suite for bash output capture and spilling | Test module. |
 | `src/tools/client_files.rs` | Client-delegated file tool execution adapter | Exercised through `src/acp/client_files/tests.rs`. |
 | `src/tools/client_terminals.rs` | Client-delegated terminal tool execution adapter | Exercised through `src/acp/client_terminals/tests.rs`. |
+| `src/tools/grep_context.rs` | Bounded streaming LF-line context renderer for `grep` search backends | Unit; exercised through `src/tools.rs` grep tests and `tests/tools_conformance.rs`. |
 | `src/tools/interim_response.rs` | Interim streaming tool status payloads | Unit; exercised through `src/tools.rs` tests. |
 | `src/tools/notebook_tests.rs` | Test suite for `.ipynb` read/edit tool integration | Test module. |
 | `src/undo/journal.rs` | Durable undo/redo file-mutation journal | Unit; exercised through `src/undo.rs` tests. |
