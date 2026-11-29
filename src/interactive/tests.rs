@@ -1099,6 +1099,91 @@ fn ask_card_answer_is_not_queued_as_steering_while_agent_busy() {
     assert_eq!(app.agent_state, AgentState::ToolRunning);
 }
 
+#[test]
+fn classic_extension_confirm_and_select_support_arrows_and_preserve_typed_input() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let manager = crate::extensions::ExtensionManager::new();
+    let (ui_tx, mut ui_rx) = mpsc::channel(8);
+    manager.set_ui_sender(ui_tx);
+    app.extensions = Some(manager.clone());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut ask = |app: &mut PiApp, request: ExtensionUiRequest,
+                   keys: &[KeyType]| {
+        let mut request_future = Box::pin(manager.request_ui(request.with_timeout_ms(50)));
+        let delivered = runtime.block_on(async {
+            assert!(futures::poll!(request_future.as_mut()).is_pending());
+            let cx = asupersync::Cx::for_request();
+            ui_rx.recv(&cx).await.expect("extension request delivered")
+        });
+        app.handle_pi_message(PiMsg::ExtensionUiRequest(delivered));
+        for &code in keys {
+            let _ = app.update(Message::new(KeyMsg::from_type(code)));
+        }
+        runtime.block_on(request_future)
+            .expect("prompt resolves").expect("extension response")
+    };
+
+    // A bare Enter is a denial; explicit Up+Enter is an approval.
+    let confirm = |id| ExtensionUiRequest::new(
+        id, "confirm", json!({"title":"Approve?","message":"Run?"})
+    );
+    let denied = ask(&mut app, confirm("confirm-no"), &[KeyType::Enter]);
+    assert_eq!(denied.value, Some(json!(false)));
+    let allowed = ask(&mut app, confirm("confirm-yes"), &[KeyType::Up, KeyType::Enter]);
+    assert_eq!(allowed.value, Some(json!(true)));
+    let cancelled = ask(&mut app, confirm("confirm-cancel"), &[KeyType::Esc]);
+    assert!(cancelled.cancelled);
+
+    let select = |id| ExtensionUiRequest::new(id, "select", json!({
+        "title":"Deploy",
+        "options":[{"label":"Test","value":"test"},{"label":"Production","value":"prod"}]
+    }));
+    let chosen = ask(&mut app, select("select-arrow"), &[KeyType::Down, KeyType::Enter]);
+    assert_eq!(chosen.value, Some(json!("prod")));
+    // Numeric replies still work with the existing parser.
+    let mut request_future = Box::pin(manager.request_ui(select("select-typed").with_timeout_ms(50)));
+    let delivered = runtime.block_on(async {
+        assert!(futures::poll!(request_future.as_mut()).is_pending());
+        let cx = asupersync::Cx::for_request();
+        ui_rx.recv(&cx).await.expect("typed request delivered")
+    });
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(delivered));
+    app.input.set_value("1");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert_eq!(
+        runtime.block_on(request_future).unwrap().unwrap().value,
+        Some(json!("test"))
+    );
+    assert!(app.active_extension_ui_navigation.is_none());
+}
+
+#[test]
+fn classic_extension_navigation_only_updates_its_current_card() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+        "selection", "select", json!({
+            "title":"Target", "options":["one","two","three"]
+        })
+    )));
+    let nav = app.active_extension_ui_navigation.as_ref().expect("selection navigation");
+    let original_index = nav.message_index;
+    assert_eq!(nav.selected, 0);
+    let before = app.messages.len();
+    // Up wraps and updates the original card instead of emitting new lines.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+    let nav = app.active_extension_ui_navigation.as_ref().unwrap();
+    assert_eq!(nav.selected, 2);
+    assert!(app.messages[original_index].content.contains("> 3) three"));
+    assert_eq!(app.messages.len(), before);
+    // Input-only prompts never appropriate arrows for selection.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(ext_input_card("input", "Free text?")));
+    assert!(app.active_extension_ui_navigation.is_none());
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+}
+
 /// bd-1qol9 harness helpers: a minimal text-answer extension card.
 fn ext_input_card(id: &str, prompt_text: &str) -> ExtensionUiRequest {
     ExtensionUiRequest::new(

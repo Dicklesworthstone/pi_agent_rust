@@ -2236,6 +2236,16 @@ pub(crate) struct ActiveAskCard {
     pub(crate) message_index: usize,
 }
 
+/// The focused row for a generic extension confirmation/selection prompt.
+/// Never share focus across requests: a retired approval may not influence
+/// the next modal promoted by the FIFO input-card queue.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveExtensionNavigation {
+    pub(crate) request_id: String,
+    pub(crate) selected: usize,
+    pub(crate) message_index: usize,
+}
+
 /// Which kind of input card currently owns the editor (bd-1qol9).
 ///
 /// Exactly one may be active at a time; `PiApp::input_card_order` preserves
@@ -3338,6 +3348,7 @@ pub struct PiApp {
     extension_compacting: Arc<AtomicBool>,
     extension_ui_queue: VecDeque<ExtensionUiRequest>,
     active_extension_ui: Option<ExtensionUiRequest>,
+    active_extension_ui_navigation: Option<ActiveExtensionNavigation>,
     /// Ask-tool picker state (bd-cv653.3.8): the shared tool handle for
     /// answering, queued requests, and the in-flight card.
     ask_tool: Option<crate::ask::AskTool>,
@@ -3859,6 +3870,7 @@ impl PiApp {
             extension_compacting: extension_compacting.clone(),
             extension_ui_queue: VecDeque::new(),
             active_extension_ui: None,
+            active_extension_ui_navigation: None,
             ask_tool: None,
             ask_ui_queue: VecDeque::new(),
             active_ask_ui: None,
@@ -4184,7 +4196,9 @@ impl PiApp {
 
             // Ask cards own the arrows and Space while the reply editor is
             // empty. Typed numbers/labels/free text retain the old path.
-            if self.handle_ask_card_navigation(key) {
+            if self.handle_ask_card_navigation(key)
+                || self.handle_extension_card_navigation(key)
+            {
                 return None;
             }
 

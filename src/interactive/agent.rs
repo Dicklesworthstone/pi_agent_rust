@@ -2612,6 +2612,7 @@ After approving access in the browser, press Enter in Pi to complete login."
             self.finish_ask_ui(&card, true);
         }
         if let Some(active) = self.active_extension_ui.take() {
+            self.active_extension_ui_navigation = None;
             self.send_extension_ui_response_quiet(ExtensionUiResponse {
                 id: active.id,
                 value: None,
@@ -3422,6 +3423,38 @@ After approving access in the browser, press Enter in Pi to complete login."
         self.complete_input_card_transition(InputCardKind::Ask);
     }
 
+    /// Redraw the focused extension row in place; the original host formatter
+    /// remains authoritative for provenance and sanitization.
+    pub(super) fn refresh_active_extension_card(&mut self) {
+        let Some(request) = self.active_extension_ui.as_ref() else { return };
+        let Some(nav) = self.active_extension_ui_navigation.as_ref() else { return };
+        if request.id != nav.request_id { return; }
+        let mut content = format_extension_ui_prompt(request).trim_end().to_string();
+        match request.method.as_str() {
+            "confirm" => {
+                content.push_str("\n");
+                content.push_str(if nav.selected == 0 {
+                    "> 1) Yes\n  2) No"
+                } else {
+                    "  1) Yes\n> 2) No"
+                });
+            }
+            "select" => {
+                let prefix = format!("  {}) ", nav.selected + 1);
+                let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+                if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
+                    *line = format!("> {}", line.trim_start());
+                }
+                content = lines.join("\n");
+            }
+            _ => return,
+        }
+        content.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
+        if let Some(message) = self.messages.get_mut(nav.message_index) {
+            message.content = content;
+        }
+    }
+
     /// Resolve an ACTIVE extension text-card by parsing the editor line.
     /// Mirrors the ask-side bookkeeping (bd-1qol9).
     fn resolve_active_extension_ui_with_line(&mut self, message: &str) -> bool {
@@ -3430,6 +3463,7 @@ After approving access in the browser, press Enter in Pi to complete login."
         };
         match parse_extension_ui_response(&active, message) {
             Ok(response) => {
+                self.active_extension_ui_navigation = None;
                 self.send_extension_ui_response(response);
                 self.complete_input_card_transition(InputCardKind::Extension);
             }
@@ -3514,6 +3548,7 @@ After approving access in the browser, press Enter in Pi to complete login."
             Some(InputCardKind::Ask) => self.dismiss_active_ask_ui(),
             Some(InputCardKind::Extension) => {
                 if let Some(active) = self.active_extension_ui.take() {
+                    self.active_extension_ui_navigation = None;
                     self.send_extension_ui_response_quiet(ExtensionUiResponse {
                         id: active.id,
                         value: None,
@@ -3575,6 +3610,24 @@ After approving access in the browser, press Enter in Pi to complete login."
             self.capture_preexisting_card_draft();
             self.active_input_card_kind = Some(InputCardKind::Extension);
             let prompt = format_extension_ui_prompt(&next);
+            let message_index = self.messages.len();
+            self.active_extension_ui_navigation = match next.method.as_str() {
+                // Confirmation defaults to No, never silently authorizing a
+                // capability or action on an accidental Enter.
+                "confirm" => Some(ActiveExtensionNavigation {
+                    request_id: next.id.clone(),
+                    selected: 1,
+                    message_index,
+                }),
+                "select" if next.payload.get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|options| !options.is_empty()) => Some(ActiveExtensionNavigation {
+                        request_id: next.id.clone(),
+                        selected: 0,
+                        message_index,
+                    }),
+                _ => None,
+            };
             self.active_extension_ui = Some(next);
             self.messages.push(ConversationMessage {
                 role: MessageRole::System,
@@ -3582,6 +3635,7 @@ After approving access in the browser, press Enter in Pi to complete login."
                 thinking: None,
                 collapsed: false,
             });
+            self.refresh_active_extension_card();
             self.scroll_to_bottom();
             self.input.focus();
         }

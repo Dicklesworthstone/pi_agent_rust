@@ -44,6 +44,42 @@ impl PiApp {
         Some(first)
     }
 
+    /// Arrow-driven selection for generic extension confirm/select requests.
+    /// Free-text input/editor requests and typed answers bypass this handler.
+    pub(super) fn handle_extension_card_navigation(&mut self, key: &KeyMsg) -> bool {
+        if key.paste || !self.input.value().trim().is_empty() {
+            return false;
+        }
+        if self.active_input_card_kind != Some(InputCardKind::Extension) {
+            return false;
+        }
+        let Some(request) = self.active_extension_ui.as_ref() else { return false };
+        let Some(nav) = self.active_extension_ui_navigation.as_mut() else { return false };
+        if request.id != nav.request_id { return false; }
+        let count = match request.method.as_str() {
+            "confirm" => 2,
+            "select" => request.payload.get("options")
+                .and_then(serde_json::Value::as_array).map_or(0, Vec::len),
+            _ => 0,
+        };
+        if count == 0 { return false; }
+        match key.key_type {
+            KeyType::Up => nav.selected = (nav.selected + count - 1) % count,
+            KeyType::Down => nav.selected = (nav.selected + 1) % count,
+            KeyType::Enter => {
+                let input = if request.method == "confirm" {
+                    if nav.selected == 0 { "yes".to_string() } else { "no".to_string() }
+                } else {
+                    (nav.selected + 1).to_string()
+                };
+                return self.resolve_active_extension_ui_with_line(&input);
+            }
+            _ => return false,
+        }
+        self.refresh_active_extension_card();
+        true
+    }
+
     /// Keyboard-only Ask navigation. Do not intercept paste or non-empty
     /// editor drafts; those still use the original number/label/Other parser.
     pub(super) fn handle_ask_card_navigation(&mut self, key: &KeyMsg) -> bool {
