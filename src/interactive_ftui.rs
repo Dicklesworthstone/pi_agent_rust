@@ -4969,8 +4969,11 @@ impl PiFtuiModel {
         }
         text.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
         let text = sanitize(&text).into_owned();
+        // Release the immutable navigation borrow before bumping the cache
+        // revision, which mutates the model.
+        let card_entry = nav.card_entry;
         let revision = self.next_revision();
-        if let Some(entry) = self.transcript.get_mut(nav.card_entry) {
+        if let Some(entry) = self.transcript.get_mut(card_entry) {
             entry.text = text;
             entry.revision = revision;
         }
