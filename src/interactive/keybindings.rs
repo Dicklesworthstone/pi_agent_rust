@@ -44,13 +44,55 @@ impl PiApp {
         Some(first)
     }
 
+    /// Keyboard-only Ask navigation. Do not intercept paste or non-empty
+    /// editor drafts; those still use the original number/label/Other parser.
+    pub(super) fn handle_ask_card_navigation(&mut self, key: &KeyMsg) -> bool {
+        if key.paste || !self.input.value().trim().is_empty() {
+            return false;
+        }
+        if self.active_input_card_kind != Some(InputCardKind::Ask) {
+            return false;
+        }
+        let Some(card) = self.active_ask_ui.as_mut() else { return false };
+        let Some(question) = card.request.request.questions.get(card.question_index) else {
+            return false;
+        };
+        let count = question.options.len();
+        if count == 0 { return false; }
+        match key.key_type {
+            KeyType::Up => card.selected = (card.selected + count - 1) % count,
+            KeyType::Down => card.selected = (card.selected + 1) % count,
+            KeyType::Space if question.multi => {
+                if let Some(index) = card.checked.iter().position(|&i| i == card.selected) {
+                    card.checked.remove(index);
+                } else {
+                    card.checked.push(card.selected);
+                }
+            }
+            KeyType::Enter => {
+                let input = if question.multi {
+                    if card.checked.is_empty() { return true; }
+                    let mut choices = card.checked.clone();
+                    choices.sort_unstable();
+                    choices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ")
+                } else {
+                    (card.selected + 1).to_string()
+                };
+                return self.handle_ask_ui_input(&input);
+            }
+            _ => return false,
+        }
+        self.refresh_active_ask_card();
+        true
+    }
+
     pub(super) fn handle_capability_prompt_key(&mut self, key: &KeyMsg) -> Option<Cmd> {
         let prompt = self.capability_prompt.as_mut()?;
 
         match key.key_type {
             // Navigate between buttons.
-            KeyType::Right | KeyType::Tab => prompt.focus_next(),
-            KeyType::Left => prompt.focus_prev(),
+            KeyType::Right | KeyType::Down | KeyType::Tab => prompt.focus_next(),
+            KeyType::Left | KeyType::Up => prompt.focus_prev(),
             KeyType::Runes if key.runes == ['l'] => prompt.focus_next(),
             KeyType::Runes if key.runes == ['h'] => prompt.focus_prev(),
 

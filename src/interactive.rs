@@ -2228,6 +2228,12 @@ pub(crate) struct ActiveAskCard {
     pub(crate) request: crate::ask::AskUiRequest,
     pub(crate) question_index: usize,
     pub(crate) answers: Vec<crate::ask::AskAnswer>,
+    /// Focused option, distinct from a reply typed into the editor.
+    pub(crate) selected: usize,
+    /// Multi-select choices kept in option order on confirmation.
+    pub(crate) checked: Vec<usize>,
+    /// Transcript entry to update on arrow moves.
+    pub(crate) message_index: usize,
 }
 
 /// Which kind of input card currently owns the editor (bd-1qol9).
@@ -4174,6 +4180,12 @@ impl PiApp {
             // Capability prompt modal captures all input while active.
             if self.capability_prompt.is_some() {
                 return self.handle_capability_prompt_key(key);
+            }
+
+            // Ask cards own the arrows and Space while the reply editor is
+            // empty. Typed numbers/labels/free text retain the old path.
+            if self.handle_ask_card_navigation(key) {
+                return None;
             }
 
             // Branch picker modal captures all input while active.

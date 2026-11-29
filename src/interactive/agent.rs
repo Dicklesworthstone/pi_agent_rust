@@ -3252,6 +3252,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             request,
             question_index: 0,
             answers: Vec::new(),
+            selected: 0,
+            checked: Vec::new(),
+            message_index: 0,
         });
         self.show_active_ask_question();
     }
@@ -3266,14 +3269,50 @@ After approving access in the browser, press Enter in Pi to complete login."
         };
         let prompt =
             crate::ask::format_question_card(question, card.question_index, questions.len());
+        let message_index = self.messages.len();
         self.messages.push(ConversationMessage {
             role: MessageRole::System,
             content: prompt,
             thinking: None,
             collapsed: false,
         });
+        if let Some(card) = self.active_ask_ui.as_mut() {
+            card.message_index = message_index;
+        }
+        self.refresh_active_ask_card();
         self.scroll_to_bottom();
         self.input.focus();
+    }
+
+    /// Update only the current ask message so arrow presses neither grow the
+    /// transcript nor rewrite a later async agent message.
+    pub(super) fn refresh_active_ask_card(&mut self) {
+        let Some(card) = self.active_ask_ui.as_ref() else { return };
+        let Some(question) = card.request.request.questions.get(card.question_index) else { return };
+        let mut lines: Vec<String> = crate::ask::format_question_card(
+            question, card.question_index, card.request.request.questions.len(),
+        ).lines().map(str::to_string).collect();
+        for (i, _) in question.options.iter().enumerate() {
+            let prefix = format!("  {}) ", i + 1);
+            if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
+                let rest = line.strip_prefix(&prefix).unwrap_or("").to_string();
+                let cursor = if i == card.selected { ">" } else { " " };
+                *line = if question.multi {
+                    let checked = if card.checked.contains(&i) { "x" } else { " " };
+                    format!("{cursor} [{checked}] {}) {rest}", i + 1)
+                } else {
+                    format!("{cursor} {}) {rest}", i + 1)
+                };
+            }
+        }
+        lines.push(if question.multi {
+            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
+        } else {
+            "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
+        }.to_string());
+        if let Some(message) = self.messages.get_mut(card.message_index) {
+            message.content = lines.join("\n");
+        }
     }
 
     /// Handle one line of input for the active ask card. Returns `true`
@@ -3308,6 +3347,8 @@ After approving access in the browser, press Enter in Pi to complete login."
                     other,
                 });
                 card.question_index += 1;
+                card.selected = 0;
+                card.checked.clear();
                 if card.question_index < card.request.request.questions.len() {
                     // The previous answer belongs to the resolved question,
                     // never to the successor editor state.

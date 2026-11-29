@@ -827,6 +827,71 @@ fn new_session_thinking_level_resolves_configured_default() {
 }
 
 #[test]
+fn classic_ask_keyboard_navigation_multiselect_and_typed_other() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    tool.register_channel_ui_request_for_tests("keyboard-ask");
+    app.ask_tool = Some(tool);
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [
+            {"question":"Choose tools?","multi":true,"options":[
+                {"label":"Alpha"},{"label":"Beta"},{"label":"Gamma"}]},
+            {"question":"Anything else?","options":[{"label":"Yes"},{"label":"No"}]}
+        ]
+    })).unwrap();
+    app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+        id: "keyboard-ask".to_string(),
+        request,
+    }));
+    app.agent_state = AgentState::ToolRunning;
+
+    // Empty multi-select is not implicitly confirmed.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert_eq!(app.active_ask_ui.as_ref().unwrap().question_index, 0);
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+    assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+    let card = app.active_ask_ui.as_ref().unwrap();
+    assert!(app.messages[card.message_index].content.contains("> [x] 1) Alpha"));
+    assert_eq!(card.checked, vec![1, 0]);
+
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    let card = app.active_ask_ui.as_ref().expect("second question");
+    assert_eq!(card.question_index, 1);
+    assert_eq!(card.answers[0].selected, vec!["Alpha", "Beta"]);
+    assert!(card.checked.is_empty(), "selection must reset for next question");
+    assert_eq!(card.selected, 0);
+
+    // Text still bypasses the cursor; arbitrary Other is not coerced to Yes.
+    app.input.set_value("custom free text");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert!(app.active_ask_ui.is_none());
+    assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+}
+
+#[test]
+fn classic_ask_escape_does_not_submit_selected_option() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    tool.register_channel_ui_request_for_tests("cancel-keyboard");
+    app.ask_tool = Some(tool);
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [{"question":"Approve?","options":[{"label":"Yes"},{"label":"No"}]}]
+    })).unwrap();
+    app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+        id: "cancel-keyboard".to_string(), request,
+    }));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    assert!(app.active_ask_ui.is_none());
+    assert_eq!(app.status_message.as_deref(), Some("Question dismissed"));
+}
+
+#[test]
 fn cancelled_ask_cards_release_the_editor_for_a_successor() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
