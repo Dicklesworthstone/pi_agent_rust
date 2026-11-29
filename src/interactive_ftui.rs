@@ -1506,6 +1506,12 @@ struct ActiveAsk {
     request: AskUiRequest,
     question_index: usize,
     answers: Vec<AskAnswer>,
+    /// Cursor for keyboard-only selection (independent of typed replies).
+    selected: usize,
+    /// Selected option indices in a multi-select question.
+    checked: Vec<usize>,
+    /// Transcript entry containing the current question's mutable card.
+    card_entry: usize,
 }
 
 /// A completed ask interaction, ready for `AskTool::respond_ui`. The launch
@@ -4605,11 +4611,16 @@ impl PiFtuiModel {
                     self.autocomplete.close();
                     self.capture_preexisting_card_draft();
                     self.push_ask_card(&request, 0);
+                    let card_entry = self.transcript.len() - 1;
                     self.active_ask = Some(ActiveAsk {
                         request,
                         question_index: 0,
                         answers: Vec::new(),
+                        selected: 0,
+                        checked: Vec::new(),
+                        card_entry,
                     });
+                    self.refresh_ask_card();
                 }
             }
             PiMsg::ExtensionUiRequestTracked { request, pending } => {
@@ -4852,6 +4863,78 @@ impl PiFtuiModel {
         self.scroll_from_tail = 0;
     }
 
+    /// Update the visible option cursor without appending a new transcript entry.
+    fn refresh_ask_card(&mut self) {
+        let Some(ask) = self.active_ask.as_ref() else { return };
+        let question = &ask.request.request.questions[ask.question_index];
+        let mut lines: Vec<String> = crate::ask::format_question_card(
+            question, ask.question_index, ask.request.request.questions.len(),
+        ).lines().map(str::to_string).collect();
+        for (i, _) in question.options.iter().enumerate() {
+            let prefix = format!("  {}) ", i + 1);
+            if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
+                let rest = line.strip_prefix(&prefix).unwrap_or("").to_string();
+                let cursor = if i == ask.selected { ">" } else { " " };
+                *line = if question.multi {
+                    let checked = if ask.checked.contains(&i) { "x" } else { " " };
+                    format!("{cursor} [{checked}] {}) {rest}", i + 1)
+                } else {
+                    format!("{cursor} {}) {rest}", i + 1)
+                };
+            }
+        }
+        lines.push(if question.multi {
+            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)".to_string()
+        } else {
+            "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)".to_string()
+        });
+        let text = sanitize(&lines.join("\n")).into_owned();
+        let index = ask.card_entry;
+        let revision = self.next_revision();
+        if let Some(entry) = self.transcript.get_mut(index) {
+            entry.text = text;
+            entry.revision = revision;
+        }
+    }
+
+    /// Intercept only unmodified navigation keys while the reply editor is
+    /// empty. Typed numbers, labels, and arbitrary Other text remain editable.
+    fn handle_ask_navigation(&mut self, key: &ftui::KeyEvent) -> bool {
+        if !key.modifiers.is_empty() || !self.input.text().trim().is_empty() {
+            return false;
+        }
+        let Some(ask) = self.active_ask.as_mut() else { return false };
+        let question = &ask.request.request.questions[ask.question_index];
+        let count = question.options.len();
+        if count == 0 { return false; }
+        match key.code {
+            KeyCode::Up => ask.selected = (ask.selected + count - 1) % count,
+            KeyCode::Down => ask.selected = (ask.selected + 1) % count,
+            KeyCode::Char(' ') if question.multi => {
+                if let Some(i) = ask.checked.iter().position(|&i| i == ask.selected) {
+                    ask.checked.remove(i);
+                } else {
+                    ask.checked.push(ask.selected);
+                }
+            }
+            KeyCode::Enter => {
+                let answer = if question.multi {
+                    if ask.checked.is_empty() { return true; }
+                    let mut choices = ask.checked.clone();
+                    choices.sort_unstable();
+                    choices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ")
+                } else {
+                    (ask.selected + 1).to_string()
+                };
+                self.input.set_text(&answer);
+                return false; // normal submit path parses the selected answer
+            }
+            _ => return false,
+        }
+        self.refresh_ask_card();
+        true
+    }
+
     fn send_ask_reply(&self, request_id: String, answers: Vec<AskAnswer>, dismissed: bool) {
         if let Some(tx) = &self.ask_reply_tx {
             let _ = tx.send(AskUiReply {
@@ -4929,7 +5012,11 @@ impl PiFtuiModel {
                 if next < ask.request.request.questions.len() {
                     self.push_ask_card(&ask.request, next);
                     ask.question_index = next;
+                    ask.selected = 0;
+                    ask.checked.clear();
+                    ask.card_entry = self.transcript.len() - 1;
                     self.active_ask = Some(ask);
+                    self.refresh_ask_card();
                 } else {
                     self.scroll_from_tail = 0;
                     self.send_ask_reply(ask.request.id, ask.answers, false);
@@ -7388,6 +7475,9 @@ impl PiFtuiModel {
                 // confirm the picker it had just opened. (The TextArea already
                 // ignores releases, so typed text was never doubled.)
                 if !key_event_is_input(key) {
+                    return Cmd::none();
+                }
+                if self.handle_ask_navigation(key) {
                     return Cmd::none();
                 }
                 // OMP semantics, independent of the catalog: ctrl+c clears
@@ -22190,6 +22280,58 @@ mod tests {
             vec!["hammer".to_string(), "saw".to_string()]
         );
         assert!(sim.model().active_ask.is_none(), "ask not cleared");
+    }
+
+    #[test]
+    fn ask_keyboard_navigation_and_multiselect_preserve_numeric_input() {
+        let (_tx, rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "keyboard", vec![
+                question("Pick?", &["one", "two", "three"], false),
+                question("Several?", &["alpha", "beta", "gamma"], true),
+            ],
+        ))));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 1);
+        let card = &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
+        assert!(card.contains("> 2) two"), "{card}");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().question_index, 1);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("keyboard answer");
+        assert_eq!(reply.response.answers[0].selected, vec!["two"]);
+        assert_eq!(reply.response.answers[1].selected, vec!["alpha", "beta"]);
+        assert!(sim.model().active_ask.is_none());
+    }
+
+    #[test]
+    fn ask_keyboard_keeps_custom_text_and_escape_cancels() {
+        let (_tx, rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "other", vec![question("Choose?", &["yes", "no"], false)],
+        ))));
+        type_str(&mut sim, "custom answer");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("custom answer");
+        assert_eq!(reply.response.answers[0].other.as_deref(), Some("custom answer"));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "escape", vec![question("Choose?", &["yes", "no"], false)],
+        ))));
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(reply_rx.try_recv().expect("escape reply").response.dismissed);
     }
 
     #[test]
