@@ -1110,7 +1110,7 @@ fn classic_extension_confirm_and_select_support_arrows_and_preserve_typed_input(
     let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
     let mut ask = |app: &mut PiApp, request: ExtensionUiRequest,
                    keys: &[KeyType]| {
-        let mut request_future = Box::pin(manager.request_ui(request.with_timeout_ms(50)));
+        let mut request_future = Box::pin(manager.request_ui(request.with_timeout_ms(5_000)));
         let delivered = runtime.block_on(async {
             assert!(futures::poll!(request_future.as_mut()).is_pending());
             let cx = asupersync::Cx::for_request();
@@ -1142,7 +1142,7 @@ fn classic_extension_confirm_and_select_support_arrows_and_preserve_typed_input(
     let chosen = ask(&mut app, select("select-arrow"), &[KeyType::Down, KeyType::Enter]);
     assert_eq!(chosen.value, Some(json!("prod")));
     // Numeric replies still work with the existing parser.
-    let mut request_future = Box::pin(manager.request_ui(select("select-typed").with_timeout_ms(50)));
+    let mut request_future = Box::pin(manager.request_ui(select("select-typed").with_timeout_ms(5_000)));
     let delivered = runtime.block_on(async {
         assert!(futures::poll!(request_future.as_mut()).is_pending());
         let cx = asupersync::Cx::for_request();

@@ -4937,7 +4937,10 @@ impl PiFtuiModel {
                     (ask.selected + 1).to_string()
                 };
                 self.input.set_text(&answer);
-                return false; // normal submit path parses the selected answer
+                // Modal Enter is invariant even if the user remapped the
+                // normal editor Submit action to another key.
+                self.submit_ask_answer();
+                return true;
             }
             _ => return false,
         }
@@ -5004,7 +5007,10 @@ impl PiFtuiModel {
                     (nav.selected + 1).to_string()
                 };
                 self.input.set_text(&answer);
-                return false; // submit_ext_answer owns validation and response delivery
+                // Always complete the modal on Enter; custom editor
+                // keybindings must not strand an active approval.
+                self.submit_ext_answer();
+                return true;
             }
             _ => return false,
         }
@@ -22407,6 +22413,33 @@ mod tests {
         assert_eq!(reply.response.answers[0].selected, vec!["two"]);
         assert_eq!(reply.response.answers[1].selected, vec!["alpha", "beta"]);
         assert!(sim.model().active_ask.is_none());
+    }
+
+    #[test]
+    fn ask_multiselect_keyboard_wraps_and_requires_a_checked_option() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "multi-wrap", vec![question("Choose?", &["first", "second", "third"], true)],
+        ))));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(reply_rx.try_recv().is_err(), "empty selection is not a response");
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 2);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        assert!(sim.model().active_ask.as_ref().unwrap().checked.is_empty(), "Space toggles off");
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("selected reply");
+        assert_eq!(reply.response.answers[0].selected, vec!["first", "third"]);
     }
 
     #[test]
