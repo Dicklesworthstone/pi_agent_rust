@@ -1514,6 +1514,14 @@ struct ActiveAsk {
     card_entry: usize,
 }
 
+/// Keyboard focus is local to one extension confirmation/selection card.
+/// Request identity prevents a retired card from steering its successor.
+struct ActiveExtNavigation {
+    request_id: String,
+    selected: usize,
+    card_entry: usize,
+}
+
 /// A completed ask interaction, ready for `AskTool::respond_ui`. The launch
 /// path receives these over the reply channel and resolves the pending tool
 /// call; tests read the channel directly.
@@ -2379,6 +2387,7 @@ pub struct PiFtuiModel {
     /// Extension UI prompt currently collecting a reply (bd-1eoh4); extras
     /// queue behind it, mirroring the bubbletea active/queue pair.
     active_ext: Option<ExtensionUiRequest>,
+    active_ext_navigation: Option<ActiveExtNavigation>,
     ext_queue: VecDeque<ExtensionUiRequest>,
     ext_request_liveness: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     /// User draft captured when the first response-bearing card takes over the
@@ -2937,6 +2946,7 @@ impl PiFtuiModel {
             ext_widgets: std::collections::BTreeMap::new(),
             active_ask: None,
             active_ext: None,
+            active_ext_navigation: None,
             ext_queue: VecDeque::new(),
             ext_request_liveness: std::collections::HashMap::new(),
             card_draft_snapshot: None,
@@ -4932,6 +4942,70 @@ impl PiFtuiModel {
             _ => return false,
         }
         self.refresh_ask_card();
+        true
+    }
+
+    /// Redraw only the active extension card; never mutate a retired prompt's
+    /// transcript entry or append a new entry for each arrow press.
+    fn refresh_ext_card(&mut self) {
+        let Some(request) = self.active_ext.as_ref() else { return };
+        let Some(nav) = self.active_ext_navigation.as_ref() else { return };
+        if request.id != nav.request_id { return; }
+        let mut text = format_extension_ui_prompt(request).trim_end().to_string();
+        match request.method.as_str() {
+            "confirm" => {
+                text.push_str("\n");
+                text.push_str(if nav.selected == 0 { "> 1) Yes\n  2) No" } else { "  1) Yes\n> 2) No" });
+            }
+            "select" => {
+                let prefix = format!("  {}) ", nav.selected + 1);
+                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
+                    *line = format!("> {}", line.trim_start());
+                }
+                text = lines.join("\n");
+            }
+            _ => return,
+        }
+        text.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
+        let text = sanitize(&text).into_owned();
+        let revision = self.next_revision();
+        if let Some(entry) = self.transcript.get_mut(nav.card_entry) {
+            entry.text = text;
+            entry.revision = revision;
+        }
+    }
+
+    /// The input editor retains priority when text is present, so explicit
+    /// yes/no, numeric selectors, and custom input remain fully compatible.
+    fn handle_ext_navigation(&mut self, key: &ftui::KeyEvent) -> bool {
+        if !key.modifiers.is_empty() || !self.input.text().trim().is_empty() {
+            return false;
+        }
+        let Some(request) = self.active_ext.as_ref() else { return false };
+        let Some(nav) = self.active_ext_navigation.as_mut() else { return false };
+        if request.id != nav.request_id { return false; }
+        let choices = match request.method.as_str() {
+            "confirm" => 2,
+            "select" => request.payload.get("options").and_then(serde_json::Value::as_array).map_or(0, Vec::len),
+            _ => 0,
+        };
+        if choices == 0 { return false; }
+        match key.code {
+            KeyCode::Up => nav.selected = (nav.selected + choices - 1) % choices,
+            KeyCode::Down => nav.selected = (nav.selected + 1) % choices,
+            KeyCode::Enter => {
+                let answer = if request.method == "confirm" {
+                    if nav.selected == 0 { "yes".to_string() } else { "no".to_string() }
+                } else {
+                    (nav.selected + 1).to_string()
+                };
+                self.input.set_text(&answer);
+                return false; // submit_ext_answer owns validation and response delivery
+            }
+            _ => return false,
+        }
+        self.refresh_ext_card();
         true
     }
 
@@ -7477,7 +7551,7 @@ impl PiFtuiModel {
                 if !key_event_is_input(key) {
                     return Cmd::none();
                 }
-                if self.handle_ask_navigation(key) {
+                if self.handle_ask_navigation(key) || self.handle_ext_navigation(key) {
                     return Cmd::none();
                 }
                 // OMP semantics, independent of the catalog: ctrl+c clears
@@ -8247,6 +8321,7 @@ impl PiFtuiModel {
             false
         };
         if let Some(request) = self.active_ext.take() {
+            self.active_ext_navigation = None;
             self.send_ext_reply(ExtensionUiResponse {
                 id: request.id,
                 value: None,
@@ -8290,6 +8365,7 @@ impl PiFtuiModel {
             .is_some_and(|request| request.id == id);
         if released {
             self.active_ext = None;
+            self.active_ext_navigation = None;
             self.input.set_text("");
             self.push_entry(EntryRole::Ask, String::from("  (request ended)"));
             self.scroll_from_tail = 0;
@@ -8416,7 +8492,20 @@ impl PiFtuiModel {
         let text = sanitize(card.trim_end()).into_owned();
         self.push_entry(EntryRole::Ask, text);
         self.scroll_from_tail = 0;
+        self.active_ext_navigation = match request.method.as_str() {
+            // Confirmations default to the safe, non-approving choice.
+            "confirm" => Some(ActiveExtNavigation {
+                request_id: request.id.clone(), selected: 1,
+                card_entry: self.transcript.len() - 1,
+            }),
+            "select" if request.payload.get("options").and_then(serde_json::Value::as_array).is_some_and(|options| !options.is_empty()) => Some(ActiveExtNavigation {
+                request_id: request.id.clone(), selected: 0,
+                card_entry: self.transcript.len() - 1,
+            }),
+            _ => None,
+        };
         self.active_ext = Some(request);
+        self.refresh_ext_card();
     }
 
     fn send_ext_reply(&self, response: ExtensionUiResponse) {
@@ -8449,6 +8538,7 @@ impl PiFtuiModel {
                 self.push_entry(EntryRole::Ask, echo);
                 self.scroll_from_tail = 0;
                 self.send_ext_reply(response);
+                self.active_ext_navigation = None;
                 self.maybe_activate_queued_ext();
             }
         }
@@ -8473,6 +8563,7 @@ impl PiFtuiModel {
     /// Cancel the active extension prompt (escape path).
     fn cancel_active_ext(&mut self) {
         if let Some(request) = self.active_ext.take() {
+            self.active_ext_navigation = None;
             self.push_entry(EntryRole::Ask, String::from("  (cancelled)"));
             self.scroll_from_tail = 0;
             self.send_ext_reply(ExtensionUiResponse {
@@ -22332,6 +22423,72 @@ mod tests {
         ))));
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
         assert!(reply_rx.try_recv().expect("escape reply").response.dismissed);
+    }
+
+    #[test]
+    fn extension_confirm_arrow_navigation_defaults_to_no_and_esc_cancels() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let confirm = |id| ExtensionUiRequest::new(
+            id, "confirm", serde_json::json!({"title":"Run a command?","message":"Approve?"}),
+        );
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("deny"))));
+        let nav = sim.model().active_ext_navigation.as_ref().expect("confirm has focus");
+        assert_eq!(nav.selected, 1, "confirm must default to No");
+        assert!(sim.model().transcript[nav.card_entry].text.contains("> 2) No"));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let denied = reply_rx.try_recv().expect("no response");
+        assert_eq!(denied.value, Some(serde_json::Value::Bool(false)));
+        assert!(!denied.cancelled);
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("allow"))));
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        assert_eq!(sim.model().active_ext_navigation.as_ref().unwrap().selected, 0);
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let allowed = reply_rx.try_recv().expect("yes response");
+        assert_eq!(allowed.value, Some(serde_json::Value::Bool(true)));
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("escape"))));
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(reply_rx.try_recv().expect("escape reply").cancelled);
+        assert!(sim.model().active_ext_navigation.is_none());
+    }
+
+    #[test]
+    fn extension_select_keyboard_navigation_preserves_typed_choices_and_editor() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let select = |id| ExtensionUiRequest::new(id, "select", serde_json::json!({
+            "title":"Target",
+            "options":[{"label":"Staging","value":"stage"},{"label":"Production","value":"prod"}]
+        }));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(select("arrow"))));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        let nav = sim.model().active_ext_navigation.as_ref().unwrap();
+        assert!(sim.model().transcript[nav.card_entry].text.contains("> 2) Production"));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("prod")));
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(select("typed"))));
+        type_str(&mut sim, "1");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("stage")));
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+            ExtensionUiRequest::new("free", "input", serde_json::json!({"title":"Text"}))
+        )));
+        assert!(sim.model().active_ext_navigation.is_none());
+        type_str(&mut sim, "custom input");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!("custom input")));
     }
 
     #[test]
