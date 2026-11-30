@@ -8309,6 +8309,7 @@ impl SessionEditSnapshot {
 struct CompactionInstallGuard {
     origin: Option<CompactionOrigin>,
     require_policy_fit: bool,
+    abort: Option<AbortSignal>,
 }
 
 /// An acknowledged source stays active across turns, but neither a new account
@@ -15527,7 +15528,7 @@ mod extensions_integration_tests {
                         .await
                         .map(|_| ())
                 } else {
-                    agent_session.maybe_compact(on_event).await
+                    agent_session.maybe_compact(on_event, None).await
                 };
                 let error = outcome.expect_err("automatic policy rejects extension replacement");
                 assert!(
@@ -20240,6 +20241,371 @@ mod abort_tests {
                 .expect("run_text_with_abort");
             assert_eq!(message.stop_reason, StopReason::Aborted);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum CompactionCancellationRequest {
+        Text,
+        Content,
+        Custom,
+        Manual,
+        Handoff,
+        Overflow,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_compaction_hook_preserves_source(
+        request: CompactionCancellationRequest,
+        return_after_abort: bool,
+    ) {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("compaction workspace");
+            let entry = directory.path().join("compaction-cancel.mjs");
+            std::fs::write(
+                &entry,
+                r"
+                export default function(pi) {
+                    pi.on('session_before_compact', async (event) => {
+                        await pi.tool('read', {});
+                        return { compaction: {
+                            summary: 'late replacement must not be installed',
+                            firstKeptEntryId: event.preparation.firstKeptEntryId,
+                            tokensBefore: event.preparation.tokensBefore
+                        }};
+                    });
+                }
+                ",
+            )
+            .expect("write compaction cancellation extension");
+
+            let mut stored = Session::create_with_dir(Some(directory.path().to_path_buf()));
+            stored.header.provider = Some("test-provider".to_string());
+            stored.header.model_id = Some("test-model".to_string());
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("old request".to_string()),
+                timestamp: Some(0),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new(
+                        "old archive context ".repeat(128),
+                    ))],
+                    provider: "test-provider".to_string(),
+                    model: "test-model".to_string(),
+                    usage: Usage {
+                        total_tokens: 80_000,
+                        ..Usage::default()
+                    },
+                    ..AssistantMessage::default()
+                },
+            });
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("retained recent turn".to_string()),
+                timestamp: Some(0),
+            });
+            stored.save().await.expect("save original transcript");
+            let path = stored.path.clone().expect("saved path");
+            let history = stored.to_messages_for_current_path();
+            let store = Arc::new(Mutex::new(stored));
+            let (abort_handle, abort_signal) = AbortHandle::new();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::from_tools(vec![Box::new(StartupAbortTool {
+                    abort: abort_handle,
+                    return_after_abort,
+                    entered: Arc::clone(&entered),
+                    dropped: Arc::clone(&dropped),
+                })]),
+                AgentConfig {
+                    system_prompt: Some("base-system".to_string()),
+                    ..AgentConfig::default()
+                },
+            );
+            agent.replace_messages(history.clone());
+            let mut session = AgentSession::new(
+                agent,
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    threshold_tokens: Some(2_000),
+                    keep_recent_tokens: 1,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            let mut policy = ExtensionPolicy::default();
+            policy.default_caps.push("tool".to_string());
+            session
+                .enable_extensions_with_policy(
+                    &[],
+                    directory.path(),
+                    None,
+                    &[entry],
+                    Some(policy),
+                    Some(RepairPolicyMode::Off),
+                    None,
+                    ExtensionHostConfiguration::default(),
+                )
+                .await
+                .expect("enable compaction extension");
+            let manager = session
+                .extensions
+                .as_ref()
+                .expect("extensions")
+                .manager()
+                .clone();
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let source = SessionEditSnapshot::capture(
+                &store.lock(cx.cx()).await.expect("source session"),
+            )
+            .expect("source snapshot");
+            let saved = std::fs::read(&path).expect("saved source");
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let on_event = move |event| captured.lock().expect("events").push(event);
+            let run = async {
+                match request {
+                    CompactionCancellationRequest::Text => session
+                        .run_text_with_abort(
+                            "new prompt must not continue".to_string(),
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Content => session
+                        .run_with_content_with_abort(
+                            vec![ContentBlock::Text(TextContent::new(
+                                "new content must not continue",
+                            ))],
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Custom => session
+                        .run_custom_message_with_abort(
+                            Message::Custom(CustomMessage {
+                                custom_type: "cancelled-compaction-note".to_string(),
+                                content: "new custom prompt must not continue".to_string(),
+                                display: true,
+                                details: None,
+                                timestamp: 0,
+                            }),
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Manual => session
+                        .compact_now_with_abort(None, &abort_signal, on_event)
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Handoff => session
+                        .handoff_now("continue carefully", &abort_signal, on_event)
+                        .await,
+                    CompactionCancellationRequest::Overflow => session
+                        .compact_after_context_overflow(&abort_signal, on_event)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                run,
+            )
+            .await
+            .expect("cancellation must release the compaction hook");
+            assert!(matches!(result, Err(Error::Aborted)));
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!session.compaction_worker.has_pending());
+            assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+            assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+            assert_eq!(
+                serde_json::to_value(session.agent.messages()).expect("current history"),
+                serde_json::to_value(&history).expect("original history")
+            );
+            assert_eq!(session.agent.system_prompt(), Some("base-system"));
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("cancelled preparation must not quarantine the session");
+            let current = store.lock(cx.cx()).await.expect("current session");
+            assert!(SessionEditSnapshot::capture(&current).expect("current snapshot") == source);
+            drop(current);
+            assert_eq!(std::fs::read(&path).expect("unchanged durable source"), saved);
+
+            let runtime = manager.js_runtime().expect("extension runtime");
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                runtime.get_registered_tools(),
+            )
+            .await
+            .expect("cancelled hook must release the extension actor")
+            .expect("actor barrier");
+            assert!(dropped.load(Ordering::SeqCst));
+            let events = events.lock().expect("captured events");
+            if matches!(request, CompactionCancellationRequest::Manual) {
+                assert!(matches!(events.as_slice(), [
+                    AgentEvent::ManualCompactionStart { .. },
+                    AgentEvent::ManualCompactionEnd {
+                        result: None, aborted: true, ..
+                    }
+                ]));
+            } else {
+                assert!(matches!(events.as_slice(), [
+                    AgentEvent::AutoCompactionStart { .. },
+                    AgentEvent::AutoCompactionEnd {
+                        result: None, aborted: true, will_retry: false, ..
+                    }
+                ]));
+            }
+            drop(events);
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_cancellation_retires_hooks_before_prompt_or_summary_dispatch() {
+        for request in [
+            CompactionCancellationRequest::Text,
+            CompactionCancellationRequest::Content,
+            CompactionCancellationRequest::Custom,
+        ] {
+            for return_after_abort in [false, true] {
+                cancelled_compaction_hook_preserves_source(request, return_after_abort);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_and_overflow_compaction_cancellation_retires_pending_or_late_hooks() {
+        for request in [
+            CompactionCancellationRequest::Manual,
+            CompactionCancellationRequest::Handoff,
+            CompactionCancellationRequest::Overflow,
+        ] {
+            for return_after_abort in [false, true] {
+                cancelled_compaction_hook_preserves_source(request, return_after_abort);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn late_automatic_compaction_abort_keeps_durable_summary_and_stops_foreground_prompt() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("session directory");
+            let mut original = Session::create_with_dir(Some(directory.path().to_path_buf()));
+            original.header.provider = Some("test-provider".to_string());
+            original.header.model_id = Some("test-model".to_string());
+            for index in 0..6 {
+                original.append_message(SessionMessage::User {
+                    content: UserContent::Text(format!(
+                        "archived turn {index}: {}",
+                        "x".repeat(300)
+                    )),
+                    timestamp: Some(0),
+                });
+            }
+            original.save().await.expect("save original transcript");
+            let path = original.path.clone().expect("saved transcript path");
+            let store = Arc::new(Mutex::new(original));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut session = AgentSession::new(
+                Agent::new(
+                    Arc::new(CountingProvider {
+                        calls: Arc::clone(&calls),
+                    }),
+                    ToolRegistry::new(&[], directory.path(), None),
+                    AgentConfig::default(),
+                ),
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    context_window_tokens: 100,
+                    reserve_tokens: 10,
+                    keep_recent_tokens: 30,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            session
+                .compaction_worker
+                .set_attempt_count_for_test(u32::MAX);
+            let (abort, signal) = AbortHandle::new();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                session.run_text_with_abort(
+                    "new prompt after cancelled maintenance".to_string(),
+                    Some(signal),
+                    move |event| {
+                        if matches!(
+                            &event,
+                            AgentEvent::AutoCompactionEnd { result: Some(_), .. }
+                        ) {
+                            abort.abort();
+                        }
+                        captured.lock().expect("events").push(event);
+                    },
+                ),
+            )
+            .await
+            .expect("finish the admitted save before returning cancellation");
+            assert!(matches!(result, Err(Error::Aborted)));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+            assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("accepted maintenance must leave the session usable");
+            let reopened = Session::open(path.to_str().expect("UTF-8 path"))
+                .await
+                .expect("reopen accepted compaction");
+            let installed = reopened
+                .entries_for_current_path()
+                .into_iter()
+                .find_map(|entry| match entry {
+                    crate::session::SessionEntry::Compaction(entry) => Some(entry),
+                    _ => None,
+                })
+                .expect("late cancellation must keep the durable summary");
+            assert!(installed.summary.contains("deterministic fallback"));
+            let durable_history =
+                serde_json::to_value(reopened.to_messages_for_current_path()).expect("history");
+            assert!(!durable_history.to_string().contains("new prompt after cancelled maintenance"));
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let live = store.lock(cx.cx()).await.expect("live session");
+            assert_eq!(
+                serde_json::to_value(live.to_messages_for_current_path()).expect("live history"),
+                durable_history
+            );
+            drop(live);
+            assert!(matches!(
+                events.lock().expect("completed maintenance").as_slice(),
+                [
+                    AgentEvent::AutoCompactionStart { .. },
+                    AgentEvent::AutoCompactionEnd {
+                        result: Some(_),
+                        aborted: false,
+                        will_retry: false,
+                        ..
+                    }
+                ]
+            ));
         });
     }
 
@@ -26237,12 +26603,32 @@ impl AgentSession {
     /// **Phase 1** — apply a completed background compaction result (if any).
     /// **Phase 2** — if quotas allow and the session needs compaction, start a
     /// new background compaction task.
-    #[allow(clippy::too_many_lines)]
-    async fn maybe_compact(&mut self, on_event: AgentEventHandler) -> Result<()> {
-        if !self.compaction_settings.enabled {
+    async fn maybe_compact(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
+        if !self.compaction_settings.enabled || abort.is_some_and(AbortSignal::is_aborted) {
+            // An already-aborted foreground turn keeps its ordinary terminal
+            // message; it must not start maintenance on the way there.
             return Ok(());
         }
+        self.update_background_compaction(on_event, abort).await?;
+        // Every no-op and successful exit has the same foreground boundary,
+        // including cancellation delivered by a terminal progress callback.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
+    }
 
+    #[allow(clippy::too_many_lines)]
+    async fn update_background_compaction(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         // Phase 1: apply completed background result.
         if let Some((origin, outcome)) = self.compaction_worker.try_recv_bound().await {
             // Preserve legacy lifecycle semantics: isCompacting remains true
@@ -26262,7 +26648,17 @@ impl AgentSession {
                 },
             );
             let Some(origin) = origin else {
-                let current_origin = self.current_compaction_origin().await?;
+                let current_origin =
+                    await_session_preparation(abort, self.current_compaction_origin())
+                        .await
+                        .inspect_err(|err| {
+                            on_event(AgentEvent::AutoCompactionEnd {
+                                result: None,
+                                aborted: matches!(err, Error::Aborted),
+                                will_retry: false,
+                                error_message: Some(err.to_string()),
+                            });
+                        })?;
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
                     aborted: true,
@@ -26281,7 +26677,16 @@ impl AgentSession {
                 return Ok(());
             };
             let (origin_matches, current_origin) =
-                self.compaction_origin_matches_current(&origin).await?;
+                await_session_preparation(abort, self.compaction_origin_matches_current(&origin))
+                    .await
+                    .inspect_err(|err| {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                    })?;
             if !origin_matches {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -26303,12 +26708,17 @@ impl AgentSession {
             match outcome {
                 Ok(result) => {
                     let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                    let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+                    let provider_admission = match await_session_preparation(
+                        abort,
+                        self.provider_admission.acquire(cx.cx()),
+                    )
+                    .await
+                    {
                         Ok(provider_admission) => provider_admission,
                         Err(err) => {
                             on_event(AgentEvent::AutoCompactionEnd {
                                 result: None,
-                                aborted: false,
+                                aborted: matches!(err, Error::Aborted),
                                 will_retry: false,
                                 error_message: Some(err.to_string()),
                             });
@@ -26334,6 +26744,7 @@ impl AgentSession {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: self.compaction_settings.method_order.is_some(),
+                            abort: abort.cloned(),
                         }),
                     )
                     .await?;
@@ -26350,11 +26761,20 @@ impl AgentSession {
             }
         }
 
+        // A collected result may have completed its durable installation
+        // while the foreground caller cancelled. Keep that accepted result,
+        // but do not continue into another summary or prompt.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
+
         // Phase 2: start new background compaction if quotas allow.
         if !self.compaction_worker.can_start() {
             // Failsafe: a quota-blocked worker must not let a catastrophically
             // oversized session grow without bound.
-            return self.force_local_compaction_if_oversized(on_event).await;
+            return self
+                .force_local_compaction_if_oversized(on_event, abort)
+                .await;
         }
 
         let active_provider = self.agent.provider();
@@ -26362,11 +26782,13 @@ impl AgentSession {
         let origin_model_id = active_provider.model_id().to_string();
         let (entries, preparation, origin) = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort, async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.ensure_entry_ids();
             let prepare = |session: &Session| {
                 let entries = session
@@ -26406,6 +26828,10 @@ impl AgentSession {
             (entries, prep, origin)
         };
 
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
+
         if let Some(prep) = preparation {
             let admission = self
                 .compaction_worker
@@ -26424,7 +26850,21 @@ impl AgentSession {
             });
             let compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
-            let before_outcome = self.dispatch_before_compact(&prep, &entries, None).await;
+            let before_outcome = match self
+                .dispatch_before_compact(&prep, &entries, None, abort)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
             if before_outcome.cancel {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -26436,7 +26876,16 @@ impl AgentSession {
             }
 
             let (origin_matches, current_origin) =
-                self.compaction_origin_matches_current(&origin).await?;
+                await_session_preparation(abort, self.compaction_origin_matches_current(&origin))
+                    .await
+                    .inspect_err(|err| {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                    })?;
             if !origin_matches {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -26474,12 +26923,17 @@ impl AgentSession {
                     return Err(error);
                 }
                 let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+                let provider_admission = match await_session_preparation(
+                    abort,
+                    self.provider_admission.acquire(cx.cx()),
+                )
+                .await
+                {
                     Ok(provider_admission) => provider_admission,
                     Err(err) => {
                         on_event(AgentEvent::AutoCompactionEnd {
                             result: None,
-                            aborted: false,
+                            aborted: matches!(err, Error::Aborted),
                             will_retry: false,
                             error_message: Some(err.to_string()),
                         });
@@ -26500,6 +26954,7 @@ impl AgentSession {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: false,
+                            abort: abort.cloned(),
                         }),
                     )
                     .await;
@@ -26508,7 +26963,7 @@ impl AgentSession {
                     Err(err) => {
                         on_event(AgentEvent::AutoCompactionEnd {
                             result: None,
-                            aborted: false,
+                            aborted: matches!(err, Error::Aborted),
                             will_retry: false,
                             error_message: Some(err.to_string()),
                         });
@@ -26528,7 +26983,11 @@ impl AgentSession {
                     will_retry: false,
                     error_message: None,
                 });
-                return Ok(());
+                return if abort.is_some_and(AbortSignal::is_aborted) {
+                    Err(Error::Aborted)
+                } else {
+                    Ok(())
+                };
             }
 
             let explicit_order = prep.settings.method_order.is_some();
@@ -26553,12 +27012,17 @@ impl AgentSession {
             };
 
             let cx = crate::agent_cx::AgentCx::for_current_or_request();
-            let provider_permit = match self.provider_admission.acquire(cx.cx()).await {
+            let provider_permit = match await_session_preparation(
+                abort,
+                self.provider_admission.acquire(cx.cx()),
+            )
+            .await
+            {
                 Ok(provider_permit) => provider_permit,
                 Err(err) => {
                     on_event(AgentEvent::AutoCompactionEnd {
                         result: None,
-                        aborted: false,
+                        aborted: matches!(err, Error::Aborted),
                         will_retry: false,
                         error_message: Some(err.to_string()),
                     });
@@ -26585,6 +27049,15 @@ impl AgentSession {
                 });
                 return Err(err);
             }
+            if abort.is_some_and(AbortSignal::is_aborted) {
+                on_event(AgentEvent::AutoCompactionEnd {
+                    result: None,
+                    aborted: true,
+                    will_retry: false,
+                    error_message: Some(Error::Aborted.to_string()),
+                });
+                return Err(Error::Aborted);
+            }
             if let Err(err) = self.compaction_worker.start_for_origin(
                 origin,
                 provider_permit,
@@ -26607,7 +27080,11 @@ impl AgentSession {
             compacting_guard.keep_active();
         }
 
-        Ok(())
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     /// Failsafe for quota-blocked compaction.
@@ -26618,9 +27095,13 @@ impl AgentSession {
     /// window, apply a synchronous, provider-free compaction so every future
     /// provider call is not doomed to fail on an oversized context. Never runs
     /// while a background compaction is still pending, and skips extension
-    /// `before_compact` dispatch: this path exists to guarantee forward
-    /// progress, so nothing may cancel it.
-    async fn force_local_compaction_if_oversized(&self, on_event: AgentEventHandler) -> Result<()> {
+    /// `before_compact` dispatch so an extension cannot prevent this recovery.
+    /// The foreground caller can still cancel preparation before installation.
+    async fn force_local_compaction_if_oversized(
+        &self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         // An explicit policy must not install a different, unconfigured
         // transformation after its attempts have failed or exhausted quotas.
         if self.compaction_settings.method_order.is_some() {
@@ -26637,11 +27118,13 @@ impl AgentSession {
 
         let (preparation, origin) = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort, async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.ensure_entry_ids();
             let entries = session
                 .entries_for_current_path()
@@ -26678,18 +27161,19 @@ impl AgentSession {
 
         let result = compaction::compact_local(prep, &self.agent.compaction_privacy());
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
-            Ok(provider_admission) => provider_admission,
-            Err(err) => {
-                on_event(AgentEvent::AutoCompactionEnd {
-                    result: None,
-                    aborted: false,
-                    will_retry: false,
-                    error_message: Some(err.to_string()),
-                });
-                return Err(err);
-            }
-        };
+        let provider_admission =
+            match await_session_preparation(abort, self.provider_admission.acquire(cx.cx())).await {
+                Ok(provider_admission) => provider_admission,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
 
         self.apply_compaction_result(
             result,
@@ -26701,9 +27185,15 @@ impl AgentSession {
             Some(CompactionInstallGuard {
                 origin: Some(origin),
                 require_policy_fit: false,
+                abort: abort.cloned(),
             }),
         )
-        .await
+        .await?;
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     fn compaction_runtime_handle(&mut self) -> Result<RuntimeHandle> {
@@ -26762,7 +27252,11 @@ impl AgentSession {
     ) -> Result<u64> {
         let cx = crate::agent_cx::AgentCx::for_request();
         let source = handoff_source.or(manual_source);
-        let abort = source.map(|(_, abort)| abort);
+        let abort = source.map(|(_, abort)| abort).or_else(|| {
+            install_guard
+                .as_ref()
+                .and_then(|guard| guard.abort.as_ref())
+        });
         let session_action_permit = if source.is_some() || install_guard.is_some() {
             Some(
                 await_session_preparation(abort, self.session_action_admission.acquire(cx.cx()))
@@ -26877,6 +27371,12 @@ impl AgentSession {
             tokens_after
         };
 
+        // The last cancellation boundary is before the durable transaction.
+        // Once saving starts, finish reconciliation and live installation even
+        // if the signal arrives while the filesystem worker is running.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
         let mut persistence = self.save_enabled.then(|| TurnPersistenceGuard {
             admission: &self.provider_admission,
             cost_budget: self.agent.cost_budget(),
@@ -27134,6 +27634,7 @@ impl AgentSession {
             let install_guard = overflow.then(|| CompactionInstallGuard {
                 origin: Some(self.compaction_origin_for_session(&session)),
                 require_policy_fit: self.compaction_settings.method_order.is_some(),
+                abort: abort.cloned(),
             });
             (entries, prep, source_snapshot, install_guard)
         };
@@ -27155,13 +27656,26 @@ impl AgentSession {
             });
             let _compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
-            let before_outcome = self
+            let before_outcome = match self
                 .dispatch_before_compact(
                     &prep,
                     &entries,
                     handoff.map(|(focus, _)| focus).or(instructions),
+                    abort,
                 )
-                .await;
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
             if before_outcome.cancel || abort.is_some_and(AbortSignal::is_aborted) {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -28474,8 +28988,8 @@ impl AgentSession {
         Ok(apply_input_event_response(response, text, images))
     }
 
-    /// Input and readiness hooks own the same cancellable startup boundary.
-    /// Dropping their dispatch future signals the native actor out of band,
+    /// Input, readiness and compaction hooks share a cancellable dispatch
+    /// boundary. Dropping the dispatch future signals the native actor out of band,
     /// cancelling pending hostcalls and quarantining late extension work. A
     /// response racing cancellation must never become accepted user input.
     async fn dispatch_pre_turn_event_with_abort(
@@ -28569,13 +29083,18 @@ impl AgentSession {
         preparation: &compaction::CompactionPreparation,
         branch_entries: &[crate::session::SessionEntry],
         custom_instructions: Option<&str>,
-    ) -> BoxFuture<'static, SessionBeforeCompactOutcome> {
+        abort: Option<&AbortSignal>,
+    ) -> BoxFuture<'static, Result<SessionBeforeCompactOutcome>> {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return futures::future::ready(Err(Error::Aborted)).boxed();
+        }
+        let abort = abort.cloned();
         let Some(manager) = self
             .extensions
             .as_ref()
             .map(|region| region.manager().clone())
         else {
-            return futures::future::ready(SessionBeforeCompactOutcome::default()).boxed();
+            return futures::future::ready(Ok(SessionBeforeCompactOutcome::default())).boxed();
         };
         let tokens_before = preparation.tokens_before;
         let prep_value = compaction::compaction_preparation_to_value(preparation);
@@ -28592,23 +29111,29 @@ impl AgentSession {
         }
 
         async move {
-            let response = manager
-                .dispatch_event_with_response(
-                    ExtensionEventName::SessionBeforeCompact,
-                    Some(Value::Object(payload)),
-                    // gh #178: a dedicated long-running budget — this hook may
-                    // legitimately await the host compaction bridge.
-                    ExtensionEventName::SessionBeforeCompact.default_timeout_ms(),
-                )
-                .await;
+            // Use the same actor cancellation boundary as input/readiness
+            // hooks. Dropping a pending dispatch retires its hostcalls and
+            // quarantines late replies instead of accepting a replacement
+            // summary after the caller stopped the operation.
+            let response = Self::dispatch_pre_turn_event_with_abort(
+                &manager,
+                ExtensionEventName::SessionBeforeCompact,
+                Value::Object(payload),
+                // gh #178: a dedicated long-running budget — this hook may
+                // legitimately await the host compaction bridge.
+                ExtensionEventName::SessionBeforeCompact.default_timeout_ms(),
+                abort.as_ref(),
+            )
+            .await;
 
             match response {
-                Ok(value) => apply_session_before_compact_response(value, tokens_before),
+                Ok(value) => Ok(apply_session_before_compact_response(value, tokens_before)),
+                Err(Error::Aborted) => Err(Error::Aborted),
                 Err(err) => {
                     tracing::warn!(
                         "session_before_compact extension hook failed (fail-open): {err}"
                     );
-                    SessionBeforeCompactOutcome::default()
+                    Ok(SessionBeforeCompactOutcome::default())
                 }
             }
         }
@@ -28993,7 +29518,8 @@ impl AgentSession {
         let on_event = turn.event_handler();
         self.sync_runtime_selection_from_session_header().await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self
@@ -29078,7 +29604,8 @@ impl AgentSession {
         let on_event = turn.event_handler();
         self.sync_runtime_selection_from_session_header().await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self
@@ -29184,7 +29711,8 @@ impl AgentSession {
         let on_event = turn.event_handler();
         self.sync_runtime_selection_from_session_header().await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self

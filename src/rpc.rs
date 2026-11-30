@@ -14,7 +14,7 @@
 use crate::agent::{
     AbortHandle, AgentEvent, AgentSession, InputSource, ManualCompactionProgress,
     ProviderAdmissionGate, ProviderTransitionAuthority, QueueMode, QueuedAgentMessage,
-    SessionActionAdmissionGate, SessionEditSnapshot,
+    SessionActionAdmissionGate, SessionEditSnapshot, await_session_preparation,
 };
 use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
@@ -2238,10 +2238,12 @@ fn run_rpc_manual_compaction(
             let mut skipped = false;
             let result: Result<Value> = async {
                 {
-                    let mut slot =
+                    let mut slot = await_session_preparation(Some(&abort_signal), async {
                         OwnedMutexGuard::lock(Arc::clone(&abort_handle_slot), &supervisor)
                             .await
-                            .map_err(|err| Error::session(format!("abort lock failed: {err}")))?;
+                            .map_err(|err| Error::session(format!("abort lock failed: {err}")))
+                    })
+                    .await?;
                     if retry_abort.load(Ordering::SeqCst) {
                         abort_handle.abort();
                     }
@@ -2250,20 +2252,26 @@ fn run_rpc_manual_compaction(
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
-                let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                let mut guard = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&session), &owner)
+                        .await
+                        .map_err(|err| Error::session(format!("session lock failed: {err}")))
+                })
+                .await?;
                 let provider_admission = guard.provider_admission_gate();
                 guard.invalidate_background_compaction();
                 let _compacting = guard.start_compaction_activity();
                 provider_admission.ensure_allowed()?;
                 let (mut candidate, source) = {
                     let mut inner_session =
-                        OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
-                            .await
-                            .map_err(|err| {
-                                Error::session(format!("inner session lock failed: {err}"))
-                            })?;
+                        await_session_preparation(Some(&abort_signal), async {
+                            OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                                .await
+                                .map_err(|err| {
+                                    Error::session(format!("inner session lock failed: {err}"))
+                                })
+                        })
+                        .await?;
                     inner_session.ensure_full_v2_hydration_before_save()?;
                     (
                         inner_session.clone(),
@@ -2292,16 +2300,12 @@ fn run_rpc_manual_compaction(
                     &prep,
                     &path_entries,
                     custom_instructions.as_deref(),
+                    Some(&abort_signal),
                 );
                 // Hooks can call the host compaction bridge or inspect/edit
                 // the session. They own no outer, store, or admission lock.
                 drop(guard);
-                let cancelled = abort_signal.wait();
-                futures::pin_mut!(before_compact, cancelled);
-                let before_outcome = match futures::future::select(cancelled, before_compact).await {
-                    futures::future::Either::Left(_) => return Err(Error::Aborted),
-                    futures::future::Either::Right((outcome, _)) => outcome,
-                };
+                let before_outcome = before_compact.await?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
@@ -2311,20 +2315,33 @@ fn run_rpc_manual_compaction(
                     completion.progress.finish(None, true, false, None);
                     return Err(Error::extension("Compaction cancelled"));
                 }
-                let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
-                {
-                    let inner_session = OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                let mut guard = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&session), &owner)
                         .await
-                        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+                        .map_err(|err| Error::session(format!("session lock failed: {err}")))
+                })
+                .await?;
+                {
+                    let inner_session =
+                        await_session_preparation(Some(&abort_signal), async {
+                            OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                                .await
+                                .map_err(|err| {
+                                    Error::session(format!("inner session lock failed: {err}"))
+                                })
+                        })
+                        .await?;
                     if SessionEditSnapshot::capture(&inner_session)? != source {
                         return Err(Error::session(
                             "Manual compaction context changed during session_before_compact; retry against the current session",
                         ));
                     }
                 }
-                let provider_call = provider_admission.acquire(&owner).await?;
+                let provider_call = await_session_preparation(
+                    Some(&abort_signal),
+                    provider_admission.acquire(&owner),
+                )
+                .await?;
                 provider_admission.ensure_allowed()?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
@@ -2396,10 +2413,17 @@ fn run_rpc_manual_compaction(
                 let messages = candidate.to_messages_for_current_path();
                 let tokens_after = guard.agent.estimate_message_context_tokens(&messages);
                 let session_actions = guard.session_action_admission_gate();
-                let session_action = session_actions.acquire(&owner).await?;
-                let mut inner_session = OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+                let session_action = await_session_preparation(
+                    Some(&abort_signal),
+                    session_actions.acquire(&owner),
+                )
+                .await?;
+                let mut inner_session = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                        .await
+                        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))
+                })
+                .await?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
@@ -20839,6 +20863,152 @@ mod tests {
         assert_eq!(events[1]["aborted"], true);
         assert_err(&events[2], "compact");
         assert_eq!(events[2]["id"], "not-polled");
+    }
+
+    #[test]
+    fn rpc_manual_compaction_abort_releases_each_preparation_wait_without_saving() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for boundary in ["outer session", "stored session", "provider", "session actions"] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut stored = seed_auto_compaction_session(Session::create_with_dir(Some(
+                    directory.path().join("sessions"),
+                )));
+                stored.save().await.expect("save original session");
+                let path = stored.path.clone().expect("source path");
+                let saved = std::fs::read(&path).expect("saved source");
+                let source = SessionEditSnapshot::capture(&stored).expect("source snapshot");
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let agent_session = handoff_agent_session(
+                    stored,
+                    true,
+                    Arc::new(OrderedCompactionProvider {
+                        requests: Arc::clone(&requests),
+                        summary: Some("candidate must not be installed".to_string()),
+                    }),
+                );
+                let store = Arc::clone(&agent_session.session);
+                let provider_admission = agent_session.provider_admission_gate();
+                let session_actions = agent_session.session_action_admission_gate();
+                let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+                let cx = AgentCx::for_request();
+                let held_outer = if boundary == "outer session" {
+                    Some(
+                        OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
+                            .await
+                            .expect("hold outer session"),
+                    )
+                } else {
+                    None
+                };
+                let held_store = if boundary == "stored session" {
+                    Some(
+                        OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                            .await
+                            .expect("hold stored session"),
+                    )
+                } else {
+                    None
+                };
+                let held_provider = if boundary == "provider" {
+                    Some(
+                        provider_admission
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold provider admission"),
+                    )
+                } else {
+                    None
+                };
+                let held_actions = if boundary == "session actions" {
+                    Some(
+                        session_actions
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold session-action authority"),
+                    )
+                } else {
+                    None
+                };
+                let compacting = Arc::new(AtomicBool::new(true));
+                let abort_slot = Arc::new(asupersync::sync::Mutex::new(None));
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(8);
+                let job = run_rpc_manual_compaction(
+                    runtime_handle.clone(),
+                    AgentCx::for_testing(),
+                    Arc::clone(&session),
+                    Some("cancelled-maintenance".to_string()),
+                    None,
+                    ResolvedCompactionSettings {
+                        enabled: false,
+                        keep_recent_tokens: 1,
+                        ..ResolvedCompactionSettings::default()
+                    },
+                    out_tx,
+                    RpcOutput::default(),
+                    Arc::clone(&compacting),
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::clone(&abort_slot),
+                );
+                futures::pin_mut!(job);
+                assert!(futures::poll!(job.as_mut()).is_pending(), "{boundary}");
+                let abort = abort_slot
+                    .try_lock()
+                    .expect("published abort slot")
+                    .clone()
+                    .expect("maintenance must publish cancellation before waiting");
+                abort.abort();
+                asupersync::time::timeout(wall_now(), Duration::from_secs(5), job)
+                    .await
+                    .unwrap_or_else(|_| panic!("abort remained blocked at {boundary}"));
+                assert!(!compacting.load(Ordering::SeqCst), "{boundary}");
+                assert!(abort_slot.try_lock().expect("cleared abort slot").is_none());
+                assert_eq!(
+                    requests.lock().expect("provider requests").len(),
+                    usize::from(boundary == "session actions"),
+                    "{boundary}",
+                );
+                drop(held_outer);
+                drop(held_store);
+                drop(held_provider);
+                drop(held_actions);
+
+                let live = store.lock(cx.cx()).await.expect("live session after abort");
+                assert!(
+                    SessionEditSnapshot::capture(&live).expect("unchanged source") == source,
+                    "{boundary}",
+                );
+                drop(live);
+                assert_eq!(std::fs::read(&path).expect("unchanged durable source"), saved);
+                provider_admission
+                    .ensure_allowed()
+                    .expect("cancelled preparation must not quarantine persistence");
+                let permit = asupersync::time::timeout(
+                    wall_now(),
+                    Duration::from_secs(5),
+                    provider_admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled maintenance must release provider admission")
+                .expect("provider permit");
+                drop(permit);
+                let frames = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect::<Vec<_>>();
+                assert_eq!(frames.len(), 3, "{boundary}");
+                assert_eq!(frames[0]["type"], "manual_compaction_start");
+                assert_eq!(frames[1]["type"], "manual_compaction_end");
+                assert_eq!(frames[1]["aborted"], true);
+                assert!(frames[1].get("result").is_none());
+                assert_err(&frames[2], "compact");
+                assert_eq!(frames[2]["id"], "cancelled-maintenance");
+            }
+        }));
     }
 
     #[test]

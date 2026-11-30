@@ -10298,6 +10298,7 @@ mod tests {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: true,
+                            abort: None,
                         }),
                     )
                     .await;
@@ -10410,6 +10411,7 @@ mod tests {
                 Some(CompactionInstallGuard {
                     origin: Some(origin),
                     require_policy_fit: false,
+                    abort: None,
                 }),
             );
             futures::pin_mut!(install);
@@ -10428,6 +10430,208 @@ mod tests {
             assert!(agent_session.ensure_provider_reentry_allowed().is_ok());
             let live = session.lock(cx.cx()).await.expect("unchanged branch");
             assert!(SessionEditSnapshot::capture(&live).expect("live snapshot") == selected);
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_cancels_provider_admission_without_starting_work() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for force_local in [false, true] {
+                let mut original = Session::in_memory();
+                for index in 0..6 {
+                    original.append_message(
+                        user_message(&format!("archived turn {index}: {}", "x".repeat(300))).into(),
+                    );
+                }
+                let source = SessionEditSnapshot::capture(&original).expect("source snapshot");
+                let store = Arc::new(Mutex::new(original));
+                let mut session = AgentSession::new(
+                    Agent::new(
+                        Arc::new(SilentProvider),
+                        ToolRegistry::new(&[], Path::new("."), None),
+                        AgentConfig::default(),
+                    ),
+                    Arc::clone(&store),
+                    false,
+                    ResolvedCompactionSettings {
+                        enabled: true,
+                        context_window_tokens: 100,
+                        reserve_tokens: 10,
+                        keep_recent_tokens: 30,
+                        ..ResolvedCompactionSettings::default()
+                    },
+                );
+                if force_local {
+                    session
+                        .compaction_worker
+                        .set_attempt_count_for_test(u32::MAX);
+                }
+                let cx = AgentCx::for_request();
+                let admission = session.provider_admission.clone();
+                let held = admission.acquire(cx.cx()).await.expect("hold provider admission");
+                let (abort, signal) = AbortHandle::new();
+                let events = Arc::new(StdTestMutex::new(Vec::new()));
+                let captured = Arc::clone(&events);
+                let on_event: AgentEventHandler = Arc::new(move |event| {
+                    captured.lock().expect("events").push(event);
+                });
+                {
+                    let prepare = session.maybe_compact(on_event, Some(&signal));
+                    futures::pin_mut!(prepare);
+                    assert!(futures::poll!(prepare.as_mut()).is_pending());
+                    assert!(matches!(
+                        events.lock().expect("started compaction").as_slice(),
+                        [AgentEvent::AutoCompactionStart { .. }]
+                    ));
+                    abort.abort();
+                    let result = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        prepare,
+                    )
+                    .await
+                    .expect("cancellation must release the provider admission wait");
+                    assert!(matches!(result, Err(Error::Aborted)));
+                }
+                assert!(!session.compaction_worker.has_pending());
+                assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+                assert!(session.ensure_provider_reentry_allowed().is_ok());
+                let live = store.lock(cx.cx()).await.expect("unchanged source");
+                assert!(SessionEditSnapshot::capture(&live).expect("live snapshot") == source);
+                drop(live);
+                assert!(matches!(
+                    events.lock().expect("completed progress").as_slice(),
+                    [
+                        AgentEvent::AutoCompactionStart { .. },
+                        AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: true,
+                            will_retry: false,
+                            ..
+                        }
+                    ]
+                ));
+                drop(held);
+                let resumed = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled admission waiter must not retain the queue")
+                .expect("provider admission remains available");
+                drop(resumed);
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)] // hold admission boundaries
+    fn automatic_compaction_cancels_installation_waits_without_mutating_or_fencing_source() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for block_session_actions in [false, true] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut original = Session::create_with_dir(Some(directory.path().to_path_buf()));
+                original.append_message(user_message("older request").into());
+                original.append_message(user_message("older work").into());
+                let kept = original.append_message(user_message("retained request").into());
+                original.save().await.expect("save source");
+                let path = original.path.clone().expect("source path");
+                let saved = std::fs::read(&path).expect("saved source");
+                let store = Arc::new(Mutex::new(original));
+                let session = AgentSession::new(
+                    Agent::new(
+                        Arc::new(SilentProvider),
+                        ToolRegistry::new(&[], directory.path(), None),
+                        AgentConfig::default(),
+                    ),
+                    Arc::clone(&store),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                let origin = session.current_compaction_origin().await.expect("origin");
+                let cx = AgentCx::for_request();
+                let action = if block_session_actions {
+                    Some(
+                        session
+                            .session_action_admission
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold session-action authority"),
+                    )
+                } else {
+                    None
+                };
+                let live = store.lock(cx.cx()).await.expect("hold session lock");
+                let source = SessionEditSnapshot::capture(&live).expect("source snapshot");
+                let provider = session
+                    .provider_admission
+                    .acquire(cx.cx())
+                    .await
+                    .expect("provider permit");
+                let (abort, signal) = AbortHandle::new();
+                let events = Arc::new(StdTestMutex::new(Vec::new()));
+                let captured = Arc::clone(&events);
+                let install = session.apply_compaction_result(
+                    compaction::CompactionResult {
+                        summary: "cancelled summary".to_string(),
+                        first_kept_entry_id: kept,
+                        tokens_before: 10_000,
+                        details: compaction::CompactionDetails {
+                            read_files: Vec::new(),
+                            modified_files: Vec::new(),
+                            mode: None,
+                        },
+                        snap_payload: None,
+                    },
+                    Arc::new(move |event| captured.lock().expect("events").push(event)),
+                    provider,
+                    None,
+                    None,
+                    None,
+                    Some(CompactionInstallGuard {
+                        origin: Some(origin),
+                        require_policy_fit: false,
+                        abort: Some(signal),
+                    }),
+                );
+                futures::pin_mut!(install);
+                assert!(futures::poll!(install.as_mut()).is_pending());
+                abort.abort();
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    install,
+                )
+                .await
+                .expect("cancellation must release both installation admission waits");
+                assert!(matches!(result, Err(Error::Aborted)));
+                assert!(SessionEditSnapshot::capture(&live).expect("unchanged live source") == source);
+                drop(live);
+                drop(action);
+                assert_eq!(std::fs::read(&path).expect("unchanged saved source"), saved);
+                assert!(session.ensure_provider_reentry_allowed().is_ok());
+                assert!(matches!(
+                    events.lock().expect("aborted installation").as_slice(),
+                    [AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: true,
+                        will_retry: false,
+                        ..
+                    }]
+                ));
+                let permit = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    session.provider_admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled installation must release its provider permit")
+                .expect("provider admission");
+                drop(permit);
+            }
         });
     }
 
@@ -10487,7 +10691,7 @@ mod tests {
             });
 
             agent_session
-                .maybe_compact(on_event)
+                .maybe_compact(on_event, None)
                 .await
                 .expect("maybe_compact");
 
@@ -10587,7 +10791,7 @@ mod tests {
             });
 
             agent_session
-                .maybe_compact(on_event)
+                .maybe_compact(on_event, None)
                 .await
                 .expect("maybe_compact");
 
