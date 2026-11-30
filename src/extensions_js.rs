@@ -15824,8 +15824,6 @@ export function createWriteStream(path, opts) {
     const enc = typeof chunkEncoding === "string" ? chunkEncoding : encoding;
     return baseWrite.call(this, chunk, enc, cb);
   };
-  stream.cork = () => stream;
-  stream.uncork = () => stream;
   // Validate Writable options before opening/truncating any file. Open errors
   // are observable by listeners attached immediately after construction.
   try { requireOpen(); }
@@ -18537,12 +18535,14 @@ function __initWritable(stream, opts) {
   }
   stream._writableState = {
     ended: false, finished: false, finalizing: false, error: null,
-    queue: [], active: null, length: 0, needDrain: false,
+    queue: [], active: null, length: 0, needDrain: false, corked: 0,
+    decodeStrings: opts.decodeStrings !== false, defaultEncoding: opts.defaultEncoding ?? "utf8",
     highWaterMark, objectMode, endCallbacks: [],
   };
   stream.writable = true;
   stream._autoDestroy = opts.autoDestroy !== false;
   stream._writeImpl = typeof opts.write === "function" ? opts.write.bind(stream) : null;
+  if (typeof opts.writev === "function") stream._writev = opts.writev;
   stream._finalImpl = typeof opts.final === "function" ? opts.final.bind(stream) : null;
 }
 
@@ -18568,6 +18568,7 @@ function __abortWrites(stream, error) {
   if (state.active) pending.unshift(state.active);
   state.active = null;
   state.length = 0;
+  state.corked = 0;
   state.needDrain = false;
   const callbacks = state.endCallbacks.splice(0);
   for (const entry of pending) __settleWrite(entry, state.error);
@@ -18597,10 +18598,27 @@ function __finishWritable(stream) {
   catch (error) { done(error); }
 }
 
+function __vectorChunk(state, chunk, encoding) {
+  encoding = encoding || state.defaultEncoding;
+  if (!state.objectMode) {
+    if (typeof chunk === "string" && state.decodeStrings) chunk = Buffer.from(chunk, encoding);
+    if (ArrayBuffer.isView(chunk)) {
+      if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      encoding = "buffer";
+    }
+  }
+  return { chunk, encoding };
+}
+
 function __drainWrites(stream) {
   const state = stream._writableState;
-  if (state.active || state.error || stream.destroyed) return;
-  const entry = state.queue.shift();
+  if (state.active || state.corked || state.error || stream.destroyed) return;
+  const batch = state.queue.length > 1 && typeof stream._writev === "function"
+    ? state.queue.splice(0) : null;
+  const entry = batch ? {
+    size: state.length,
+    callback(error) { for (const item of batch) __settleWrite(item, error); },
+  } : state.queue.shift();
   if (!entry) {
     if (state.ended) __finishWritable(stream);
     else if (state.needDrain) {
@@ -18625,7 +18643,10 @@ function __drainWrites(stream) {
       __drainWrites(stream);
     });
   };
-  try { stream._write(entry.chunk, entry.encoding, done); }
+  try {
+    if (batch) stream._writev(batch.map(item => __vectorChunk(state, item.chunk, item.encoding)), done);
+    else stream._write(entry.chunk, entry.encoding, done);
+  }
   catch (error) { done(error); }
 }
 
@@ -18642,8 +18663,21 @@ class Writable extends Stream {
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
 
+  get writableCorked() { return this._writableState.corked; }
+
+  cork() {
+    if (!this.destroyed && !this.writableEnded) this._writableState.corked++;
+  }
+
+  uncork() {
+    if (this._writableState.corked > 0 && --this._writableState.corked === 0) __drainWrites(this);
+  }
+
   _write(chunk, encoding, callback) {
     if (this._writeImpl) this._writeImpl(chunk, encoding, callback);
+    else if (typeof this._writev === "function") {
+      this._writev([__vectorChunk(this._writableState, chunk, encoding)], callback);
+    }
     else callback(null);
   }
 
@@ -18668,7 +18702,7 @@ class Writable extends Stream {
     }
     const size = state.objectMode ? 1 : typeof chunk === "string"
       ? (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function"
-        ? Buffer.byteLength(chunk, enc) : new TextEncoder().encode(chunk).byteLength)
+        ? Buffer.byteLength(chunk, enc || state.defaultEncoding) : new TextEncoder().encode(chunk).byteLength)
       : (chunk && chunk.byteLength) || 1;
     state.length += size;
     const writable = state.length < state.highWaterMark;
@@ -18699,6 +18733,7 @@ class Writable extends Stream {
     if (typeof cb === "function") state.endCallbacks.push(cb);
     if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
     state.ended = true;
+    state.corked = 0;
     this.writable = false;
     __drainWrites(this);
     return this;
@@ -18946,6 +18981,10 @@ class Duplex extends Readable {
   get writableNeedDrain() { return this._writableState.needDrain; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
+
+  get writableCorked() { return this._writableState.corked; }
+  cork() { Writable.prototype.cork.call(this); }
+  uncork() { Writable.prototype.uncork.call(this); }
 
   _write(chunk, encoding, callback) {
     return Writable.prototype._write.call(this, chunk, encoding, callback);
@@ -50133,6 +50172,81 @@ globalThis.__spawn_abort_result = result;
             }
             assert_eq!(result["errors"], json!([]));
         });
+    }
+
+    #[test]
+    fn pijs_writable_delivers_single_and_corked_writes_to_vector_sinks() {
+        assert_web_stream_fixture(
+            r"
+const { Writable, Duplex, promises } = await import('node:stream');
+const writes = [], completed = [];
+let release;
+const sink = new Writable({ highWaterMark: 2, defaultEncoding: 'hex',
+    writev(entries, done) {
+        writes.push(entries.map(({ chunk, encoding }) => [Array.from(chunk), encoding]));
+        release = done;
+    },
+});
+const observe = id => error => completed.push(error || id);
+sink.write('41', observe('one'));
+check(JSON.stringify(writes) === JSON.stringify([[[[65], 'buffer']]]), 'a vector-only sink receives its first write');
+sink.cork(); sink.cork();
+sink.write('42', observe('two'));
+const bytes = Uint8Array.of(0, 67, 0);
+check(!sink.write(bytes.subarray(1, 2), observe('three')), 'queued bytes apply backpressure');
+release(); await tick();
+sink.uncork();
+check(sink.writableCorked === 1 && writes.length === 1 && sink.writableLength === 2, 'nested cork retains its batch');
+const finished = promises.finished(sink);
+sink.end(observe('end'));
+check(sink.writableCorked === 0 && JSON.stringify(writes[1]) === JSON.stringify([[[66], 'buffer'], [[67], 'buffer']]), 'end flushes pending writes with exact bytes');
+check(completed.join(',') === 'one', 'batch callbacks wait for actual delivery');
+release(); release();
+await success(finished, 'vector sink completion');
+check(completed.join(',') === 'one,two,three,end' && sink.writableLength === 0, 'successful callbacks run once in order');
+
+const obj = {};
+let batch, late;
+class Pending extends Duplex {
+    _writev(entries, done) { batch = entries; late = done; }
+}
+const duplex = new Pending({ objectMode: true });
+const failure = new Error('cancelled batch'), failed = [];
+duplex.on('error', () => {});
+duplex.cork();
+duplex.write(obj, error => failed.push(error));
+duplex.write('text', error => failed.push(error));
+duplex.uncork();
+check(batch.length === 2 && batch[0].chunk === obj && batch[1].chunk === 'text', 'subclass receives object-mode batch by identity');
+duplex.end('queued', error => failed.push(error));
+duplex.destroy(failure);
+late(); await tick();
+check(failed.length === 3 && failed.every(error => error === failure) && !duplex.writableFinished, 'destroy retires active batch and end once');
+
+const individual = [], scalar = new Writable({ write(chunk, enc, done) { individual.push(chunk); done(); } });
+scalar.cork();
+scalar.write('first'); scalar.write('second');
+check(individual.length === 0, 'cork also defers ordinary scalar sinks');
+const scalarFinished = promises.finished(scalar);
+scalar.end('last');
+await success(scalarFinished, 'scalar completion');
+check(individual.join(',') === 'first,second,last', 'ordinary writes flush in order on end');
+
+const refused = new Error('writev failed'), errors = [];
+const broken = new Writable({ decodeStrings: false, writev(entries, done) {
+    check(entries.every(item => typeof item.chunk === 'string'), 'decodeStrings false preserves text');
+    done(refused); done(null);
+} });
+const rejected = promises.finished(broken);
+broken.cork();
+broken.write('a', e => errors.push(e)); broken.write('b', e => errors.push(e));
+broken.end(e => errors.push(e));
+await rejectsWith(rejected, refused, 'batch failure reaches completion observer');
+check(errors.length === 3 && errors.every(e => e === refused), 'batch error reaches each write and end once');
+return checks;
+",
+            13,
+        );
     }
 
     #[test]
