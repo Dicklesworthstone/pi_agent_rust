@@ -372,6 +372,46 @@ impl Drop for PendingAskReplyLease {
     }
 }
 
+/// Wait for bounded channel capacity without hiding a simultaneous dismissal.
+/// Admission commits under the same lock as surface closure; no mutex guard
+/// survives an await. The caller owns the timeout and pending-reply lease.
+async fn await_channel_reply(
+    sender: &asupersync::channel::mpsc::Sender<AskUiRequest>,
+    pending: &PendingAskReplies,
+    channel_ui_open: &std::sync::atomic::AtomicBool,
+    request: AskUiRequest,
+    mut reply_rx: asupersync::channel::oneshot::Receiver<AskResponse>,
+    cx: &crate::agent_cx::AgentCx,
+) -> Result<AskResponse> {
+    let reply = Box::pin(reply_rx.recv(cx.cx()));
+    let reservation = Box::pin(sender.reserve(cx.cx()));
+    match futures::future::select(reply, reservation).await {
+        futures::future::Either::Left((response, _reservation)) => {
+            response.map_err(|_| Error::tool("ask", "picker surface closed"))
+        }
+        futures::future::Either::Right((permit, reply)) => {
+            let permit = permit.map_err(|_| Error::tool("ask", "picker surface unavailable"))?;
+            {
+                let pending = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if channel_ui_open.load(std::sync::atomic::Ordering::Acquire)
+                    && pending.contains_key(&request.id)
+                {
+                    permit
+                        .try_send(request)
+                        .map_err(|_| Error::tool("ask", "picker surface unavailable"))?;
+                } else {
+                    drop(permit);
+                }
+            }
+            reply
+                .await
+                .map_err(|_| Error::tool("ask", "picker surface closed"))
+        }
+    }
+}
+
 /// The `ask` tool. Logic-only: rendering is the installed handler's job.
 ///
 /// Cloning shares the handler slot, so the host can keep one clone to
@@ -422,7 +462,7 @@ impl AskTool {
                     return Err(Error::tool("ask", "picker surface closed"));
                 }
                 let id = uuid::Uuid::new_v4().to_string();
-                let (reply_tx, mut reply_rx) = asupersync::channel::oneshot::channel();
+                let (reply_tx, reply_rx) = asupersync::channel::oneshot::channel();
                 let ui_request = AskUiRequest {
                     id: id.clone(),
                     request,
@@ -435,10 +475,6 @@ impl AskTool {
                         return Err(Error::tool("ask", "picker surface closed"));
                     }
                     pending.insert(id.clone(), reply_tx);
-                    if sender.try_send(ui_request).is_err() {
-                        pending.remove(&id);
-                        return Err(Error::tool("ask", "picker surface unavailable"));
-                    }
                 }
                 // Cancellation can drop this future without entering any of
                 // the result branches below. Keep removal tied to ownership
@@ -447,31 +483,30 @@ impl AskTool {
                     pending: Arc::clone(&pending),
                     id: id.clone(),
                 };
+                // A burst of approvals must wait for the bounded UI channel,
+                // not turn transient backpressure into a user denial. Race
+                // capacity against the reply so closing the surface can
+                // dismiss a request even while the outbound queue stays full.
+                // Admission and answering share one five-minute budget.
                 let waited = asupersync::time::timeout(
                     asupersync::time::wall_now(),
                     std::time::Duration::from_millis(ASK_UI_TIMEOUT_MS),
-                    reply_rx.recv(cx.cx()),
+                    await_channel_reply(
+                        &sender,
+                        &pending,
+                        &channel_ui_open,
+                        ui_request,
+                        reply_rx,
+                        &cx,
+                    ),
                 )
                 .await;
                 match waited {
-                    Ok(Ok(response)) => Ok(response),
-                    Ok(Err(_)) => {
-                        pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&id);
-                        Err(Error::tool("ask", "picker surface closed"))
-                    }
-                    Err(_) => {
-                        pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&id);
-                        Err(Error::tool(
-                            "ask",
-                            "question timed out waiting for the user",
-                        ))
-                    }
+                    Ok(response) => response,
+                    Err(_) => Err(Error::tool(
+                        "ask",
+                        "question timed out waiting for the user",
+                    )),
                 }
             })
         });
@@ -1584,47 +1619,179 @@ mod tests {
     }
 
     #[test]
-    fn channel_ui_full_outbound_queue_fails_without_pending_waiter() {
+    fn channel_ui_burst_waits_for_capacity_and_delivers_every_answer() {
         asupersync::test_utils::run_test(|| async {
             let tool = AskTool::new(AskPolicy::Error);
-            let (tx, _rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(1);
+            let (tx, mut rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(1);
+            tool.install_channel_ui(tx);
+            let mut calls: Vec<_> = (0..7)
+                .map(|index| {
+                    Box::pin(tool.prompt_installed(question(serde_json::json!({
+                        "questions": [{
+                            "id": format!("q{index}"),
+                            "question": "Pick?",
+                            "options": [{"label": "A"}, {"label": "B"}]
+                        }]
+                    }))))
+                })
+                .collect();
+            for call in &mut calls {
+                assert!(
+                    futures::poll!(call.as_mut()).is_pending(),
+                    "a full channel must apply backpressure, not deny a request"
+                );
+            }
+
+            for index in 0..calls.len() {
+                let request = rx.try_recv().expect("next request admitted in FIFO order");
+                let question_id = format!("q{index}");
+                assert_eq!(
+                    request.request.questions[0].id.as_deref(),
+                    Some(question_id.as_str())
+                );
+                assert!(tool.respond_ui(
+                    &request.id,
+                    AskResponse {
+                        answers: vec![AskAnswer {
+                            question_id: question_id.clone(),
+                            selected: vec!["B".to_string()],
+                            other: None,
+                        }],
+                        dismissed: false,
+                    },
+                ));
+                let response = calls[index]
+                    .as_mut()
+                    .await
+                    .expect("answer reaches its caller");
+                assert!(!response.dismissed);
+                assert_eq!(response.answers[0].question_id, question_id);
+                assert_eq!(response.answers[0].selected, vec!["B"]);
+                for waiting in calls.iter_mut().skip(index + 1) {
+                    assert!(futures::poll!(waiting.as_mut()).is_pending());
+                }
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "each request is published exactly once"
+            );
+            assert_eq!(tool.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn channel_ui_close_dismisses_capacity_waiters_without_draining_the_queue() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let (tx, mut rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(1);
+            tool.install_channel_ui(tx);
+            let request = question(serde_json::json!({
+                "questions": [{
+                    "question": "Pick?",
+                    "options": [{"label": "A"}, {"label": "B"}]
+                }]
+            }));
+            let mut first = Box::pin(tool.prompt_installed(request.clone()));
+            let mut second = Box::pin(tool.prompt_installed(request));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            assert_eq!(tool.close_channel_ui(), 2);
+            for pending in [first.as_mut(), second.as_mut()] {
+                assert!(
+                    matches!(futures::poll!(pending), std::task::Poll::Ready(Ok(response))
+                        if response.dismissed),
+                    "close must wake even the caller still waiting for capacity"
+                );
+            }
+            let retired = rx.try_recv().expect("first request occupied the queue");
+            assert!(!tool.channel_ui_request_is_pending(&retired.id));
+            assert!(rx.try_recv().is_err(), "close must prevent late publication");
+            assert_eq!(tool.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn dropping_a_capacity_waiter_releases_its_request_and_reservation() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let (tx, mut rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(1);
+            let request = question(serde_json::json!({
+                "questions": [{
+                    "question": "Pick?",
+                    "options": [{"label": "A"}, {"label": "B"}]
+                }]
+            }));
             tx.try_send(AskUiRequest {
                 id: String::from("occupy-capacity"),
-                request: question(serde_json::json!({
-                    "questions": [{
-                        "question": "Occupied?",
-                        "options": [{"label": "A"}, {"label": "B"}]
-                    }]
-                })),
+                request: request.clone(),
             })
             .expect("occupy the single outbound slot");
             tool.install_channel_ui(tx);
 
-            let execution = asupersync::time::timeout(
-                asupersync::time::wall_now(),
-                std::time::Duration::from_millis(20),
-                tool.execute(
-                    "ask-full",
-                    serde_json::json!({
-                        "questions": [{
-                            "question": "Pick?",
-                            "options": [{"label": "A"}, {"label": "B"}]
-                        }]
-                    }),
-                    None,
-                ),
-            )
-            .await
-            .expect("a full picker queue must fail before the outer guard expires");
-            let error = execution.expect_err("a full picker queue must fail without waiting");
+            let mut cancelled = Box::pin(tool.prompt_installed(request.clone()));
+            assert!(futures::poll!(cancelled.as_mut()).is_pending());
+            let cancelled_id = tool
+                .pending_ui
+                .lock()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            drop(cancelled);
+            assert!(!tool.channel_ui_request_is_pending(&cancelled_id));
+            assert_eq!(rx.try_recv().unwrap().id, "occupy-capacity");
+
+            let mut next = Box::pin(tool.prompt_installed(request));
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            let live = rx
+                .try_recv()
+                .expect("next caller can use released capacity");
+            assert_ne!(live.id, cancelled_id);
             assert!(
-                error.to_string().contains("picker surface unavailable"),
-                "{error}"
+                rx.try_recv().is_err(),
+                "cancelled request must not appear later"
             );
+            assert!(tool.respond_ui(
+                &live.id,
+                AskResponse {
+                    answers: Vec::new(),
+                    dismissed: true,
+                },
+            ));
+            assert!(next.await.expect("next caller resolves").dismissed);
+            assert_eq!(tool.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn channel_ui_receiver_loss_releases_capacity_waiters() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let (tx, rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(1);
+            let request = question(serde_json::json!({
+                "questions": [{
+                    "question": "Pick?",
+                    "options": [{"label": "A"}, {"label": "B"}]
+                }]
+            }));
+            tx.try_send(AskUiRequest {
+                id: "occupy-capacity".to_string(),
+                request: request.clone(),
+            })
+            .expect("full queue");
+            tool.install_channel_ui(tx);
+            let mut waiting = Box::pin(tool.prompt_installed(request));
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            drop(rx);
+            assert!(matches!(
+                futures::poll!(waiting.as_mut()),
+                std::task::Poll::Ready(Err(_))
+            ));
             assert_eq!(
                 tool.close_channel_ui(),
                 0,
-                "failed outbound dispatch must remove its pending waiter"
+                "failed admission releases its lease"
             );
         });
     }

@@ -1514,6 +1514,13 @@ struct ActiveAsk {
     card_entry: usize,
 }
 
+/// Response-bearing prompts share one FIFO, including host-originated tool
+/// approvals that can arrive concurrently from compatible network tools.
+enum QueuedInputCard {
+    Ask(AskUiRequest),
+    Extension(ExtensionUiRequest),
+}
+
 /// Keyboard focus is local to one extension confirmation/selection card.
 /// Request identity prevents a retired card from steering its successor.
 struct ActiveExtNavigation {
@@ -2396,12 +2403,12 @@ pub struct PiFtuiModel {
     ext_widgets: std::collections::BTreeMap<String, Vec<String>>,
     /// Ask-tool card currently collecting answers via the editor.
     active_ask: Option<ActiveAsk>,
-    /// Extension UI prompt currently collecting a reply (bd-1eoh4); extras
-    /// queue behind it, mirroring the bubbletea active/queue pair.
+    /// Extension UI prompt currently collecting a reply (bd-1eoh4).
     active_ext: Option<ExtensionUiRequest>,
     active_ext_navigation: Option<ActiveExtNavigation>,
     prompt_viewport_focus: Option<PromptViewportFocus>,
-    ext_queue: VecDeque<ExtensionUiRequest>,
+    /// Ask and extension requests wait in their shared arrival order.
+    input_card_queue: VecDeque<QueuedInputCard>,
     ext_request_liveness: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     /// User draft captured when the first response-bearing card takes over the
     /// editor. Successor cards share the snapshot; the last terminal path
@@ -2961,7 +2968,7 @@ impl PiFtuiModel {
             active_ext: None,
             active_ext_navigation: None,
             prompt_viewport_focus: None,
-            ext_queue: VecDeque::new(),
+            input_card_queue: VecDeque::new(),
             ext_request_liveness: std::collections::HashMap::new(),
             card_draft_snapshot: None,
             pending_input_restores: VecDeque::new(),
@@ -3177,7 +3184,7 @@ impl PiFtuiModel {
     fn route_extension_shortcut(&mut self, key: &ftui::KeyEvent, binding: &KeyBinding) -> bool {
         if self.active_ask.is_some()
             || self.active_ext.is_some()
-            || !self.ext_queue.is_empty()
+            || !self.input_card_queue.is_empty()
             || self.login_pending.is_some()
             || self.picker.is_some()
             || self.custom_overlay_open()
@@ -3680,7 +3687,7 @@ impl PiFtuiModel {
             && !self.browser_panel_open()
             && self.active_ask.is_none()
             && self.active_ext.is_none()
-            && self.ext_queue.is_empty()
+            && self.input_card_queue.is_empty()
             && self.login_pending.is_none()
             && self.picker.is_none()
             && !self.custom_overlay_open()
@@ -4635,7 +4642,9 @@ impl PiFtuiModel {
                 self.scroll_from_tail = 0;
             }
             PiMsg::AskUiRequest(request) => {
-                if !self.ask_request_is_pending(&request.id) {
+                if !self.ask_request_is_pending(&request.id)
+                    || self.ask_card_is_present(&request.id)
+                {
                     return Cmd::none();
                 }
                 if self.login_pending.is_some() {
@@ -4646,37 +4655,21 @@ impl PiFtuiModel {
                     // Defensive: an empty card resolves immediately as
                     // dismissed rather than deadlocking the pending tool.
                     self.send_ask_reply(request.id, Vec::new(), true);
-                } else if self.active_ask.is_some() || self.active_ext.is_some() {
-                    // The model-side scheduling barrier should serialize Ask,
-                    // but reject overlap defensively rather than overwriting an
-                    // already reachable modal and stranding its waiter.
-                    self.send_ask_reply(request.id, Vec::new(), true);
                 } else {
-                    self.autocomplete.close();
-                    self.capture_preexisting_card_draft();
-                    self.push_ask_card(&request, 0);
-                    let card_entry = self.transcript.len().saturating_sub(1);
-                    self.active_ask = Some(ActiveAsk {
-                        request,
-                        question_index: 0,
-                        answers: Vec::new(),
-                        selected: 0,
-                        checked: Vec::new(),
-                        card_entry,
-                    });
-                    self.refresh_ask_card();
+                    self.input_card_queue.push_back(QueuedInputCard::Ask(request));
+                    self.activate_next_input_card();
                 }
             }
             PiMsg::ExtensionUiRequestTracked { request, pending } => {
                 let id = request.id.clone();
+                if self.extension_card_is_present(&id) {
+                    // A duplicate delivery must not replace the original
+                    // request's authority token while it owns a queue slot.
+                    return Cmd::none();
+                }
                 self.ext_request_liveness.insert(id.clone(), pending);
                 let cmd = self.handle_agent(PiMsg::ExtensionUiRequest(request));
-                if self
-                    .active_ext
-                    .as_ref()
-                    .is_none_or(|request| request.id != id)
-                    && !self.ext_queue.iter().any(|request| request.id == id)
-                {
+                if !self.extension_card_is_present(&id) {
                     // Queries and custom polls settle immediately. Their
                     // liveness tokens must not accumulate between frames.
                     self.ext_request_liveness.remove(&id);
@@ -4687,6 +4680,9 @@ impl PiFtuiModel {
                 self.retire_extension_request(&id);
             }
             PiMsg::ExtensionUiRequest(request) => {
+                if request.expects_response() && self.extension_card_is_present(&request.id) {
+                    return Cmd::none();
+                }
                 if request.expects_response() && !self.extension_request_is_pending(&request.id) {
                     self.ext_request_liveness.remove(&request.id);
                     return Cmd::none();
@@ -4716,10 +4712,10 @@ impl PiFtuiModel {
                         value: None,
                         cancelled: true,
                     });
-                } else if self.active_ext.is_none() && self.active_ask.is_none() {
-                    self.activate_ext_request(request);
                 } else {
-                    self.ext_queue.push_back(request);
+                    self.input_card_queue
+                        .push_back(QueuedInputCard::Extension(request));
+                    self.activate_next_input_card();
                 }
             }
             PiMsg::UiShutdown => return Cmd::quit(),
@@ -4988,6 +4984,13 @@ impl PiFtuiModel {
         if !key.modifiers.is_empty() || self.active_ask.is_none() {
             return false;
         }
+        if key.kind == ftui::KeyEventKind::Repeat
+            && matches!(key.code, KeyCode::Enter | KeyCode::Escape)
+        {
+            // Holding a terminal action must not answer or dismiss the
+            // successor card promoted by the original key press.
+            return true;
+        }
         if key.code == KeyCode::Escape {
             self.cancel_active_ask();
             return true;
@@ -5013,6 +5016,9 @@ impl PiFtuiModel {
             KeyCode::Up => ask.selected = (ask.selected + count - 1) % count,
             KeyCode::Down => ask.selected = (ask.selected + 1) % count,
             KeyCode::Char(' ') if question.multi => {
+                if key.kind == ftui::KeyEventKind::Repeat {
+                    return true;
+                }
                 if let Some(i) = ask.checked.iter().position(|&i| i == ask.selected) {
                     ask.checked.remove(i);
                 } else {
@@ -5111,6 +5117,13 @@ impl PiFtuiModel {
         if !key.modifiers.is_empty() || self.active_ext.is_none() {
             return false;
         }
+        if key.kind == ftui::KeyEventKind::Repeat
+            && matches!(key.code, KeyCode::Enter | KeyCode::Escape)
+        {
+            // Input/editor cards have no navigation state but must not
+            // consume an Enter held over from a preceding approval either.
+            return true;
+        }
         if key.code == KeyCode::Escape {
             self.cancel_active_ext();
             return true;
@@ -5184,7 +5197,7 @@ impl PiFtuiModel {
             self.scroll_from_tail = 0;
             self.send_ask_reply(ask.request.id, Vec::new(), true);
             self.input.set_text("");
-            self.maybe_activate_queued_ext();
+            self.activate_next_input_card();
         }
     }
 
@@ -5199,15 +5212,33 @@ impl PiFtuiModel {
     }
 
     fn prune_expired_ask_card(&mut self) -> bool {
+        let Some(current) = &self.current_ask else {
+            return false;
+        };
+        let tool = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let is_pending = |id: &str| {
+            tool.as_ref()
+                .is_some_and(|ask| ask.channel_ui_request_is_pending(id))
+        };
+        let queued_before = self.input_card_queue.len();
+        self.input_card_queue.retain(|card| match card {
+            QueuedInputCard::Ask(request) => is_pending(&request.id),
+            QueuedInputCard::Extension(_) => true,
+        });
         let released = self
             .active_ask
             .as_ref()
-            .is_some_and(|active| !self.ask_request_is_pending(&active.request.id));
+            .is_some_and(|active| !is_pending(&active.request.id));
         if released {
             self.active_ask = None;
             self.prompt_viewport_focus = None;
             self.input.set_text("");
-            self.maybe_activate_queued_ext();
+            self.activate_next_input_card();
+        }
+        if released || self.input_card_queue.len() != queued_before {
             self.restore_card_draft_after_cards_settle();
         }
         released
@@ -5234,7 +5265,7 @@ impl PiFtuiModel {
                 self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
                 self.scroll_from_tail = 0;
                 self.send_ask_reply(ask.request.id, Vec::new(), true);
-                self.maybe_activate_queued_ext();
+                self.activate_next_input_card();
             }
             Ok(reply) => {
                 let (selected, other) = match reply {
@@ -5266,7 +5297,7 @@ impl PiFtuiModel {
                 } else {
                     self.scroll_from_tail = 0;
                     self.send_ask_reply(ask.request.id, ask.answers, false);
-                    self.maybe_activate_queued_ext();
+                    self.activate_next_input_card();
                 }
             }
         }
@@ -5659,7 +5690,7 @@ impl PiFtuiModel {
             || self.goal_draft.is_some()
             || self.active_ask.is_some()
             || self.active_ext.is_some()
-            || !self.ext_queue.is_empty()
+            || !self.input_card_queue.is_empty()
             || self.login_pending.is_some()
             || self.picker.is_some()
             || self.custom_overlay_open()
@@ -8499,16 +8530,23 @@ impl PiFtuiModel {
             });
             dismissed = true;
         }
-        let queued = std::mem::take(&mut self.ext_queue);
+        let queued = std::mem::take(&mut self.input_card_queue);
         if !queued.is_empty() {
             dismissed = true;
         }
-        for request in queued {
-            self.send_ext_reply(ExtensionUiResponse {
-                id: request.id,
-                value: None,
-                cancelled: true,
-            });
+        for card in queued {
+            match card {
+                QueuedInputCard::Ask(request) => {
+                    self.send_ask_reply(request.id, Vec::new(), true);
+                }
+                QueuedInputCard::Extension(request) => {
+                    self.send_ext_reply(ExtensionUiResponse {
+                        id: request.id,
+                        value: None,
+                        cancelled: true,
+                    });
+                }
+            }
         }
         if dismissed {
             self.prompt_viewport_focus = None;
@@ -8527,9 +8565,11 @@ impl PiFtuiModel {
     /// Release only the modal whose host waiter ended. A delayed retirement
     /// must not clear another request's answer or the restored editor draft.
     fn retire_extension_request(&mut self, id: &str) {
-        let queued_before = self.ext_queue.len();
-        self.ext_queue.retain(|request| request.id != id);
-        let removed_queued = self.ext_queue.len() != queued_before;
+        let queued_before = self.input_card_queue.len();
+        self.input_card_queue.retain(|card| {
+            !matches!(card, QueuedInputCard::Extension(request) if request.id == id)
+        });
+        let removed_queued = self.input_card_queue.len() != queued_before;
         let released = self
             .active_ext
             .as_ref()
@@ -8544,7 +8584,7 @@ impl PiFtuiModel {
         }
         self.ext_request_liveness.remove(id);
         if released {
-            self.maybe_activate_queued_ext();
+            self.activate_next_input_card();
         }
         if released || removed_queued {
             self.restore_card_draft_after_cards_settle();
@@ -8588,7 +8628,10 @@ impl PiFtuiModel {
     /// Explicit merge policy: after the last response-bearing card settles,
     /// restore the original draft only into an empty editor.
     fn restore_card_draft_after_cards_settle(&mut self) {
-        if self.active_ask.is_some() || self.active_ext.is_some() || !self.ext_queue.is_empty() {
+        if self.active_ask.is_some()
+            || self.active_ext.is_some()
+            || !self.input_card_queue.is_empty()
+        {
             return;
         }
         if self.input.text().is_empty()
@@ -8654,6 +8697,44 @@ impl PiFtuiModel {
             self.push_entry(EntryRole::System, text);
         }
         self.scroll_from_tail = 0;
+    }
+
+    fn ask_card_is_present(&self, id: &str) -> bool {
+        self.active_ask
+            .as_ref()
+            .is_some_and(|ask| ask.request.id == id)
+            || self
+                .input_card_queue
+                .iter()
+                .any(|card| matches!(card, QueuedInputCard::Ask(request) if request.id == id))
+    }
+
+    fn extension_card_is_present(&self, id: &str) -> bool {
+        self.active_ext
+            .as_ref()
+            .is_some_and(|request| request.id == id)
+            || self
+                .input_card_queue
+                .iter()
+                .any(|card| matches!(card, QueuedInputCard::Extension(request) if request.id == id))
+    }
+
+    /// Make the FIFO's next Ask reachable without replacing another card's
+    /// answer or taking a second snapshot of the ordinary editor draft.
+    fn activate_ask_request(&mut self, request: AskUiRequest) {
+        self.autocomplete.close();
+        self.capture_preexisting_card_draft();
+        self.push_ask_card(&request, 0);
+        let card_entry = self.transcript.len().saturating_sub(1);
+        self.active_ask = Some(ActiveAsk {
+            request,
+            question_index: 0,
+            answers: Vec::new(),
+            selected: 0,
+            checked: Vec::new(),
+            card_entry,
+        });
+        self.refresh_ask_card();
     }
 
     /// Render an extension UI prompt into the transcript and make it the
@@ -8723,23 +8804,35 @@ impl PiFtuiModel {
                 self.scroll_from_tail = 0;
                 self.send_ext_reply(response);
                 self.active_ext_navigation = None;
-                self.maybe_activate_queued_ext();
+                self.activate_next_input_card();
             }
         }
     }
 
-    /// Activate a queued extension prompt once no ask card or prompt is
-    /// holding the input line.
-    fn maybe_activate_queued_ext(&mut self) {
+    /// Promote the oldest live request of either kind once the current card
+    /// releases the editor. Expiry never reorders the remaining requests.
+    fn activate_next_input_card(&mut self) {
         if self.active_ask.is_some() || self.active_ext.is_some() {
             return;
         }
-        while let Some(next) = self.ext_queue.pop_front() {
-            if self.extension_request_is_pending(&next.id) {
-                self.activate_ext_request(next);
-                return;
+        while let Some(next) = self.input_card_queue.pop_front() {
+            match next {
+                QueuedInputCard::Ask(request) => {
+                    if !self.ask_request_is_pending(&request.id) {
+                        continue;
+                    }
+                    self.activate_ask_request(request);
+                    return;
+                }
+                QueuedInputCard::Extension(request) => {
+                    if !self.extension_request_is_pending(&request.id) {
+                        self.ext_request_liveness.remove(&request.id);
+                        continue;
+                    }
+                    self.activate_ext_request(request);
+                    return;
+                }
             }
-            self.ext_request_liveness.remove(&next.id);
         }
         self.restore_card_draft_after_cards_settle();
     }
@@ -8757,7 +8850,7 @@ impl PiFtuiModel {
                 cancelled: true,
             });
             self.input.set_text("");
-            self.maybe_activate_queued_ext();
+            self.activate_next_input_card();
         }
     }
 
@@ -9050,7 +9143,7 @@ impl PiFtuiModel {
     fn web_sensitive_surface(&self) -> bool {
         self.active_ask.is_some()
             || self.active_ext.is_some()
-            || !self.ext_queue.is_empty()
+            || !self.input_card_queue.is_empty()
             || self.login_pending.is_some()
             || self.login_draft.is_some()
             || self.mcp_auth_request.is_some()
@@ -17433,7 +17526,7 @@ mod tests {
             assert_eq!(sim.model().state, AgentUiState::Working);
             assert_eq!(sim.model().active_ext.is_some(), extension);
             assert_eq!(sim.model().active_ask.is_some(), !extension);
-            assert_eq!(sim.model().ext_queue.len(), 1);
+            assert_eq!(sim.model().input_card_queue.len(), 1);
             assert_eq!(
                 sim.model().card_draft_snapshot.as_deref(),
                 Some("saved prompt")
@@ -23284,7 +23377,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_ask_is_dismissed_without_replacing_active_card() {
+    fn overlapping_asks_wait_for_each_explicit_answer_in_arrival_order() {
         let (agent_tx, agent_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
         let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
@@ -23307,19 +23400,39 @@ mod tests {
                 .as_ref()
                 .map(|ask| ask.request.id.as_str()),
             Some("ask-active"),
-            "overlap must not replace the reachable card"
+            "the first request keeps the editor until it is answered"
         );
-        let dismissed = reply_rx.try_recv().expect("overlap receives dismissal");
-        assert_eq!(dismissed.request_id, "ask-overlap");
-        assert!(dismissed.response.dismissed);
-        assert!(dismissed.response.answers.is_empty());
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        assert!(reply_rx.try_recv().is_err(), "waiting is not dismissal");
+
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let first = reply_rx.try_recv().expect("first answer");
+        assert_eq!(first.request_id, "ask-active");
+        assert!(!first.response.dismissed);
+        assert_eq!(first.response.answers[0].selected, vec!["b"]);
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-overlap"
+        );
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
+        assert!(reply_rx.try_recv().is_err(), "successor still needs an answer");
+
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let second = reply_rx.try_recv().expect("second answer");
+        assert_eq!(second.request_id, "ask-overlap");
+        assert!(!second.response.dismissed);
+        assert_eq!(second.response.answers[0].selected, vec!["c"]);
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert!(reply_rx.try_recv().is_err());
     }
 
     #[test]
-    fn ask_overlapping_active_extension_is_dismissed_without_replacement() {
+    fn ask_waits_behind_active_extension_until_the_extension_answers() {
         let (_agent_tx, rx) = mpsc::channel();
         let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
-        let (ext_tx, _ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
         let model = PiFtuiModel::new(rx)
             .with_ask_reply_channel(ask_tx)
             .with_ext_reply_channel(ext_tx);
@@ -23343,9 +23456,198 @@ mod tests {
             Some("ext-active")
         );
         assert!(sim.model().active_ask.is_none());
-        let dismissed = ask_rx.try_recv().expect("overlap receives dismissal");
-        assert_eq!(dismissed.request_id, "ask-overlap");
-        assert!(dismissed.response.dismissed);
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        assert!(ask_rx.try_recv().is_err());
+
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let extension = ext_rx.try_recv().expect("extension answer");
+        assert_eq!(extension.id, "ext-active");
+        assert!(!extension.cancelled);
+        assert_eq!(extension.value, Some(serde_json::json!(true)));
+        assert!(sim.model().active_ext.is_none());
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-overlap"
+        );
+        assert!(ask_rx.try_recv().is_err());
+
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let ask = ask_rx.try_recv().expect("queued ask answer");
+        assert_eq!(ask.request_id, "ask-overlap");
+        assert!(!ask.response.dismissed);
+        assert_eq!(ask.response.answers[0].selected, vec!["a"]);
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+    }
+
+    #[test]
+    fn held_terminal_keys_do_not_answer_or_cancel_a_successor_prompt() {
+        for successor in ["ask", "confirm", "input", "editor"] {
+            let (_agent_tx, rx) = mpsc::channel();
+            let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+            let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+            let model = PiFtuiModel::new(rx)
+                .with_ask_reply_channel(ask_tx)
+                .with_ext_reply_channel(ext_tx);
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                "first",
+                vec![question("First?", &["yes", "no"], false)],
+            ))));
+            if successor == "ask" {
+                sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                    "next",
+                    vec![question("Next?", &["yes", "no"], false)],
+                ))));
+            } else {
+                sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+                    "next",
+                    successor,
+                    serde_json::json!({"title": "Next?"}),
+                ))));
+            }
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            assert_eq!(ask_rx.try_recv().expect("first answer").request_id, "first");
+            if matches!(successor, "input" | "editor") {
+                type_str(&mut sim, "unfinished answer");
+            }
+            let input = sim.model().input.text().to_string();
+
+            for code in [KeyCode::Enter, KeyCode::Escape] {
+                sim.inject_event(Event::Key(KeyEvent {
+                    code,
+                    modifiers: Modifiers::empty(),
+                    kind: KeyEventKind::Repeat,
+                }));
+                assert!(ask_rx.try_recv().is_err(), "{successor}");
+                assert!(ext_rx.try_recv().is_err(), "{successor}");
+                assert_eq!(sim.model().input.text(), input, "{successor}");
+                assert!(
+                    sim.model().active_ask.is_some() || sim.model().active_ext.is_some(),
+                    "repeat must leave {successor} pending"
+                );
+            }
+
+            let finish = if successor == "editor" {
+                KeyCode::Escape
+            } else {
+                KeyCode::Enter
+            };
+            sim.inject_event(key(finish, Modifiers::empty()));
+            if successor == "ask" {
+                let reply = ask_rx.try_recv().expect("fresh press answers next Ask");
+                assert_eq!(reply.request_id, "next");
+                assert!(!reply.response.dismissed);
+            } else {
+                let reply = ext_rx.try_recv().expect("fresh press settles next extension");
+                assert_eq!(reply.id, "next");
+                assert_eq!(reply.cancelled, successor == "editor");
+            }
+            assert!(sim.model().active_ask.is_none());
+            assert!(sim.model().active_ext.is_none());
+        }
+    }
+
+    #[test]
+    fn repeated_arrows_move_focus_without_repeated_space_toggling() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(ask_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "multi",
+            vec![question("Pick several", &["a", "b", "c"], true)],
+        ))));
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(Event::Key(KeyEvent {
+            code: KeyCode::Char(' '),
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Repeat,
+        }));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().checked, vec![0]);
+        sim.inject_event(Event::Key(KeyEvent {
+            code: KeyCode::Down,
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Repeat,
+        }));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 1);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            ask_rx.try_recv().expect("selected options").response.answers[0].selected,
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn prompt_duplicates_and_cross_kind_ids_preserve_the_original_queue() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx)
+            .with_ask_reply_channel(ask_tx)
+            .with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "first",
+            vec![question("First?", &["original", "other"], false)],
+        ))));
+        let original = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+            request: ext_request(
+                "shared",
+                "confirm",
+                serde_json::json!({"title": "Extension"}),
+            ),
+            pending: Arc::clone(&original),
+        }));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "shared",
+            vec![question("Separate Ask", &["original", "other"], false)],
+        ))));
+        for id in ["first", "shared"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                id,
+                vec![question("Duplicate", &["replacement"], false)],
+            ))));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+            request: ext_request(
+                "shared",
+                "confirm",
+                serde_json::json!({"title": "Duplicate"}),
+            ),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+        assert_eq!(sim.model().input_card_queue.len(), 2);
+        assert!(Arc::ptr_eq(
+            sim.model().ext_request_liveness.get("shared").unwrap(),
+            &original
+        ));
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: String::from("shared"),
+        }));
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        for id in ["first", "shared"] {
+            assert_eq!(sim.model().active_ask.as_ref().unwrap().request.id, id);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = ask_rx.try_recv().expect("original Ask remains reachable");
+            assert_eq!(reply.request_id, id);
+            assert!(!reply.response.dismissed);
+            assert_eq!(reply.response.answers[0].selected, vec!["original"]);
+        }
+        assert!(sim.model().input_card_queue.is_empty());
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().active_ext.is_none());
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
     }
 
     #[test]
@@ -24412,7 +24714,7 @@ mod tests {
                 id: id.to_string(),
             }));
         }
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert_eq!(sim.model().input.text(), "yes");
         assert_eq!(
             sim.model()
@@ -24487,7 +24789,7 @@ mod tests {
         assert_eq!(sim.model().input.text(), "1");
         assert!(sim.model().active_ask.is_some());
         assert!(sim.model().active_ext.is_none());
-        assert_eq!(sim.model().ext_queue.len(), 1);
+        assert_eq!(sim.model().input_card_queue.len(), 1);
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert_eq!(
             ask_rx.try_recv().expect("original ask answer").request_id,
@@ -24554,7 +24856,7 @@ mod tests {
 
         assert!(ext_rx.try_recv().is_err());
         assert!(sim.model().input.text().is_empty());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert_eq!(
             sim.model()
                 .active_ext
@@ -24609,8 +24911,142 @@ mod tests {
         );
         assert!(sim.model().active_ask.is_none());
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert_eq!(sim.model().input.text(), "saved ask keyboard draft");
+    }
+
+    #[test]
+    fn mixed_queue_expiry_consumes_only_the_expired_active_cards_key() {
+        for first_ask in [true, false] {
+            let (_agent_tx, rx) = mpsc::channel();
+            let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+            let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+            let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+            let current = Arc::new(Mutex::new(Some(tool.clone())));
+            let model = PiFtuiModel::new(rx)
+                .with_current_ask(current)
+                .with_ask_reply_channel(ask_tx)
+                .with_ext_reply_channel(ext_tx);
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            type_str(&mut sim, "saved mixed draft");
+            let liveness = [
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ];
+            for (index, id) in ["expired-active", "expired-queued", "live-next"]
+                .into_iter()
+                .enumerate()
+            {
+                let is_ask = if first_ask { index != 1 } else { index == 1 };
+                if is_ask {
+                    tool.register_channel_ui_request_for_tests(id);
+                    sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                        id,
+                        vec![question(id, &["a", "b"], false)],
+                    ))));
+                } else {
+                    sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+                        request: ext_request(id, "confirm", serde_json::json!({"title": id})),
+                        pending: Arc::clone(&liveness[index]),
+                    }));
+                }
+            }
+            assert_eq!(sim.model().input_card_queue.len(), 2);
+            type_str(&mut sim, "unfinished answer");
+            tool.respond_ui(
+                if first_ask {
+                    "expired-active"
+                } else {
+                    "expired-queued"
+                },
+                AskResponse {
+                    answers: Vec::new(),
+                    dismissed: true,
+                },
+            );
+            liveness[0].store(false, std::sync::atomic::Ordering::Release);
+            liveness[1].store(false, std::sync::atomic::Ordering::Release);
+
+            // Retirement has not reached the UI. This Enter still belongs to
+            // the old owner even when promotion skips another expired kind.
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            assert!(ask_rx.try_recv().is_err());
+            assert!(ext_rx.try_recv().is_err());
+            assert!(sim.model().input.text().is_empty());
+            assert!(sim.model().input_card_queue.is_empty());
+            assert_eq!(
+                sim.model().card_draft_snapshot.as_deref(),
+                Some("saved mixed draft")
+            );
+            if first_ask {
+                assert_eq!(
+                    sim.model().active_ask.as_ref().unwrap().request.id,
+                    "live-next"
+                );
+            } else {
+                assert_eq!(sim.model().active_ext.as_ref().unwrap().id, "live-next");
+            }
+
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            if first_ask {
+                let reply = ask_rx.try_recv().expect("live Ask answer");
+                assert_eq!(reply.request_id, "live-next");
+                assert!(!reply.response.dismissed);
+            } else {
+                let reply = ext_rx.try_recv().expect("live extension answer");
+                assert_eq!(reply.id, "live-next");
+                assert!(!reply.cancelled);
+            }
+            assert_eq!(sim.model().input.text(), "saved mixed draft");
+            assert!(sim.model().card_draft_snapshot.is_none());
+        }
+    }
+
+    #[test]
+    fn expired_queued_ask_does_not_consume_the_active_extension_answer() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("expired-queued");
+        let current = Arc::new(Mutex::new(Some(tool.clone())));
+        let model = PiFtuiModel::new(rx)
+            .with_current_ask(current)
+            .with_ask_reply_channel(ask_tx)
+            .with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "saved draft");
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "live-extension",
+            "input",
+            serde_json::json!({"title": "Reply"}),
+        ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "expired-queued",
+            vec![question("Expired", &["a", "b"], false)],
+        ))));
+        type_str(&mut sim, "live answer");
+        tool.respond_ui(
+            "expired-queued",
+            AskResponse {
+                answers: Vec::new(),
+                dismissed: true,
+            },
+        );
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = ext_rx
+            .try_recv()
+            .expect("live extension answer survives pruning");
+        assert_eq!(reply.id, "live-extension");
+        assert_eq!(reply.value, Some(serde_json::json!("live answer")));
+        assert!(ask_rx.try_recv().is_err());
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().active_ext.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert_eq!(sim.model().input.text(), "saved draft");
     }
 
     #[test]
@@ -24680,7 +25116,11 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Second?"}),
         ))));
-        assert_eq!(sim.model().ext_queue.len(), 1, "second request not queued");
+        assert_eq!(
+            sim.model().input_card_queue.len(),
+            1,
+            "second request not queued"
+        );
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
         let reply = ext_rx.try_recv().expect("cancel routed");
         assert_eq!(reply.id, "ext-a");
@@ -24740,7 +25180,7 @@ mod tests {
             serde_json::json!({"title": "Later?"}),
         ))));
         assert!(sim.model().active_ext.is_none(), "ext jumped the ask");
-        assert_eq!(sim.model().ext_queue.len(), 1);
+        assert_eq!(sim.model().input_card_queue.len(), 1);
         // Answer the ask; the queued extension prompt activates.
         type_str(&mut sim, "1");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
@@ -24753,8 +25193,8 @@ mod tests {
     #[test]
     fn mixed_card_burst_restores_only_the_preexisting_draft() {
         let (_agent_tx, rx) = mpsc::channel();
-        let (ask_tx, _ask_rx) = mpsc::channel::<AskUiReply>();
-        let (ext_tx, _ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
         let model = PiFtuiModel::new(rx)
             .with_ask_reply_channel(ask_tx)
             .with_ext_reply_channel(ext_tx);
@@ -24764,7 +25204,10 @@ mod tests {
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
             "ask-first",
-            vec![question("Pick?", &["a", "b"], false)],
+            vec![
+                question("Pick?", &["a", "b"], false),
+                question("And then?", &["c", "d"], false),
+            ],
         ))));
         assert!(sim.model().input.text().is_empty());
         sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
@@ -24772,9 +25215,33 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Continue?"}),
         ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "ask-third",
+            vec![question("Last choice?", &["e", "f"], false)],
+        ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "ext-fourth",
+            "input",
+            serde_json::json!({"title": "Final answer?"}),
+        ))));
+        assert_eq!(sim.model().input_card_queue.len(), 3);
+        assert!(ask_rx.try_recv().is_err());
 
         type_str(&mut sim, "1");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-first"
+        );
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().question_index, 1);
+        assert!(sim.model().active_ext.is_none());
+        assert!(ask_rx.try_recv().is_err(), "all questions keep one queue slot");
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let first = ask_rx.try_recv().expect("complete first Ask");
+        assert_eq!(first.request_id, "ask-first");
+        assert_eq!(first.response.answers[0].selected, vec!["a"]);
+        assert_eq!(first.response.answers[1].selected, vec!["d"]);
         assert_eq!(
             sim.model()
                 .active_ext
@@ -24788,9 +25255,34 @@ mod tests {
         );
         type_str(&mut sim, "yes");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(ext_rx.try_recv().expect("second card reply").id, "ext-second");
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-third"
+        );
+        assert!(sim.model().input.text().is_empty());
+        assert_eq!(
+            sim.model().card_draft_snapshot.as_deref(),
+            Some("keep this draft")
+        );
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            ask_rx.try_recv().expect("third card reply").request_id,
+            "ask-third"
+        );
+        assert_eq!(sim.model().active_ext.as_ref().unwrap().id, "ext-fourth");
+        assert!(sim.model().input.text().is_empty());
+        type_str(&mut sim, "final response");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let fourth = ext_rx.try_recv().expect("fourth card reply");
+        assert_eq!(fourth.id, "ext-fourth");
+        assert_eq!(fourth.value, Some(serde_json::json!("final response")));
 
         assert_eq!(sim.model().input.text(), "keep this draft");
         assert!(sim.model().card_draft_snapshot.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
     }
 
     #[test]
@@ -24847,7 +25339,7 @@ mod tests {
             Some("ask-hold")
         );
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert!(ext_rx.try_recv().is_err(), "notification has no reply");
         assert!(
             sim.model()
@@ -24858,7 +25350,7 @@ mod tests {
         );
     }
 
-    fn assert_terminal_event_dismisses_ask_and_queued_extension(event: PiMsg) {
+    fn assert_terminal_event_dismisses_mixed_prompt_queue(event: PiMsg) {
         let (_agent_tx, rx) = mpsc::channel();
         let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
         let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
@@ -24878,36 +25370,56 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Later?"}),
         ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "ask-queued",
+            vec![question("Another?", &["c", "d"], false)],
+        ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "ext-last",
+            "input",
+            serde_json::json!({"title": "Last?"}),
+        ))));
+        assert_eq!(sim.model().input_card_queue.len(), 3);
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
         type_str(&mut sim, "draft");
 
         sim.send(PiFtuiMsg::Agent(event));
 
         assert!(sim.model().active_ask.is_none());
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert_eq!(sim.model().input.text(), "saved draft");
         assert!(sim.model().card_draft_snapshot.is_none());
         let ask_reply = ask_rx.try_recv().expect("active Ask receives dismissal");
         assert_eq!(ask_reply.request_id, "ask-stale");
         assert!(ask_reply.response.dismissed);
-        let ext_reply = ext_rx
-            .try_recv()
-            .expect("queued extension prompt receives cancellation");
-        assert_eq!(ext_reply.id, "ext-stale");
-        assert!(ext_reply.cancelled);
+        let queued_ask = ask_rx.try_recv().expect("queued Ask receives dismissal");
+        assert_eq!(queued_ask.request_id, "ask-queued");
+        assert!(queued_ask.response.dismissed);
+        assert!(queued_ask.response.answers.is_empty());
+        for id in ["ext-stale", "ext-last"] {
+            let ext_reply = ext_rx
+                .try_recv()
+                .expect("queued extension receives cancellation");
+            assert_eq!(ext_reply.id, id);
+            assert!(ext_reply.cancelled);
+        }
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
     }
 
     #[test]
     fn terminal_agent_events_invalidate_turn_owned_interactions() {
-        assert_terminal_event_dismisses_ask_and_queued_extension(PiMsg::AgentDone {
+        assert_terminal_event_dismisses_mixed_prompt_queue(PiMsg::AgentDone {
             usage: None,
             stop_reason: StopReason::Stop,
             error_message: None,
         });
-        assert_terminal_event_dismisses_ask_and_queued_extension(PiMsg::AgentError(String::from(
+        assert_terminal_event_dismisses_mixed_prompt_queue(PiMsg::AgentError(String::from(
             "turn failed",
         )));
-        assert_terminal_event_dismisses_ask_and_queued_extension(PiMsg::ConversationReset {
+        assert_terminal_event_dismisses_mixed_prompt_queue(PiMsg::ConversationReset {
             session_id: String::from("replacement"),
             messages: Vec::new(),
             usage: crate::model::Usage::default(),
@@ -24941,12 +25453,114 @@ mod tests {
         }));
 
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         let first = ext_rx.try_recv().expect("active prompt cancelled");
         let second = ext_rx.try_recv().expect("queued prompt cancelled");
         assert_eq!(first.id, "ext-active");
         assert_eq!(second.id, "ext-queued");
         assert!(first.cancelled && second.cancelled);
+    }
+
+    #[test]
+    fn concurrent_tool_approvals_roundtrip_through_the_prompt_fifo() {
+        use crate::agent::{ToolApprovalDecision, ToolApprovalRequest};
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (ask_ui_tx, mut ask_ui_rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(4);
+        tool.install_channel_ui(ask_ui_tx);
+        let handler = crate::ask::approval_handler_via_ask(
+            tool.clone(),
+            crate::approval::ApprovalState::default(),
+        );
+        let current = Arc::new(Mutex::new(Some(tool.clone())));
+        let (_model_tx, model_rx) = mpsc::channel();
+        let (forward_tx, forward_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let model = PiFtuiModel::new(model_rx)
+            .with_current_ask(Arc::clone(&current))
+            .with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "draft before approvals");
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+
+        runtime.block_on(async {
+            let mut approvals = ["allowed", "denied", "dismissed"].map(|id| {
+                handler(ToolApprovalRequest {
+                    tool_call_id: id.to_string(),
+                    tool_name: String::from("web_search"),
+                    arguments: serde_json::json!({"query": id}),
+                })
+            });
+            // Real approval futures all reach the channel before any answer.
+            for approval in &mut approvals {
+                assert!(futures::poll!(approval.as_mut()).is_pending());
+            }
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let mut ids = Vec::new();
+            for _ in 0..approvals.len() {
+                let request = ask_ui_rx.recv(&cx).await.expect("pending approval request");
+                assert!(tool.channel_ui_request_is_pending(&request.id));
+                ids.push(request.id.clone());
+                assert!(forward_ask_ui_request(&tool, &forward_tx, request));
+                sim.send(PiFtuiMsg::Agent(
+                    forward_rx.try_recv().expect("forwarded approval"),
+                ));
+            }
+            assert_eq!(sim.model().input_card_queue.len(), 2);
+            assert!(matches!(
+                poll_ask_reply(&current, &reply_rx),
+                AskReplyPoll::Empty
+            ));
+            for approval in &mut approvals {
+                assert!(futures::poll!(approval.as_mut()).is_pending());
+            }
+
+            for (index, approval) in approvals.iter_mut().enumerate() {
+                assert_eq!(
+                    sim.model().active_ask.as_ref().unwrap().request.id,
+                    ids[index]
+                );
+                if index == 1 {
+                    sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+                }
+                let code = if index == 2 {
+                    KeyCode::Escape
+                } else {
+                    KeyCode::Enter
+                };
+                sim.inject_event(key(code, Modifiers::empty()));
+                assert!(matches!(
+                    poll_ask_reply(&current, &reply_rx),
+                    AskReplyPoll::Resolved
+                ));
+                let decision = approval.as_mut().await;
+                match index {
+                    0 => assert_eq!(decision, ToolApprovalDecision::Allow),
+                    1 => assert!(matches!(
+                        decision,
+                        ToolApprovalDecision::Deny { reason } if reason.contains("user denied")
+                    )),
+                    _ => assert!(matches!(
+                        decision,
+                        ToolApprovalDecision::Deny { reason } if reason.contains("user dismissed")
+                    )),
+                }
+                assert!(!tool.channel_ui_request_is_pending(&ids[index]));
+                assert!(matches!(
+                    poll_ask_reply(&current, &reply_rx),
+                    AskReplyPoll::Empty
+                ));
+            }
+            assert!(sim.model().active_ask.is_none());
+            assert!(sim.model().input_card_queue.is_empty());
+            assert_eq!(sim.model().input.text(), "draft before approvals");
+            assert!(sim.model().card_draft_snapshot.is_none());
+            assert_eq!(tool.close_channel_ui(), 0, "all real waiters settled");
+        });
     }
 
     #[test]
@@ -29423,7 +30037,7 @@ mod tests {
         assert!(ext.cancelled);
         assert!(sim.model().active_ask.is_none());
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert!(sim.model().card_draft_snapshot.is_none());
         assert_eq!(sim.model().input.text(), "private-code");
         sim.send(login_state(None));
@@ -29475,7 +30089,7 @@ mod tests {
             assert!(sim.model().input.is_empty());
             assert!(sim.model().active_ask.is_none());
             assert!(sim.model().active_ext.is_none());
-            assert!(sim.model().ext_queue.is_empty());
+            assert!(sim.model().input_card_queue.is_empty());
             assert!(sim.model().card_draft_snapshot.is_none());
             if first == "ask" {
                 assert!(ask_rx.try_recv().unwrap().response.dismissed);
@@ -31044,11 +31658,13 @@ mod tests {
                     "input",
                     serde_json::json!({"title": "Reply"}),
                 )))),
-                "queued" => sim.model_mut().ext_queue.push_back(ext_request(
-                    "completion-owner",
-                    "input",
-                    serde_json::json!({"title": "Reply"}),
-                )),
+                "queued" => sim.model_mut().input_card_queue.push_back(
+                    QueuedInputCard::Extension(ext_request(
+                        "completion-owner",
+                        "input",
+                        serde_json::json!({"title": "Reply"}),
+                    )),
+                ),
                 "picker" => sim.send(PiFtuiMsg::Agent(PiMsg::MessagePicker {
                     fork: false,
                     messages: vec![(String::from("choice"), String::from("entry"))],
@@ -31088,7 +31704,7 @@ mod tests {
                 "ask" | "extension" | "picker" => {
                     sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
                 }
-                "queued" => sim.model_mut().ext_queue.clear(),
+                "queued" => sim.model_mut().input_card_queue.clear(),
                 "custom" => send_ui_effect(
                     &mut sim,
                     "setWidget",
