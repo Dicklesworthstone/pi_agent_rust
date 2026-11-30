@@ -1522,6 +1522,14 @@ struct ActiveExtNavigation {
     card_entry: usize,
 }
 
+/// Keep the selected prompt row visible at the frame's actual wrap width.
+/// Manual transcript scrolling releases this focus until the next selection.
+struct PromptViewportFocus {
+    entry_revision: u64,
+    line: usize,
+    from_tail: Cell<usize>,
+}
+
 /// A completed ask interaction, ready for `AskTool::respond_ui`. The launch
 /// path receives these over the reply channel and resolves the pending tool
 /// call; tests read the channel directly.
@@ -2392,6 +2400,7 @@ pub struct PiFtuiModel {
     /// queue behind it, mirroring the bubbletea active/queue pair.
     active_ext: Option<ExtensionUiRequest>,
     active_ext_navigation: Option<ActiveExtNavigation>,
+    prompt_viewport_focus: Option<PromptViewportFocus>,
     ext_queue: VecDeque<ExtensionUiRequest>,
     ext_request_liveness: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     /// User draft captured when the first response-bearing card takes over the
@@ -2951,6 +2960,7 @@ impl PiFtuiModel {
             active_ask: None,
             active_ext: None,
             active_ext_navigation: None,
+            prompt_viewport_focus: None,
             ext_queue: VecDeque::new(),
             ext_request_liveness: std::collections::HashMap::new(),
             card_draft_snapshot: None,
@@ -4111,6 +4121,18 @@ impl PiFtuiModel {
                 self.transcript[idx - 1].text = "read".to_string();
                 self.transcript[idx - 1].revision = revision;
                 self.transcript.remove(idx);
+                // A read can finish while a later prompt owns the editor.
+                // Its collapse must not redirect that prompt's next redraw.
+                if let Some(ask) = &mut self.active_ask
+                    && ask.card_entry > idx
+                {
+                    ask.card_entry -= 1;
+                }
+                if let Some(nav) = &mut self.active_ext_navigation
+                    && nav.card_entry > idx
+                {
+                    nav.card_entry -= 1;
+                }
             }
         }
     }
@@ -4158,14 +4180,22 @@ impl PiFtuiModel {
         total.saturating_sub(self.body_height())
     }
 
+    fn release_prompt_viewport_focus(&mut self) {
+        if let Some(focus) = self.prompt_viewport_focus.take() {
+            self.scroll_from_tail = focus.from_tail.get();
+        }
+    }
+
     fn scroll_up(&mut self, lines: usize) {
+        self.release_prompt_viewport_focus();
         self.scroll_from_tail = self
             .scroll_from_tail
             .saturating_add(lines)
             .min(self.max_scroll_from_tail());
     }
 
-    const fn scroll_down(&mut self, lines: usize) {
+    fn scroll_down(&mut self, lines: usize) {
+        self.release_prompt_viewport_focus();
         self.scroll_from_tail = self.scroll_from_tail.saturating_sub(lines);
     }
 
@@ -4891,12 +4921,19 @@ impl PiFtuiModel {
             ask.request.request.questions.len(),
         )
         .lines()
-        .map(str::to_string)
+        .map(|line| sanitize(line).into_owned())
         .collect();
-        for i in 0..question.options.len() {
+        // Locate the formatter's option rows by structure, not by searching
+        // model-authored question/description text for a numeric prefix.
+        let mut option_line = 2
+            + question.header.as_deref().unwrap_or("ask").matches('\n').count()
+            + question.question.trim().matches('\n').count();
+        let mut focused_line = None;
+        for (i, option) in question.options.iter().enumerate() {
             let prefix = format!("  {}) ", i + 1);
-            if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
-                let rest = line.strip_prefix(&prefix).unwrap_or("").to_string();
+            if let Some(line) = lines.get_mut(option_line)
+                && let Some(rest) = line.strip_prefix(&prefix).map(str::to_string)
+            {
                 let cursor = if i == ask.selected { ">" } else { " " };
                 *line = if question.multi {
                     let checked = if ask.checked.contains(&i) { "x" } else { " " };
@@ -4904,7 +4941,16 @@ impl PiFtuiModel {
                 } else {
                     format!("{cursor} {}) {rest}", i + 1)
                 };
+                if i == ask.selected {
+                    focused_line = Some(option_line);
+                }
             }
+            option_line += 1
+                + option.label.matches('\n').count()
+                + option
+                    .description
+                    .as_deref()
+                    .map_or(0, |text| text.matches('\n').count());
         }
         lines.push(if question.multi {
             "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
@@ -4912,12 +4958,21 @@ impl PiFtuiModel {
         } else {
             "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)".to_string()
         });
-        let text = sanitize(&lines.join("\n")).into_owned();
+        let text = lines.join("\n");
         let index = ask.card_entry;
+        let from_tail = self
+            .prompt_viewport_focus
+            .as_ref()
+            .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
         let revision = self.next_revision();
         if let Some(entry) = self.transcript.get_mut(index) {
             entry.text = text;
             entry.revision = revision;
+            self.prompt_viewport_focus = focused_line.map(|line| PromptViewportFocus {
+                entry_revision: revision,
+                line,
+                from_tail: Cell::new(from_tail),
+            });
         }
     }
 
@@ -4999,8 +5054,10 @@ impl PiFtuiModel {
             return;
         }
         let mut text = format_extension_ui_prompt(request).trim_end().to_string();
+        let mut focused_line = None;
         match request.method.as_str() {
             "confirm" => {
+                focused_line = Some(text.lines().count() + nav.selected);
                 text.push('\n');
                 text.push_str(if nav.selected == 0 {
                     "> 1) Yes\n  2) No"
@@ -5011,8 +5068,11 @@ impl PiFtuiModel {
             "select" => {
                 let prefix = format!("  {}) ", nav.selected + 1);
                 let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-                if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
-                    *line = format!("> {}", line.trim_start());
+                // The formatter makes every option label a single line and
+                // puts options after the message; a message can mimic a row.
+                if let Some(index) = lines.iter().rposition(|line| line.starts_with(&prefix)) {
+                    lines[index] = format!("> {}", lines[index].trim_start());
+                    focused_line = Some(index);
                 }
                 text = lines.join("\n");
             }
@@ -5023,10 +5083,19 @@ impl PiFtuiModel {
         // Release the immutable navigation borrow before bumping the cache
         // revision, which mutates the model.
         let card_entry = nav.card_entry;
+        let from_tail = self
+            .prompt_viewport_focus
+            .as_ref()
+            .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
         let revision = self.next_revision();
         if let Some(entry) = self.transcript.get_mut(card_entry) {
             entry.text = text;
             entry.revision = revision;
+            self.prompt_viewport_focus = focused_line.map(|line| PromptViewportFocus {
+                entry_revision: revision,
+                line,
+                from_tail: Cell::new(from_tail),
+            });
         }
     }
 
@@ -5105,6 +5174,7 @@ impl PiFtuiModel {
 
     fn cancel_active_ask(&mut self) {
         if let Some(ask) = self.active_ask.take() {
+            self.prompt_viewport_focus = None;
             self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
             self.scroll_from_tail = 0;
             self.send_ask_reply(ask.request.id, Vec::new(), true);
@@ -5130,6 +5200,7 @@ impl PiFtuiModel {
             .is_some_and(|active| !self.ask_request_is_pending(&active.request.id));
         if released {
             self.active_ask = None;
+            self.prompt_viewport_focus = None;
             self.input.set_text("");
             self.maybe_activate_queued_ext();
             self.restore_card_draft_after_cards_settle();
@@ -5142,6 +5213,7 @@ impl PiFtuiModel {
         let Some(mut ask) = self.active_ask.take() else {
             return;
         };
+        self.prompt_viewport_focus = None;
         let raw = self.input.text();
         self.input.set_text("");
         let index = ask.question_index;
@@ -8033,6 +8105,7 @@ impl PiFtuiModel {
                     Some(AppAction::CursorLineEnd) if self.input.is_empty() => {
                         // End with an empty editor resumes tail-follow; with
                         // content it falls through to the editor's line-end.
+                        self.prompt_viewport_focus = None;
                         self.scroll_from_tail = 0;
                         return Cmd::none();
                     }
@@ -8433,6 +8506,7 @@ impl PiFtuiModel {
             });
         }
         if dismissed {
+            self.prompt_viewport_focus = None;
             self.input.set_text("");
         }
         self.restore_card_draft_after_cards_settle();
@@ -8458,6 +8532,7 @@ impl PiFtuiModel {
         if released {
             self.active_ext = None;
             self.active_ext_navigation = None;
+            self.prompt_viewport_focus = None;
             self.input.set_text("");
             self.push_entry(EntryRole::Ask, String::from("  (request ended)"));
             self.scroll_from_tail = 0;
@@ -8527,6 +8602,7 @@ impl PiFtuiModel {
         self.retire_tool_progress();
         self.current_tool = None;
         self.transcript.clear();
+        self.prompt_viewport_focus = None;
         self.render_cache.borrow_mut().clear();
         self.streaming.clear();
         // A resumed conversation's prompts become recallable (up arrow) when
@@ -8622,6 +8698,7 @@ impl PiFtuiModel {
         let Some(request) = self.active_ext.take() else {
             return;
         };
+        self.prompt_viewport_focus = None;
         let raw = self.input.text();
         self.input.set_text("");
         match parse_extension_ui_response(&request, &raw) {
@@ -8666,6 +8743,7 @@ impl PiFtuiModel {
     fn cancel_active_ext(&mut self) {
         if let Some(request) = self.active_ext.take() {
             self.active_ext_navigation = None;
+            self.prompt_viewport_focus = None;
             self.push_entry(EntryRole::Ask, String::from("  (cancelled)"));
             self.scroll_from_tail = 0;
             self.send_ext_reply(ExtensionUiResponse {
@@ -8711,14 +8789,14 @@ impl PiFtuiModel {
             .web_remote
             .as_ref()
             .map(|web| web.bridge.redaction_scope());
-        self.conversation_text_scoped(width, scope.as_ref())
+        self.conversation_text_scoped(width, scope.as_ref()).0
     }
 
     fn conversation_text_scoped(
         &self,
         width: u16,
         scope: Option<&WebRemoteRedactionScope>,
-    ) -> Text<'static> {
+    ) -> (Text<'static>, Option<usize>) {
         // Assistant output always renders as markdown, matching the glamour
         // treatment in the bubbletea stack (auto-detection would leave short
         // or mostly-plain replies unstyled). Tables are fitted to the body
@@ -8754,8 +8832,30 @@ impl PiFtuiModel {
             web.private_lines.borrow_mut().clear();
             web.sensitivity.borrow_mut().truncate(self.transcript.len());
         }
+        let mut focused_row = None;
         for (idx, entry) in self.transcript.iter().enumerate() {
             let first_line = lines.len();
+            if let Some(focus) = &self.prompt_viewport_focus
+                && entry.revision == focus.entry_revision
+                && entry.role == EntryRole::Ask
+            {
+                // Ask cards are plain role blocks with no prefix. Measure
+                // their preceding rows using the same Unicode-aware wrap
+                // path as the displayed block, including cached frames.
+                let preceding_rows: usize = entry
+                    .text
+                    .lines()
+                    .take(focus.line)
+                    .map(|line| {
+                        let line = ftui::text::Line::styled(
+                            line.to_string(),
+                            entry.role.style(&palette),
+                        );
+                        wrap_body_line(&line, wrap_width, &theme).len()
+                    })
+                    .sum();
+                focused_row = Some(first_line + preceding_rows);
+            }
             let local_only = entry.local_only
                 || self
                     .web_remote
@@ -8863,7 +8963,7 @@ impl PiFtuiModel {
             lines.extend(tail);
             self.record_web_private_lines(true, first_line..lines.len());
         }
-        Text::from_lines(lines)
+        (Text::from_lines(lines), focused_row)
     }
 }
 
@@ -9712,15 +9812,30 @@ impl PiFtuiModel {
             // Conversation body with tail-follow scroll. `scroll_from_tail
             // == 0` sticks to the bottom; scrolling up pins an offset
             // measured from the tail so streaming appends don't yank the view.
-            let body_text = self.conversation_text_scoped(regions.body.width, scope);
+            let (body_text, focused_row) =
+                self.conversation_text_scoped(regions.body.width, scope);
             let total_lines = body_text.lines().len();
             let visible = usize::from(regions.body.height).max(1);
             // Record the authoritative total for update()'s scroll clamping
             // (issue #206); see `rendered_total_lines`.
             self.rendered_total_lines.set(total_lines);
-            let from_tail = self
-                .scroll_from_tail
-                .min(total_lines.saturating_sub(visible));
+            let max_from_tail = total_lines.saturating_sub(visible);
+            let mut from_tail = self.scroll_from_tail.min(max_from_tail);
+            if let Some(focus) = &self.prompt_viewport_focus
+                && let Some(row) = focused_row.filter(|row| *row < total_lines)
+            {
+                let current = focus.from_tail.get().min(max_from_tail);
+                let offset = total_lines.saturating_sub(visible + current);
+                let offset = if row < offset {
+                    row
+                } else if row >= offset.saturating_add(visible) {
+                    row.saturating_add(1).saturating_sub(visible)
+                } else {
+                    offset
+                };
+                from_tail = max_from_tail.saturating_sub(offset);
+                focus.from_tail.set(from_tail);
+            }
             let offset = total_lines.saturating_sub(visible + from_tail);
             if let Some(web) = &self.web_remote {
                 let mut hidden = web.hidden_rows.borrow_mut();
@@ -22553,6 +22668,255 @@ mod tests {
         assert_eq!(reply.response.answers[0].selected, vec!["two"]);
         assert_eq!(reply.response.answers[1].selected, vec!["alpha", "beta"]);
         assert!(sim.model().active_ask.is_none());
+    }
+
+    #[test]
+    fn ask_cursor_stays_visible_through_long_wrapped_options_and_resize() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let mut prompt = question(
+            "Choose?\n  1) question text, not an option",
+            &["first", "second", "third", "fourth", "fifth"],
+            false,
+        );
+        prompt.header = Some("section\n  1) header text, not an option".to_string());
+        for option in &mut prompt.options {
+            option.description = Some(format!(
+                "{}\n  2) description text, not an option",
+                "漢字 wide description and more context ".repeat(6)
+            ));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "long-ask",
+            vec![prompt],
+        ))));
+        for (width, height) in [(32, 12), (20, 8)] {
+            sim.inject_event(Event::Resize { width, height });
+            let rendered = buffer_text(sim.capture_frame(width, height), width, height);
+            assert!(rendered.contains("> 1) first"), "{rendered:?}");
+        }
+        for (index, label) in ["second", "third", "fourth", "fifth"].iter().enumerate() {
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            let rendered = buffer_text(sim.capture_frame(20, 8), 20, 8);
+            assert!(
+                rendered.contains(&format!("> {}) {label}", index + 2)),
+                "{rendered:?}"
+            );
+            assert!(reply_rx.try_recv().is_err(), "navigation must not answer");
+        }
+        let card = &sim.model().transcript
+            [sim.model().active_ask.as_ref().unwrap().card_entry]
+            .text;
+        assert!(card.contains("  1) header text, not an option"));
+        assert!(card.contains("  2) description text, not an option"));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("selected answer");
+        assert_eq!(reply.response.answers[0].selected, vec!["fifth"]);
+        assert!(sim.model().prompt_viewport_focus.is_none());
+    }
+
+    #[test]
+    fn prompt_cursor_yields_to_history_scroll_and_returns_on_navigation() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        for index in 0..30 {
+            model.push_entry(EntryRole::System, format!("earlier context {index}"));
+        }
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 32,
+            height: 10,
+        });
+        let mut prompt = question("Choose?", &["first", "second", "third"], false);
+        for option in &mut prompt.options {
+            option.description = Some("long explanation ".repeat(20));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "scrollable",
+            vec![prompt],
+        ))));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 1) first"), "{rendered:?}");
+        let focused_offset = sim
+            .model()
+            .prompt_viewport_focus
+            .as_ref()
+            .unwrap()
+            .from_tail
+            .get();
+        assert!(focused_offset > 0);
+        sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        assert!(
+            sim.model().scroll_from_tail > focused_offset,
+            "PageUp must start from the displayed prompt, not the hidden tail"
+        );
+        // PageUp keeps a one-row overlap; a second page leaves the option
+        // entirely behind while the operator reads preceding context.
+        sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
+        let pinned = sim.model().scroll_from_tail;
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(!rendered.contains("> 1) first"), "{rendered:?}");
+        sim.inject_event(Event::Tick);
+        let _ = sim.capture_frame(32, 10);
+        assert_eq!(sim.model().scroll_from_tail, pinned);
+
+        sim.inject_event(key(KeyCode::End, Modifiers::empty()));
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        assert_eq!(sim.model().scroll_from_tail, 0);
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 2) second"), "{rendered:?}");
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(reply_rx.try_recv().unwrap().response.dismissed);
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        assert_eq!(sim.model().scroll_from_tail, 0);
+    }
+
+    #[test]
+    fn extension_cursor_follows_long_lists_and_leaves_parse_errors_visible() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 32,
+            height: 10,
+        });
+        let options: Vec<_> = (1..=24)
+            .map(|index| {
+                serde_json::json!({
+                    "label": format!("choice-{index} {}", "extended label ".repeat(3)),
+                    "value": index
+                })
+            })
+            .collect();
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+            ExtensionUiRequest::new(
+                "long-select",
+                "select",
+                serde_json::json!({
+                    "title": "Choose a target",
+                    "message": "Context\n  1) message text, not an option",
+                    "options": options
+                }),
+            ),
+        )));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 1) choice-1"), "{rendered:?}");
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 24) choice-24"), "{rendered:?}");
+        assert!(reply_rx.try_recv().is_err());
+        type_str(&mut sim, "missing choice");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(sim.model().active_ext.is_some());
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("Invalid selection."), "{rendered:?}");
+
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        let rendered = buffer_text(sim.capture_frame(20, 8), 20, 8);
+        assert!(rendered.contains("> 1) choice-1"), "{rendered:?}");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!(1)));
+        assert!(sim.model().prompt_viewport_focus.is_none());
+    }
+
+    #[test]
+    fn long_confirmation_keeps_its_safe_default_visible() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+            ExtensionUiRequest::new(
+                "long-confirm",
+                "confirm",
+                serde_json::json!({
+                    "title": "Approve tool execution?",
+                    "message": "Read the requested operation carefully. ".repeat(40)
+                }),
+            ),
+        )));
+        for (width, height) in [(20, 8), (32, 10)] {
+            sim.inject_event(Event::Resize { width, height });
+            let rendered = buffer_text(sim.capture_frame(width, height), width, height);
+            assert!(rendered.contains("> 2) No"), "{rendered:?}");
+            assert!(reply_rx.try_recv().is_err(), "rendering must never approve");
+        }
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let response = reply_rx.try_recv().expect("explicit denial");
+        assert_eq!(response.value, Some(serde_json::json!(false)));
+        assert!(!response.cancelled);
+        assert!(sim.model().prompt_viewport_focus.is_none());
+    }
+
+    #[test]
+    fn prompt_card_identity_survives_an_earlier_read_group_collapse() {
+        for extension in [false, true] {
+            let (_agent_tx, agent_rx) = mpsc::channel();
+            let mut sim = ProgramSimulator::new(PiFtuiModel::new(agent_rx));
+            sim.init();
+            for tool_id in ["read-first", "read-second"] {
+                sim.send(PiFtuiMsg::Agent(PiMsg::ToolStart {
+                    name: "read".into(),
+                    tool_id: tool_id.into(),
+                }));
+                if tool_id == "read-first" {
+                    sim.send(PiFtuiMsg::Agent(PiMsg::ToolEnd {
+                        name: "read".into(),
+                        tool_id: tool_id.into(),
+                        is_error: false,
+                        output: Some("first result".into()),
+                    }));
+                }
+            }
+            if extension {
+                sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+                    ExtensionUiRequest::new(
+                        "selection",
+                        "select",
+                        serde_json::json!({"title": "Choose?", "options": ["first", "second"]}),
+                    ),
+                )));
+            } else {
+                sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                    "question",
+                    vec![question("Choose?", &["first", "second"], false)],
+                ))));
+            }
+            sim.send(PiFtuiMsg::Agent(PiMsg::System("later notice".into())));
+            let original_card = if extension {
+                sim.model().active_ext_navigation.as_ref().unwrap().card_entry
+            } else {
+                sim.model().active_ask.as_ref().unwrap().card_entry
+            };
+            sim.send(PiFtuiMsg::Agent(PiMsg::ToolEnd {
+                name: "read".into(),
+                tool_id: "read-second".into(),
+                is_error: false,
+                output: Some("second result".into()),
+            }));
+            let current_card = if extension {
+                sim.model().active_ext_navigation.as_ref().unwrap().card_entry
+            } else {
+                sim.model().active_ask.as_ref().unwrap().card_entry
+            };
+            assert_eq!(current_card + 1, original_card);
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            assert_eq!(sim.model().transcript.last().unwrap().text, "later notice");
+            assert!(sim.model().transcript[current_card].text.contains("> 2) second"));
+            let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+            assert!(rendered.contains("> 2) second"), "{rendered:?}");
+        }
     }
 
     #[test]
