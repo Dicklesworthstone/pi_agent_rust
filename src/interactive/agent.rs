@@ -1630,8 +1630,45 @@ impl PiApp {
                     return Some(Cmd::new(|| Message::new(PiMsg::RunPending)));
                 }
             }
-            PiMsg::CredentialUpdated { provider } => {
-                self.sync_active_provider_credentials(&provider);
+            PiMsg::CredentialUpdated { request_id } => {
+                let Some(request) = self
+                    .pending_credential_sync
+                    .as_ref()
+                    .filter(|request| request.id == request_id)
+                    .cloned()
+                else {
+                    return None;
+                };
+                let current = self
+                    .session_action_admission
+                    .origin_source()
+                    .accepts(&request.origin);
+                match self.sync_active_provider_credentials(true) {
+                    super::commands::CredentialSyncOutcome::Applied => {
+                        if current
+                            && self.model_selection.is_none()
+                            && !self.pending_inputs.is_empty()
+                        {
+                            return Some(Cmd::new(|| Message::new(PiMsg::RunPending)));
+                        }
+                    }
+                    super::commands::CredentialSyncOutcome::Busy => {
+                        if attempts_remaining == 0 {
+                            if current {
+                                self.status_message = Some(format!(
+                                    "{} The session is still busy; credential refresh is retained and will be retried before sending input.",
+                                    request.status_prefix
+                                ));
+                            }
+                            return None;
+                        }
+                        return self.retry_busy_session_event(
+                            PiMsg::CredentialUpdated { request_id },
+                            attempts_remaining,
+                        );
+                    }
+                    super::commands::CredentialSyncOutcome::Blocked => {}
+                }
             }
             PiMsg::UpdateLastUserMessage(content) => {
                 if let Some(message) = self
@@ -2116,19 +2153,30 @@ After approving access in the browser, press Enter in Pi to complete login."
                     return None;
                 }
                 let completed = self.pending_oauth.clone();
+                let auth_path = self
+                    .login_attempt
+                    .as_ref()
+                    .map_or_else(Config::auth_path, |attempt| attempt.auth_path.clone());
                 self.retire_login();
+                let mut changed_provider = None;
                 let status = match (error, completed) {
                     (Some(error), _) => format!("Login failed: {error}"),
                     (None, Some(pending)) => {
-                        self.sync_active_provider_credentials(&pending.provider);
+                        changed_provider = Some(pending.provider.clone());
                         super::login_flow::success_status(&pending.provider, pending.kind)
                     }
                     (None, None) => return None,
                 };
                 self.status_message = Some(status.clone());
-                self.messages
-                    .push(ConversationMessage::new(MessageRole::System, status, None));
+                self.messages.push(ConversationMessage::new(
+                    MessageRole::System,
+                    status.clone(),
+                    None,
+                ));
                 self.scroll_to_bottom();
+                if let Some(provider) = changed_provider {
+                    return self.schedule_credential_sync(provider, auth_path, status);
+                }
                 if !self.pending_inputs.is_empty() {
                     return Some(Cmd::new(|| Message::new(PiMsg::RunPending)));
                 }
@@ -4017,6 +4065,9 @@ After approving access in the browser, press Enter in Pi to complete login."
     }
 
     fn run_next_pending(&mut self) -> Option<Cmd> {
+        if !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         loop {
             if self.agent_state != AgentState::Idle
                 || self.model_selection.is_some()
@@ -4289,6 +4340,9 @@ After approving access in the browser, press Enter in Pi to complete login."
         clippy::too_many_lines
     )]
     pub(super) fn handle_slash_goal(&mut self, args: &str) -> Option<Cmd> {
+        if !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         if let Some(reason) = self.session_transition_blocker() {
             self.status_message = Some(reason.replace("changing sessions", "using /goal"));
             return None;
@@ -4607,6 +4661,18 @@ After approving access in the browser, press Enter in Pi to complete login."
         if content.is_empty() {
             return None;
         }
+        if !self.ensure_pending_credentials_ready() {
+            if fork.is_none() {
+                self.pending_inputs.push_back(match keyword_scan_source {
+                    Some(keyword_scan_source) => PendingInput::ContentWithKeywordSource {
+                        content,
+                        keyword_scan_source,
+                    },
+                    None => PendingInput::Content(content),
+                });
+            }
+            return None;
+        }
         if self.plan_request.is_some() {
             let pending = match keyword_scan_source {
                 Some(keyword_scan_source) => PendingInput::ContentWithKeywordSource {
@@ -4754,6 +4820,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             return None;
         }
 
+        if self.fork_draft.is_some() && !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         if let Some(draft) = &self.fork_draft {
             if self.agent_state != AgentState::Idle {
                 self.status_message =
@@ -4805,6 +4874,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             return self.submit_bash_command(message, command, exclude_from_context);
         }
 
+        if SlashCommand::parse(message).is_none() && !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         if self.submit_side_template(message) {
             return None;
         }

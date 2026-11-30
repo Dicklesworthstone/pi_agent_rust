@@ -3651,6 +3651,10 @@ async fn run(
         // Preserve launch role assignments in the classic command surface.
         // This is an in-memory view; command overrides never rewrite settings.
         let mut interactive_config = config.clone();
+        // Auth recovery retains the effective CLI/workspace/global scope even
+        // when no models match. Some(empty) also preserves --models '' clearing
+        // configured patterns; this overlay never rewrites the settings file.
+        interactive_config.enabled_models = Some(scoped_patterns.clone());
         let roles = interactive_config.model_roles.get_or_insert_default();
         roles.smol = cli.smol.clone().or_else(|| roles.smol.take());
         roles.slow = cli.slow.clone().or_else(|| roles.slow.take());

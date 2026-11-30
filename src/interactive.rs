@@ -2405,8 +2405,8 @@ pub enum PiMsg {
     },
     /// Agent error.
     AgentError(String),
-    /// Credentials changed for a provider; refresh in-memory provider auth state.
-    CredentialUpdated { provider: String },
+    /// Drain one retained credential revision; stale retry events are inert.
+    CredentialUpdated { request_id: String },
     /// Non-error system message.
     System(String),
     /// System note that does not mutate agent state (safe during streaming).
@@ -3163,6 +3163,15 @@ fn apply_editor_keybinding_overrides(keybindings: &KeyBindings, input: &mut Text
 }
 
 #[derive(Clone)]
+struct PendingCredentialSync {
+    id: String,
+    provider: String,
+    auth_path: PathBuf,
+    origin: crate::extensions::SessionActionOrigin,
+    status_prefix: String,
+}
+
+#[derive(Clone)]
 struct ManualModelSelection {
     id: String,
     owner_session_id: String,
@@ -3333,6 +3342,7 @@ pub struct PiApp {
     review_request_id: Option<String>,
     plan_request: Option<PlanCommandRequest>,
     model_selection: Option<ManualModelSelection>,
+    pending_credential_sync: Option<PendingCredentialSync>,
     handoff_request_id: Option<String>,
     mcp_auth_request_id: Option<String>,
     bash_running: bool,
@@ -3888,6 +3898,7 @@ impl PiApp {
             review_request_id: None,
             plan_request: None,
             model_selection: None,
+            pending_credential_sync: None,
             handoff_request_id: None,
             mcp_auth_request_id: None,
             bash_running: false,
