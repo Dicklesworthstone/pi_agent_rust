@@ -930,6 +930,7 @@ fn create_copilot_provider(
 ) -> Result<copilot::CopilotProvider> {
     let github_token = resolve_copilot_token(entry)?;
     let mut provider = copilot::CopilotProvider::new(&entry.model.id, github_token)
+        .with_responses_api(entry.model.api == "openai-responses")
         .with_provider_name(&entry.model.provider)
         .with_compat(entry.compat.clone())
         .with_reasoning(entry.model.reasoning)

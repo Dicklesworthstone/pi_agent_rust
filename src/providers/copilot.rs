@@ -3,8 +3,8 @@
 //! Copilot uses a two-step authentication flow:
 //! 1. Exchange a GitHub OAuth/PAT token for a short-lived Copilot session token
 //!    via `https://api.github.com/copilot_internal/v2/token`.
-//! 2. Use the session token to make OpenAI-compatible chat completion requests
-//!    to the Copilot proxy endpoint.
+//! 2. Use the session token to call the catalog model's Chat Completions or
+//!    Responses endpoint on the Copilot proxy.
 //!
 //! The session token is cached for its issuing GitHub credential and refreshed
 //! when that credential changes, it expires, or the proxy explicitly rejects
@@ -89,16 +89,6 @@ fn github_api_base_from_env(value: Option<&str>) -> String {
 /// (`PI_COPILOT_GITHUB_API_BASE` or the `api.github.com` default).
 pub(crate) fn github_api_base() -> String {
     github_api_base_from_env(std::env::var("PI_COPILOT_GITHUB_API_BASE").ok().as_deref())
-}
-
-/// Ensure a chat-completions URL ends with `/chat/completions` exactly once.
-fn ensure_chat_completions_path(base: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/chat/completions")
-    }
 }
 
 // ── Token exchange types ─────────────────────────────────────────
@@ -189,6 +179,8 @@ pub struct CopilotProvider {
     catalog_api_key_fallback: Option<String>,
     /// The model ID to request (e.g., "gpt-4o", "claude-3.5-sonnet").
     model: String,
+    /// The Copilot catalog serves both Responses and Chat Completions models.
+    use_responses: bool,
     /// GitHub API base URL for the OAuth token exchange only (supports
     /// Enterprise: `https://github.example.com/api/v3`). Never used for
     /// chat completions.
@@ -224,6 +216,7 @@ impl CopilotProvider {
             github_token: github_token.into(),
             catalog_api_key_fallback: None,
             model: model.into(),
+            use_responses: false,
             github_api_base: github_api_base(),
             chat_completions_override: None,
             provider_name: "github-copilot".to_string(),
@@ -256,6 +249,12 @@ impl CopilotProvider {
     #[must_use]
     pub fn with_chat_completions_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.chat_completions_override = Some(endpoint.into());
+        self
+    }
+
+    #[must_use]
+    pub(super) const fn with_responses_api(mut self, enabled: bool) -> Self {
+        self.use_responses = enabled;
         self
     }
 
@@ -455,16 +454,21 @@ impl CopilotProvider {
             ));
         }
 
-        // Determine the chat-completions endpoint. A configured override
-        // (catalog `base_url`) wins over the endpoint the token-exchange
-        // response supplied; with neither, fall back to the standard
-        // Copilot proxy URL.
-        let api_endpoint = if let Some(configured) = &self.chat_completions_override {
-            ensure_chat_completions_path(configured)
-        } else if token_response.endpoints.api.is_empty() {
-            "https://api.githubcopilot.com/chat/completions".to_string()
+        // The configured model endpoint wins over the exchange-discovered proxy.
+        // Apply the catalog protocol to the URL path, preserving query parameters.
+        let base = [
+            self.chat_completions_override.as_deref(),
+            Some(token_response.endpoints.api.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|base| !base.is_empty())
+        .unwrap_or("https://api.githubcopilot.com");
+        let api_endpoint = if self.use_responses {
+            super::normalize_openai_responses_base(base)
         } else {
-            ensure_chat_completions_path(&token_response.endpoints.api)
+            super::normalize_openai_base(base)
         };
 
         let cached = CachedToken {
@@ -550,6 +554,17 @@ impl CopilotProvider {
         {
             headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
         }
+        let options = Self::session_options(session, options);
+        if self.use_responses {
+            return super::openai_responses::OpenAIResponsesProvider::new(&self.model)
+                .with_provider_name(&self.provider_name)
+                .with_base_url(&session.api_endpoint)
+                .with_compat(compat)
+                .with_reasoning(self.reasoning)
+                .with_client(self.client.clone())
+                .stream(context, &options)
+                .await;
+        }
         let mut inner = OpenAIProvider::new(&self.model)
             .with_provider_name(&self.provider_name)
             .with_base_url(&session.api_endpoint)
@@ -562,9 +577,7 @@ impl CopilotProvider {
         if !self.input_types.is_empty() {
             inner = inner.with_input_types(&self.input_types);
         }
-        inner
-            .stream(context, &Self::session_options(session, options))
-            .await
+        inner.stream(context, &options).await
     }
 }
 
@@ -575,7 +588,11 @@ impl Provider for CopilotProvider {
     }
 
     fn api(&self) -> &'static str {
-        "openai-completions"
+        if self.use_responses {
+            "openai-responses"
+        } else {
+            "openai-completions"
+        }
     }
 
     fn model_id(&self) -> &str {
@@ -681,19 +698,65 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_chat_completions_path() {
-        assert_eq!(
-            ensure_chat_completions_path("https://proxy.example.com/v1"),
-            "https://proxy.example.com/v1/chat/completions"
-        );
-        assert_eq!(
-            ensure_chat_completions_path("https://proxy.example.com/v1/"),
-            "https://proxy.example.com/v1/chat/completions"
-        );
-        assert_eq!(
-            ensure_chat_completions_path("https://proxy.example.com/chat/completions"),
-            "https://proxy.example.com/chat/completions"
-        );
+    fn responses_catalog_model_exchanges_then_posts_responses_wire_request() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let mut entry = copilot_entry("github-secret");
+            entry.model.api = "openai-responses".to_string();
+            entry.model.id = "gpt-5.2-codex".to_string();
+            entry.model.base_url.clear();
+            let exchange = token_exchange_interaction(
+                200,
+                serde_json::json!({
+                    "token": "session",
+                    "expires_at": chrono::Utc::now().timestamp() + 3600,
+                    "endpoints": {"api": "https://proxy.example.com/v1/chat/completions?route=tenant"}
+                })
+                .to_string(),
+            );
+            let completed = serde_json::json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+            });
+            let response = Interaction {
+                request: RecordedRequest {
+                    method: "POST".into(),
+                    url: "https://proxy.example.com/v1/responses?route=tenant".into(),
+                    headers: vec![],
+                    body: Some(serde_json::json!({
+                        "model": "gpt-5.2-codex", "input": [], "stream": true, "store": false, "max_output_tokens": 123
+                    })),
+                    body_text: None,
+                },
+                response: RecordedResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/event-stream".into())],
+                    body_chunks: vec![format!("data: {completed}\n\n")],
+                    body_chunks_base64: None,
+                },
+            };
+            let (client, _temp) = playback_client("copilot_responses_wire", vec![exchange, response]);
+            let provider = super::super::create_copilot_provider(&entry, None, client)
+                .expect("catalog factory")
+                .with_github_api_base(GITHUB_API_BASE);
+            assert_eq!(provider.api(), "openai-responses");
+            let options = StreamOptions {
+                max_tokens: Some(123),
+                ..StreamOptions::default()
+            };
+            let mut stream = provider.stream(&Context::default(), &options).await.expect("request");
+            let mut done = false;
+            while let Some(event) = stream.next().await {
+                if let StreamEvent::Done { message, .. } = event.expect("Responses SSE event") {
+                    assert_eq!(message.provider, "github-copilot");
+                    assert_eq!(message.api, "openai-responses");
+                    done = true;
+                }
+            }
+            assert!(done);
+        });
     }
 
     #[test]
@@ -766,26 +829,37 @@ mod tests {
         status: u16,
         response_body: String,
     ) -> (Client, tempfile::TempDir) {
+        playback_client(test_name, vec![token_exchange_interaction(status, response_body)])
+    }
+
+    fn token_exchange_interaction(status: u16, response_body: String) -> Interaction {
+        Interaction {
+            request: RecordedRequest {
+                method: "GET".to_string(),
+                url: "https://api.github.com/copilot_internal/v2/token".to_string(),
+                headers: vec![],
+                body: None,
+                body_text: None,
+            },
+            response: RecordedResponse {
+                status,
+                headers: vec![],
+                body_chunks: vec![response_body],
+                body_chunks_base64: None,
+            },
+        }
+    }
+
+    fn playback_client(
+        test_name: &str,
+        interactions: Vec<Interaction>,
+    ) -> (Client, tempfile::TempDir) {
         let temp = tempfile::tempdir().expect("tempdir");
         let cassette = Cassette {
             version: "1.0".to_string(),
             test_name: test_name.to_string(),
             recorded_at: "2025-01-01T00:00:00Z".to_string(),
-            interactions: vec![Interaction {
-                request: RecordedRequest {
-                    method: "GET".to_string(),
-                    url: "https://api.github.com/copilot_internal/v2/token".to_string(),
-                    headers: vec![],
-                    body: None,
-                    body_text: None,
-                },
-                response: RecordedResponse {
-                    status,
-                    headers: vec![],
-                    body_chunks: vec![response_body],
-                    body_chunks_base64: None,
-                },
-            }],
+            interactions,
         };
         let serialized = serde_json::to_string_pretty(&cassette).expect("serialize");
         std::fs::write(temp.path().join(format!("{test_name}.json")), serialized)
