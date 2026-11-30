@@ -4089,11 +4089,7 @@ impl<'a> StreamReminderProjection<'a> {
     fn append(&mut self, index: usize, entry: &'a SessionEntry) {
         match entry {
             SessionEntry::Message(message) => {
-                if matches!(
-                    &message.message,
-                    SessionMessage::BashExecution { extra, .. }
-                        if extra.get("excludeFromContext").and_then(Value::as_bool) == Some(true)
-                ) {
+                if message.message.excluded_from_context() {
                     return;
                 }
                 if stream_reminder_rule_id(entry).is_some() {
@@ -8448,7 +8444,18 @@ fn infer_session_root_from_path(path: &Path) -> Option<PathBuf> {
     Some(parent)
 }
 
+impl SessionMessage {
+    /// Excluded shell commands stay in the session transcript only.
+    pub(crate) fn excluded_from_context(&self) -> bool {
+        matches!(self, Self::BashExecution { extra, .. }
+            if extra.get("excludeFromContext").and_then(Value::as_bool) == Some(true))
+    }
+}
+
 pub(crate) fn session_message_to_model(message: &SessionMessage) -> Option<Message> {
+    if message.excluded_from_context() {
+        return None;
+    }
     match message {
         SessionMessage::User { content, timestamp } => Some(Message::User(UserMessage {
             content: content.clone(),
@@ -8491,15 +8498,8 @@ pub(crate) fn session_message_to_model(message: &SessionMessage) -> Option<Messa
             truncated,
             full_output_path,
             timestamp,
-            extra,
+            ..
         } => {
-            if extra
-                .get("excludeFromContext")
-                .and_then(Value::as_bool)
-                .is_some_and(|v| v)
-            {
-                return None;
-            }
             let text = bash_execution_to_text(
                 command,
                 output,

@@ -2219,7 +2219,9 @@ struct CutPointResult {
 
 fn message_from_entry(entry: &SessionEntry) -> Option<SessionMessage> {
     match entry {
-        SessionEntry::Message(msg_entry) => Some(msg_entry.message.clone()),
+        SessionEntry::Message(msg_entry) if !msg_entry.message.excluded_from_context() => {
+            Some(msg_entry.message.clone())
+        }
         SessionEntry::BranchSummary(summary) => Some(SessionMessage::BranchSummary {
             summary: summary.summary.clone(),
             from_id: summary.from_id.clone(),
@@ -2251,10 +2253,12 @@ fn find_valid_cut_points(
     let mut cut_points = Vec::new();
     for (idx, entry) in entries.iter().enumerate().take(end_index).skip(start_index) {
         match entry {
-            SessionEntry::Message(msg_entry) => match msg_entry.message {
-                SessionMessage::ToolResult { .. } => {}
-                _ => cut_points.push(idx),
-            },
+            SessionEntry::Message(msg_entry)
+                if !msg_entry.message.excluded_from_context()
+                    && !matches!(msg_entry.message, SessionMessage::ToolResult { .. }) =>
+            {
+                cut_points.push(idx);
+            }
             SessionEntry::BranchSummary(_) => cut_points.push(idx),
             _ => {}
         }
@@ -2272,13 +2276,16 @@ fn entry_has_tool_calls(entry: &SessionEntry) -> bool {
     )
 }
 
-const fn is_user_turn_start(entry: &SessionEntry) -> bool {
+fn is_user_turn_start(entry: &SessionEntry) -> bool {
     match entry {
         SessionEntry::BranchSummary(_) => true,
-        SessionEntry::Message(msg_entry) => matches!(
-            msg_entry.message,
-            SessionMessage::User { .. } | SessionMessage::BashExecution { .. }
-        ),
+        SessionEntry::Message(msg_entry) => {
+            !msg_entry.message.excluded_from_context()
+                && matches!(
+                    msg_entry.message,
+                    SessionMessage::User { .. } | SessionMessage::BashExecution { .. }
+                )
+        }
         _ => false,
     }
 }
@@ -4969,6 +4976,41 @@ mod tests {
         settings.threshold_tokens = Some(1);
         settings.enabled = false;
         assert!(!should_compact(1_000_000, 201, &settings));
+    }
+
+    #[test]
+    fn excluded_shell_output_does_not_trigger_or_enter_compaction() {
+        let mut excluded = bash_entry("private-shell");
+        let SessionEntry::Message(MessageEntry {
+            message: SessionMessage::BashExecution { output, extra, .. },
+            ..
+        }) = &mut excluded
+        else {
+            unreachable!("expected shell entry");
+        };
+        *output = "PRIVATE_SHELL_OUTPUT ".repeat(2_000);
+        extra.insert("excludeFromContext".into(), Value::Bool(true));
+
+        let entries = [
+            user_entry("old", "Earlier task"),
+            excluded,
+            user_entry("current", "Continue"),
+        ];
+        let settings = ResolvedCompactionSettings {
+            keep_recent_tokens: 1,
+            threshold_tokens: Some(200),
+            ..Default::default()
+        };
+        assert!(prepare_compaction(&entries, settings.clone()).is_none());
+        assert!(!is_user_turn_start(&entries[1]));
+        assert_eq!(find_valid_cut_points(&entries, 0, entries.len()), [0, 2]);
+        let visible = [entries[0].clone(), entries[2].clone()];
+        let ordinary = prepare_manual_compaction(&visible, settings.clone()).unwrap();
+        let with_private = prepare_manual_compaction(&entries, settings).unwrap();
+        assert_eq!(
+            compaction_preparation_to_value(&with_private),
+            compaction_preparation_to_value(&ordinary),
+        );
     }
 
     #[test]
