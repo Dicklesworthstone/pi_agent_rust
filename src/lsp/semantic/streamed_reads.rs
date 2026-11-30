@@ -408,7 +408,10 @@ fn semantic_reads_retire_moved_peer_overlays_without_reopening_them() {
         std::fs::rename(&dependency, peer.root.path().join("moved.pistream")).unwrap();
 
         let result = payload(peer.run(action, &json!({})).unwrap());
-        assert_eq!(result.pointer(field).and_then(Value::as_str), Some("not-open"));
+        assert_eq!(
+            result.pointer(field).and_then(Value::as_str),
+            Some("not-open")
+        );
         let closes = peer.frames("textDocument/didClose");
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0]["params"]["textDocument"]["uri"], uri);

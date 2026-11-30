@@ -5441,8 +5441,10 @@ pub(crate) mod tests {
     impl Drop for ScriptedHttpServer {
         fn drop(&mut self) {
             self.stopping.store(true, Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -5572,6 +5574,7 @@ pub(crate) mod tests {
         addr: std::net::SocketAddr,
         request_received: std::sync::Arc<AtomicBool>,
         accepted: std::sync::Arc<AtomicU64>,
+        stopping: std::sync::Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -5584,10 +5587,18 @@ pub(crate) mod tests {
             let request_received_for_thread = std::sync::Arc::clone(&request_received);
             let accepted = std::sync::Arc::new(AtomicU64::new(0));
             let accepted_for_thread = std::sync::Arc::clone(&accepted);
+            let stopping = std::sync::Arc::new(AtomicBool::new(false));
+            let stopping_for_thread = std::sync::Arc::clone(&stopping);
             let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept drip request");
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                if stopping_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 accepted_for_thread.fetch_add(1, Ordering::AcqRel);
                 stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
                 let mut reader =
                     std::io::BufReader::new(stream.try_clone().expect("clone drip request stream"));
                 loop {
@@ -5604,6 +5615,9 @@ pub(crate) mod tests {
                 );
                 if stream.write_all(head.as_bytes()).is_ok() && stream.flush().is_ok() {
                     for _ in 0..200 {
+                        if stopping_for_thread.load(Ordering::Acquire) {
+                            break;
+                        }
                         if stream.write_all(b"1\r\nx\r\n").is_err() || stream.flush().is_err() {
                             break;
                         }
@@ -5619,8 +5633,14 @@ pub(crate) mod tests {
                 // a second HTTP connection.
                 listener.set_nonblocking(true).ok();
                 for _ in 0..50 {
+                    if stopping_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((_stream, _)) => {
+                            if stopping_for_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             accepted_for_thread.fetch_add(1, Ordering::AcqRel);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -5634,6 +5654,7 @@ pub(crate) mod tests {
                 addr,
                 request_received,
                 accepted,
+                stopping,
                 handle: Some(handle),
             }
         }
@@ -5643,6 +5664,21 @@ pub(crate) mod tests {
         }
 
         fn finish(mut self) -> u64 {
+            // If the client failed before the server ever accepted a request,
+            // wake the blocking accept so finish() returns 0 cleanly instead
+            // of hanging until the test harness times out.
+            if !self.request_received.load(Ordering::Acquire) {
+                for _ in 0..20 {
+                    if self.request_received.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !self.request_received.load(Ordering::Acquire) {
+                    self.stopping.store(true, Ordering::SeqCst);
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
+            }
             if let Some(handle) = self.handle.take() {
                 handle.join().expect("join drip http server");
             }
@@ -5652,7 +5688,11 @@ pub(crate) mod tests {
 
     impl Drop for DripBodyHttpServer {
         fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -5722,7 +5762,12 @@ pub(crate) mod tests {
                     (request_line.trim_end().to_string(), headers, body)
                 };
 
-                let (mut initialize, _) = listener.accept().expect("accept initialize");
+                let Ok((mut initialize, _)) = listener.accept() else {
+                    return;
+                };
+                if shutdown_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (_, _, body) = read_request(&mut initialize);
                 let request_id = serde_json::from_slice::<Value>(&body)
                     .expect("initialize JSON")
@@ -5819,8 +5864,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             self.release_headers.store(true, Ordering::Release);
             self.release_body.store(true, Ordering::Release);
-            self.shutdown.store(true, Ordering::Release);
+            self.shutdown.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() && !self.request_received.load(Ordering::Acquire) {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -5831,6 +5879,7 @@ pub(crate) mod tests {
         captured: CapturedRequests,
         slow_started: std::sync::Arc<AtomicBool>,
         cancellation_received: std::sync::Arc<AtomicBool>,
+        stopping: std::sync::Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -5846,6 +5895,8 @@ pub(crate) mod tests {
             let slow_started_for_thread = std::sync::Arc::clone(&slow_started);
             let cancellation_received = std::sync::Arc::new(AtomicBool::new(false));
             let cancellation_for_thread = std::sync::Arc::clone(&cancellation_received);
+            let stopping = std::sync::Arc::new(AtomicBool::new(false));
+            let stopping_for_thread = std::sync::Arc::clone(&stopping);
             let handle = std::thread::spawn(move || {
                 let capture = |stream: &mut std::net::TcpStream| {
                     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -5880,7 +5931,12 @@ pub(crate) mod tests {
                     (headers, String::from_utf8_lossy(&body).to_string())
                 };
 
-                let (mut initialize, _) = listener.accept().expect("accept initialize");
+                let Ok((mut initialize, _)) = listener.accept() else {
+                    return;
+                };
+                if stopping_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 let initialize_request = capture(&mut initialize);
                 let initialize_id = serde_json::from_str::<Value>(&initialize_request.1)
                     .ok()
@@ -5901,7 +5957,12 @@ pub(crate) mod tests {
                 initialize.flush().expect("flush initialize response");
                 drop(initialize);
 
-                let (mut slow, _) = listener.accept().expect("accept slow request");
+                let Ok((mut slow, _)) = listener.accept() else {
+                    return;
+                };
+                if stopping_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 let slow_request = capture(&mut slow);
                 captured_for_thread
                     .lock()
@@ -5914,9 +5975,12 @@ pub(crate) mod tests {
                 slow.flush().expect("flush slow response head");
                 slow_started_for_thread.store(true, Ordering::Release);
                 let cancellation_for_holder = std::sync::Arc::clone(&cancellation_for_thread);
+                let stopping_for_holder = std::sync::Arc::clone(&stopping_for_thread);
                 let holder = std::thread::spawn(move || {
                     for _ in 0..500 {
-                        if cancellation_for_holder.load(Ordering::Acquire) {
+                        if cancellation_for_holder.load(Ordering::Acquire)
+                            || stopping_for_holder.load(Ordering::Acquire)
+                        {
                             break;
                         }
                         // Keep producing legal SSE comment bytes. An idle-only
@@ -5935,8 +5999,14 @@ pub(crate) mod tests {
                     .expect("set cancellation accept nonblocking");
                 let mut cancellation = None;
                 for _ in 0..500 {
+                    if stopping_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stopping_for_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             cancellation = Some(stream);
                             break;
                         }
@@ -5965,6 +6035,7 @@ pub(crate) mod tests {
                 captured,
                 slow_started,
                 cancellation_received,
+                stopping,
                 handle: Some(handle),
             }
         }
@@ -5980,7 +6051,11 @@ pub(crate) mod tests {
 
     impl Drop for CancellationHttpServer {
         fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -6902,7 +6977,7 @@ for line in sys.stdin:
                 .request(
                     "tools/call",
                     serde_json::json!({"name":"slow", "arguments":{}, "task":{}}),
-                    Duration::from_millis(50),
+                    Duration::from_millis(250),
                 )
                 .await
                 .expect_err("unacknowledged task creation times out");
@@ -8171,7 +8246,10 @@ for line in sys.stdin:
             .unwrap();
         let generation = transport.session_generation();
         runtime_for_tests().block_on(async {
-            let error = std::sync::Arc::clone(&transport).activate().await.unwrap_err();
+            let error = std::sync::Arc::clone(&transport)
+                .activate()
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("MCP_PROTOCOL"), "{error}");
             assert!(!transport.listener_started.load(Ordering::Acquire));
             assert!(fixture.server.captured().is_empty());
@@ -8265,11 +8343,8 @@ for line in sys.stdin:
                 }
                 // Let the finite stream finish after its response barrier.
                 // A 405 must also stay dormant instead of immediately probing.
-                asupersync::time::sleep(
-                    asupersync::time::wall_now(),
-                    Duration::from_millis(50),
-                )
-                .await;
+                asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(50))
+                    .await;
                 assert_eq!(fixture.server.captured().len(), old_requests);
                 transport
                     .capture_initialize_state(
@@ -8305,10 +8380,9 @@ for line in sys.stdin:
                             fixture.server.request_lines()[old_requests],
                             "POST /mcp HTTP/1.1"
                         );
-                        let frame: Value = serde_json::from_str(
-                            &fixture.server.captured()[old_requests].1,
-                        )
-                        .unwrap();
+                        let frame: Value =
+                            serde_json::from_str(&fixture.server.captured()[old_requests].1)
+                                .unwrap();
                         assert_eq!(frame["method"], "notifications/initialized");
                         fixture.release.store(true, Ordering::Release);
                         pending.await.unwrap();
@@ -8528,7 +8602,11 @@ for line in sys.stdin:
         });
         assert_eq!(
             fixture.server.request_lines(),
-            vec!["POST /mcp HTTP/1.1", "GET /mcp HTTP/1.1", "GET /mcp HTTP/1.1"]
+            vec![
+                "POST /mcp HTTP/1.1",
+                "GET /mcp HTTP/1.1",
+                "GET /mcp HTTP/1.1"
+            ]
         );
     }
 
@@ -8904,6 +8982,26 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn drip_body_http_server_drop_and_finish_do_not_deadlock_without_client() {
+        let started = std::time::Instant::now();
+        {
+            let _server = DripBodyHttpServer::start(404, "Not Found");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dropping an unused DripBodyHttpServer must wake accept instead of hanging"
+        );
+
+        let started = std::time::Instant::now();
+        let server = DripBodyHttpServer::start(500, "Internal Server Error");
+        assert_eq!(server.finish(), 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "finishing an unused DripBodyHttpServer must return 0 instead of hanging"
+        );
+    }
+
+    #[test]
     fn streamable_http_get_404_ignores_drip_body() {
         let server = DripBodyHttpServer::start(404, "Not Found");
         let transport = HttpTransport::new(&server.url(), Vec::new()).expect("transport");
@@ -8921,7 +9019,7 @@ for line in sys.stdin:
             .block_on(transport.open_event_stream(
                 &wire_state,
                 None,
-                Some(Duration::from_millis(50)),
+                Some(Duration::from_millis(500)),
             ))
             .expect("classify GET 404");
         assert!(matches!(opened, HttpEventStreamOpen::SessionExpired));
@@ -8947,7 +9045,7 @@ for line in sys.stdin:
         let error = runtime_for_tests()
             .block_on(transport.send_session_delete_with_timeout(
                 transport.wire_state(),
-                Duration::from_millis(50),
+                Duration::from_millis(250),
             ))
             .expect_err("drip-fed DELETE error must hit its absolute deadline");
         assert!(error.to_string().contains("MCP_TRANSPORT_IO"), "{error}");

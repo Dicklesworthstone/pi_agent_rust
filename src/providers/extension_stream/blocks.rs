@@ -1600,7 +1600,12 @@ mod tests {
     #[test]
     fn populated_message_start_binds_tool_identity_before_indexed_previews() {
         for change_name in [false, true] {
-            for next in [None, Some(Phase::Start), Some(Phase::Delta), Some(Phase::End)] {
+            for next in [
+                None,
+                Some(Phase::Start),
+                Some(Phase::Delta),
+                Some(Phase::End),
+            ] {
                 let mut decoder = decoder();
                 push(
                     &mut decoder,
@@ -1632,7 +1637,12 @@ mod tests {
     #[test]
     fn populated_message_start_binds_prefixes_and_block_layout() {
         for kind in [Kind::Text, Kind::Thinking] {
-            for next in [None, Some(Phase::Start), Some(Phase::Delta), Some(Phase::End)] {
+            for next in [
+                None,
+                Some(Phase::Start),
+                Some(Phase::Delta),
+                Some(Phase::End),
+            ] {
                 let mut decoder = decoder();
                 let seeded = if kind == Kind::Text {
                     text("seed 🦀")

@@ -33745,10 +33745,12 @@ mod tests {
         // The existing bounded whole-file host snapshot is unchanged.
         // Safe optional-chaining capture of globalThis.__pi_fs_watch_runtime?.enqueue
         // at node:fs import time adds 119 bytes (ca7c4bc25).
+        // Removing createWriteStream no-op cork/uncork overrides in favor of
+        // real Writable corking removes 62 bytes (4091581a1).
         (
             "node:fs",
-            111_570,
-            "ffd46f1cc687e273c51e3362cb99961be68540bff1c3c433aac46839549e2bfe",
+            111_508,
+            "8c43bb3185c5e04540adb0b6234eb170d4937a3bfca8778c4d2ba8898b5d3ec5",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -33775,10 +33777,12 @@ mod tests {
         // Web writable bridges await write callbacks and own abort cleanup.
         // Pipeline abortion waits for teardown; finished owns only its observer.
         // Idle Web adapters observe producer errors and release their locks.
+        // Vectored _writev delivery and nested Writable/Duplex corking add
+        // 1_627 reviewed bytes (4091581a1).
         (
             "node:stream",
-            67_380,
-            "7d59302f4d6cf3193c953a1b8da02a8ee0521bc77cb557fee04fedca3353fab3",
+            69_007,
+            "d01e68002afe8e4ca0f60d311d7b89fa7360b4485ba8facc37fe1bdeb1f8be0f",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
