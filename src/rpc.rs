@@ -22364,7 +22364,8 @@ mod tests {
         runtime.block_on(Box::pin(async move {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("plan.jsonl");
-            let mut stored = Session::in_memory();
+            let mut stored = Session::create_with_dir(Some(temp.path().to_path_buf()));
+            stored.header.cwd = temp.path().display().to_string();
             stored.path = Some(path.clone());
             let calls = Arc::new(Mutex::new(Vec::new()));
             let provider: Arc<dyn Provider> = Arc::new(GatedQueuedKeywordProvider {

@@ -3663,6 +3663,13 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
         let Some(registry) = registry else {
             return Ok(());
         };
+        if self
+            .synthetic_empty_model_registry
+            .as_ref()
+            .is_some_and(|synthetic| Arc::ptr_eq(synthetic, &registry))
+        {
+            return Ok(());
+        }
         self.available_models = crate::app::model_choices_for_workspace(
             registry
                 .refresh_model_choices(&self.available_models, true)
@@ -6926,7 +6933,12 @@ mod tests {
     #[test]
     fn session_install_preserves_fork_spend_and_rebinds_new_or_resumed_accounts() {
         let temp = TempDir::new().unwrap();
-        let session = Arc::new(Mutex::new(Session::in_memory()));
+        let make_session = || {
+            let mut s = Session::create_with_dir(Some(temp.path().join("sessions")));
+            s.header.cwd = temp.path().display().to_string();
+            s
+        };
+        let session = Arc::new(Mutex::new(make_session()));
         let (app, _events) = build_bash_test_app(Arc::clone(&session), temp.path());
         let original = crate::cost::CostBudget::new(None, Some(2.0), 1.25).unwrap();
         app.agent
@@ -6939,7 +6951,7 @@ mod tests {
                 &session,
                 &app.agent,
                 &app.session_action_admission,
-                Session::in_memory(),
+                make_session(),
                 Vec::new(),
                 None,
                 true,
@@ -6981,7 +6993,7 @@ mod tests {
                 .same_tree(&original)
         );
 
-        let mut resumed = Session::in_memory();
+        let mut resumed = make_session();
         crate::cost::CostBudget::new(None, Some(2.0), 0.5)
             .unwrap()
             .checkpoint(&mut resumed)
@@ -7024,7 +7036,7 @@ mod tests {
                 &session,
                 &app.agent,
                 &app.session_action_admission,
-                Session::in_memory(),
+                make_session(),
                 Vec::new(),
                 None,
                 false,

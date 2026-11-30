@@ -4254,7 +4254,7 @@ fn tui_state_slash_thinking_sets_level() {
     let harness = TestHarness::new("tui_state_slash_thinking_sets_level");
     let mut model_entry = dummy_model_entry();
     model_entry.model.reasoning = true;
-    let mut app = build_app_with_models(
+    let (mut app, mut events) = build_app_with_models_and_events(
         &harness,
         Session::in_memory(),
         Config::default(),
@@ -4267,7 +4267,9 @@ fn tui_state_slash_thinking_sets_level() {
 
     type_text(&harness, &mut app, "/thinking high");
     let step = press_enter(&harness, &mut app);
-    assert_after_contains(&harness, &step, "Thinking level: high");
+    assert_after_contains(&harness, &step, "Setting thinking level to high...");
+    let settled = finish_model_selection(&harness, &mut app, &mut events);
+    assert_after_contains(&harness, &settled, "Thinking level: high");
 }
 
 #[test]

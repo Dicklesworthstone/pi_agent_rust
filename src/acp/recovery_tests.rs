@@ -1032,9 +1032,14 @@ fn dispatcher_discovers_selects_and_restores_provider_qualified_byo_models() {
             assert_eq!(resumed["result"]["configOptions"][1]["currentValue"], "off");
             assert_eq!(
                 transcript.len(),
-                2,
-                "fresh-process resume must not replay stored messages"
+                3,
+                "fresh-process resume publishes available commands without replaying stored messages"
             );
+            assert_eq!(
+                transcript[1]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
+            assert_eq!(transcript[2]["id"], 2);
             input
                 .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
                 .unwrap();

@@ -3334,6 +3334,14 @@ pub struct PiApp {
     model_entry_shared: Arc<StdMutex<ModelEntry>>,
     model_scope: Vec<ModelEntry>,
     available_models: Vec<ModelEntry>,
+    /// Snapshot of the route-only fallback registry synthesized by
+    /// `PiApp::new_with_agent_session` when the caller supplied no registry and
+    /// an explicitly empty `available_models` list. While the live snapshot is
+    /// still this exact `Arc`, `refresh_runtime_model_choices` keeps
+    /// `available_models` empty instead of leaking the synthetic fallback entry
+    /// into model pickers; any subsequent `/login`, `set_model_registry`, or
+    /// extension registration replaces the `Arc` and activates live discovery.
+    synthetic_empty_model_registry: Option<Arc<crate::models::ModelRegistry>>,
     model: String,
     agent: Arc<Mutex<InteractiveAgent>>,
     save_enabled: bool,
@@ -3639,10 +3647,17 @@ impl PiApp {
         let session = Arc::clone(&agent_session.session);
         // Keep the authoritative routes, including unready models, and admit
         // entries supplied by embedders before extensions receive this catalog.
+        let seeded_empty_catalog =
+            agent_session.model_registry().is_none() && available_models.is_empty();
         let mut registry = agent_session.model_registry().cloned().unwrap_or_default();
         registry.merge_missing_entries(available_models.clone());
         registry.merge_missing_entries(vec![model_entry.clone()]);
         agent_session.set_model_registry(registry);
+        let synthetic_empty_model_registry = if seeded_empty_catalog {
+            agent_session.model_registry_snapshot().ok().flatten()
+        } else {
+            None
+        };
         let extensions = agent_session
             .extensions
             .as_ref()
@@ -3872,6 +3887,7 @@ impl PiApp {
             model_entry_shared: model_entry_shared.clone(),
             model_scope,
             available_models,
+            synthetic_empty_model_registry,
             model,
             agent: Arc::new(Mutex::new(agent)),
             total_usage,
