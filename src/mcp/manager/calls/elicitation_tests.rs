@@ -649,13 +649,17 @@ fn cancelling_the_tool_owner_releases_the_exact_pending_host_picker() {
             assert!(result.is_err());
             let id = McpManager::lock(&cancelled_id).clone().unwrap();
             assert!(!picker.channel_ui_request_is_pending(&id));
-            assert!(!picker.respond_ui(
-                &id,
-                AskResponse {
-                    answers: Vec::new(),
-                    dismissed: true
-                }
-            ));
+            assert!(
+                !picker
+                    .respond_ui(
+                        &id,
+                        AskResponse {
+                            answers: Vec::new(),
+                            dismissed: true
+                        }
+                    )
+                    .unwrap()
+            );
             assert_eq!(picker.close_channel_ui(), 0);
         }));
         assert_eq!(
@@ -689,29 +693,37 @@ fn server_can_cancel_a_visible_form_and_continue_with_another_in_the_same_tool()
                 std::fs::write(temp.path().join("first-visible"), "visible").unwrap();
                 let second = receiver.recv(owner.cx()).await.unwrap();
                 assert!(!picker.channel_ui_request_is_pending(&first.id));
-                assert!(picker.respond_ui(
-                    &second.id,
-                    AskResponse {
-                        answers: vec![AskAnswer {
-                            question_id: "mcp_field".to_string(),
-                            selected: Vec::new(),
-                            other: Some("continued".to_string())
-                        }],
-                        dismissed: false,
-                    }
-                ));
+                assert!(
+                    picker
+                        .respond_ui(
+                            &second.id,
+                            AskResponse {
+                                answers: vec![AskAnswer {
+                                    question_id: "mcp_field".to_string(),
+                                    selected: Vec::new(),
+                                    other: Some("continued".to_string())
+                                }],
+                                dismissed: false,
+                            }
+                        )
+                        .unwrap()
+                );
                 let review = receiver.recv(owner.cx()).await.unwrap();
-                assert!(picker.respond_ui(
-                    &review.id,
-                    AskResponse {
-                        answers: vec![AskAnswer {
-                            question_id: "mcp_review".to_string(),
-                            selected: vec!["Submit these values".to_string()],
-                            other: None
-                        }],
-                        dismissed: false,
-                    }
-                ));
+                assert!(
+                    picker
+                        .respond_ui(
+                            &review.id,
+                            AskResponse {
+                                answers: vec![AskAnswer {
+                                    question_id: "mcp_review".to_string(),
+                                    selected: vec!["Submit these values".to_string()],
+                                    other: None
+                                }],
+                                dismissed: false,
+                            }
+                        )
+                        .unwrap()
+                );
             };
             let (output, ()) = futures::join!(tool.execute("continued-call", json!({}), None), ui);
             assert!(!output.unwrap().is_error);
@@ -990,13 +1002,17 @@ fn context_cancellation_and_deadline_release_the_exact_pending_picker() {
                         "MCP_TIMEOUT"
                     }));
                     assert!(!picker.channel_ui_request_is_pending(&id));
-                    assert!(!picker.respond_ui(
-                        &id,
-                        AskResponse {
-                            answers: Vec::new(),
-                            dismissed: true
-                        }
-                    ));
+                    assert!(
+                        !picker
+                            .respond_ui(
+                                &id,
+                                AskResponse {
+                                    answers: Vec::new(),
+                                    dismissed: true
+                                }
+                            )
+                            .unwrap()
+                    );
                     assert_eq!(picker.close_channel_ui(), 0);
                     let _ = manager.shutdown_all().await;
                 });
@@ -1331,29 +1347,37 @@ fn abandoning_queued_http_catalog_discovery_preserves_an_active_context_form() {
                 );
                 assert_eq!(McpManager::lock(&entry.restarts).count, 0);
                 assert!(picker.channel_ui_request_is_pending(&field.id));
-                assert!(picker.respond_ui(
-                    &field.id,
-                    AskResponse {
-                        answers: vec![AskAnswer {
-                            question_id: "mcp_field".to_string(),
-                            selected: Vec::new(),
-                            other: Some("Ada".to_string())
-                        }],
-                        dismissed: false,
-                    }
-                ));
+                assert!(
+                    picker
+                        .respond_ui(
+                            &field.id,
+                            AskResponse {
+                                answers: vec![AskAnswer {
+                                    question_id: "mcp_field".to_string(),
+                                    selected: Vec::new(),
+                                    other: Some("Ada".to_string())
+                                }],
+                                dismissed: false,
+                            }
+                        )
+                        .unwrap()
+                );
                 let review = receiver.recv(owner.cx()).await.unwrap();
-                assert!(picker.respond_ui(
-                    &review.id,
-                    AskResponse {
-                        answers: vec![AskAnswer {
-                            question_id: "mcp_review".to_string(),
-                            selected: vec!["Submit these values".to_string()],
-                            other: None
-                        }],
-                        dismissed: false,
-                    }
-                ));
+                assert!(
+                    picker
+                        .respond_ui(
+                            &review.id,
+                            AskResponse {
+                                answers: vec![AskAnswer {
+                                    question_id: "mcp_review".to_string(),
+                                    selected: vec!["Submit these values".to_string()],
+                                    other: None
+                                }],
+                                dismissed: false,
+                            }
+                        )
+                        .unwrap()
+                );
             };
             let (result, ()) = futures::join!(
                 manager.read_resource("form-peer", "opaque://chosen-resource"),

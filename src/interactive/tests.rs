@@ -881,6 +881,46 @@ fn classic_ask_keyboard_navigation_multiselect_and_typed_other() {
 }
 
 #[test]
+fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    let (ui_tx, mut ui_rx) = mpsc::channel(1);
+    tool.install_channel_ui(ui_tx);
+    app.ask_tool = Some(tool.clone());
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [{
+            "id": "choices", "question": "Which choices?", "multi": true,
+            "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]
+        }]
+    }))
+    .expect("ask request");
+    let mut pending = Box::pin(tool.prompt_installed(request));
+    let request = runtime.block_on(async {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        ui_rx.try_recv().expect("real Ask reaches the UI")
+    });
+    let request_id = request.id.clone();
+    app.input.set_value("saved draft");
+    app.handle_pi_message(PiMsg::AskUiRequest(request));
+    app.agent_state = AgentState::ToolRunning;
+    app.input.set_value("1,2,1");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+
+    assert!(app.active_ask_ui.is_none());
+    assert!(!tool.channel_ui_request_is_pending(&request_id));
+    assert_eq!(app.input.value(), "saved draft");
+    let response = runtime.block_on(pending).expect("valid answer delivered");
+    assert!(!response.dismissed);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].question_id, "choices");
+    assert_eq!(response.answers[0].selected, vec!["A", "B"]);
+    assert!(response.answers[0].other.is_none());
+    assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+}
+
+#[test]
 fn classic_ask_escape_does_not_submit_selected_option() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
@@ -929,7 +969,8 @@ fn cancelled_ask_cards_release_the_editor_for_a_successor() {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
     }
     let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
         id: "successor".to_string(),
@@ -953,7 +994,8 @@ fn cancelled_ask_cards_release_the_editor_for_a_successor() {
             answers: Vec::new(),
             dismissed: true,
         },
-    );
+    )
+    .expect("dismissal is valid");
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
     assert!(app.active_ask_ui.is_none());
     assert_eq!(app.input.value(), "original draft");

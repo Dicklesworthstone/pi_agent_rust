@@ -1448,19 +1448,28 @@ impl RpcTransitionControls {
                 };
                 match rpc_parse_ask_response(parsed) {
                     Ok((request_id, response)) => {
-                        let resolved = {
+                        let result = {
                             let mut state = self
                                 .ask_state
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            state.forwarded.remove(&request_id);
-                            ask.respond_ui(&request_id, response)
+                            let result = ask.respond_ui(&request_id, response);
+                            // Invalid answers retain both owners so the
+                            // client can retry and abort can still dismiss.
+                            if result.is_ok() {
+                                state.forwarded.remove(&request_id);
+                            }
+                            result
                         };
-                        let _ = self.out_tx.send(response_ok(
-                            id,
-                            "ask_response",
-                            Some(json!({ "resolved": resolved })),
-                        ));
+                        let response = match result {
+                            Ok(resolved) => response_ok(
+                                id,
+                                "ask_response",
+                                Some(json!({ "resolved": resolved })),
+                            ),
+                            Err(error) => response_error(id, "ask_response", error.to_string()),
+                        };
+                        let _ = self.out_tx.send(response);
                     }
                     Err(message) => {
                         let _ = self
@@ -1573,7 +1582,7 @@ impl RpcTransitionControls {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for id in &state.forwarded {
-                ask.respond_ui(
+                let _ = ask.respond_ui(
                     id,
                     crate::ask::AskResponse {
                         answers: Vec::new(),
@@ -3924,7 +3933,7 @@ async fn run_with_input(
                 // Refuse an unreachable card instead of retaining unbounded
                 // IDs when a client cannot drain cancellation notifications.
                 if state.forwarded.len() >= 256 {
-                    ask_forwarder.respond_ui(
+                    let _ = ask_forwarder.respond_ui(
                         &request.id,
                         crate::ask::AskResponse {
                             answers: Vec::new(),
@@ -9463,11 +9472,17 @@ fn rpc_parse_ask_response(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "Missing requestId field".to_string())?
         .to_string();
-    let dismissed = parsed
-        .get("dismissed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dismissed = match parsed.get("dismissed") {
+        None => false,
+        Some(Value::Bool(dismissed)) => *dismissed,
+        Some(_) => return Err("dismissed must be a boolean".to_string()),
+    };
     if dismissed {
+        if let Some(answers) = parsed.get("answers")
+            && !answers.as_array().is_some_and(Vec::is_empty)
+        {
+            return Err("a dismissed ask response must not include answers".to_string());
+        }
         return Ok((
             request_id,
             crate::ask::AskResponse {
@@ -17526,9 +17541,10 @@ mod retry_tests {
                         .await
                         .expect("queue command behind fork");
                 }
+                let task_ask = ask.clone();
                 let ask_task = handle.spawn(async move {
                     crate::tools::Tool::execute(
-                        &ask,
+                        &task_ask,
                         "transition-ask",
                         json!({
                             "questions": [{
@@ -17545,10 +17561,31 @@ mod retry_tests {
                     .send(
                         &asupersync::Cx::for_testing(),
                         json!({
+                            "id": "invalid-ask-reply",
+                            "type": "ask_response",
+                            "requestId": ask_request["id"],
+                            "answers": [{"questionId": "0", "selected": ["unknown"]}],
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .expect("invalid answer during hook");
+                let frames = collect_transition_responses(&out_rx, &["invalid-ask-reply"]).await;
+                assert_err(
+                    transition_response(&frames, "invalid-ask-reply"),
+                    "ask_response",
+                );
+                assert!(ask.channel_ui_request_is_pending(
+                    ask_request["id"].as_str().expect("request identity")
+                ));
+                in_tx
+                    .send(
+                        &asupersync::Cx::for_testing(),
+                        json!({
                             "id": "ask-reply",
                             "type": "ask_response",
                             "requestId": ask_request["id"],
-                            "dismissed": true,
+                            "answers": [{"questionId": "0", "selected": ["B"]}],
                         })
                         .to_string(),
                     )
@@ -17558,8 +17595,15 @@ mod retry_tests {
                 let response = transition_response(&frames, "ask-reply");
                 assert_ok(response, "ask_response");
                 assert_eq!(response["data"]["resolved"], true);
-                let error = ask_task.await.expect_err("picker was dismissed");
-                assert!(error.to_string().contains("dismissed"), "{error}");
+                let output =
+                    asupersync::time::timeout(wall_now(), Duration::from_secs(5), ask_task)
+                        .await
+                        .expect("valid retry must release the Ask waiter")
+                        .expect("corrected answer succeeds");
+                assert_eq!(
+                    output.details.expect("answer details")["answers"][0]["selected"],
+                    json!(["B"])
+                );
                 in_tx
                     .send(
                         &asupersync::Cx::for_testing(),
@@ -34062,6 +34106,230 @@ export default function init(pi) {
         assert_eq!(resp.value, Some(json!("Beta")));
     }
 
+    fn ask_response_test_controls(
+        ask: &crate::ask::AskTool,
+    ) -> (RpcTransitionControls, std::sync::mpsc::Receiver<String>) {
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+        (
+            RpcTransitionControls {
+                ask: Some(ask.clone()),
+                ask_state: Arc::new(std::sync::Mutex::new(RpcAskBridgeState::default())),
+                manager: None,
+                ui_state: None,
+                retry_abort: Arc::new(AtomicBool::new(false)),
+                fork_abort: Arc::new(RpcForkHookCancellation::default()),
+                out_tx,
+            },
+            out_rx,
+        )
+    }
+
+    #[test]
+    fn invalid_ask_answers_preserve_the_request_for_a_valid_retry() {
+        asupersync::test_utils::run_test(|| async {
+            let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+            let (ui_tx, mut ui_rx) = mpsc::channel(1);
+            ask.install_channel_ui(ui_tx);
+            let (controls, out_rx) = ask_response_test_controls(&ask);
+            let request: crate::ask::AskRequest = serde_json::from_value(json!({
+                "questions": [
+                    {
+                        "id": "single",
+                        "question": "Choose one?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    },
+                    {
+                        "question": "Choose several?",
+                        "multi": true,
+                        "options": [{"label": "C"}, {"label": "D"}]
+                    }
+                ]
+            }))
+            .expect("request");
+            let mut pending = Box::pin(ask.prompt_installed(request));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            let request = ui_rx.try_recv().expect("real pending request");
+            {
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(ask.try_forward_channel_ui_request(&request.id, || {
+                    controls
+                        .out_tx
+                        .try_send(event(&ask_request_rpc_event(&request)))
+                        .is_ok()
+                }));
+                state.forwarded.insert(request.id.clone());
+            }
+            let published = parse_response(&out_rx.try_recv().expect("request publication"));
+            assert_eq!(published["id"], request.id);
+
+            for answers in [
+                json!([{"questionId": "single", "selected": ["A"]}]),
+                json!([
+                    {"questionId": "single", "selected": ["unknown"]},
+                    {"questionId": "1", "selected": ["C"]}
+                ]),
+                json!([
+                    {"questionId": "unknown", "selected": ["A"]},
+                    {"questionId": "1", "selected": ["C"]}
+                ]),
+            ] {
+                assert!(controls.route_response(&json!({
+                    "id": "invalid",
+                    "type": "ask_response",
+                    "requestId": request.id,
+                    "answers": answers,
+                })));
+                let response = parse_response(&out_rx.try_recv().expect("validation error"));
+                assert_err(&response, "ask_response");
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                assert!(ask.channel_ui_request_is_pending(&request.id));
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(state.forwarded.contains(&request.id));
+                state.prune(&ask, |_| panic!("a rejected answer must not cancel its card"));
+            }
+
+            // Pairing is by question ID, so clients may return answers in
+            // another order and combine multi-selection with a custom answer.
+            let valid = json!({
+                "id": "corrected",
+                "type": "ask_response",
+                "requestId": request.id,
+                "answers": [
+                    {"questionId": "1", "selected": ["D", "C"]},
+                    {"questionId": "single", "selected": [], "other": "custom choice"}
+                ],
+            });
+            assert!(controls.route_response(&valid));
+            let response = parse_response(&out_rx.try_recv().expect("retry acknowledgement"));
+            assert_ok(&response, "ask_response");
+            assert_eq!(response["data"]["resolved"], true);
+            let std::task::Poll::Ready(Ok(answer)) = futures::poll!(pending.as_mut()) else {
+                panic!("the corrected answer must immediately resolve the original waiter");
+            };
+            assert!(!answer.dismissed);
+            assert_eq!(answer.answers.len(), 2);
+            let multiple = answer
+                .answers
+                .iter()
+                .find(|answer| answer.question_id == "1")
+                .expect("multi-select answer");
+            assert_eq!(multiple.selected, vec!["D", "C"]);
+            let custom = answer
+                .answers
+                .iter()
+                .find(|answer| answer.question_id == "single")
+                .expect("custom answer");
+            assert_eq!(custom.other.as_deref(), Some("custom choice"));
+            assert!(!ask.channel_ui_request_is_pending(&request.id));
+            {
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(state.forwarded.is_empty());
+                state.prune(&ask, |_| panic!("an answered card must not emit cancellation"));
+            }
+            assert!(controls.route_response(&valid));
+            let duplicate = parse_response(&out_rx.try_recv().expect("duplicate acknowledgement"));
+            assert_ok(&duplicate, "ask_response");
+            assert_eq!(duplicate["data"]["resolved"], false);
+            assert_eq!(ask.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn invalid_ask_answers_preserve_abort_and_cancellation_ownership() {
+        asupersync::test_utils::run_test(|| async {
+            for abort in [true, false] {
+                let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+                let (ui_tx, mut ui_rx) = mpsc::channel(2);
+                ask.install_channel_ui(ui_tx);
+                let (controls, out_rx) = ask_response_test_controls(&ask);
+                let request: crate::ask::AskRequest = serde_json::from_value(json!({
+                    "questions": [{
+                        "question": "Choose?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    }]
+                }))
+                .expect("request");
+                let mut rejected = Box::pin(ask.prompt_installed(request.clone()));
+                let mut other = Box::pin(ask.prompt_installed(request));
+                assert!(futures::poll!(rejected.as_mut()).is_pending());
+                assert!(futures::poll!(other.as_mut()).is_pending());
+                let rejected_id = ui_rx.try_recv().expect("first request").id;
+                let other_id = ui_rx.try_recv().expect("second request").id;
+                controls
+                    .ask_state
+                    .lock()
+                    .expect("bridge state")
+                    .forwarded
+                    .extend([rejected_id.clone(), other_id.clone()]);
+                assert!(controls.route_response(&json!({
+                    "id": "invalid",
+                    "type": "ask_response",
+                    "requestId": rejected_id,
+                    "answers": [{"questionId": "0", "selected": ["unknown"]}],
+                })));
+                assert_err(
+                    &parse_response(&out_rx.try_recv().expect("validation error")),
+                    "ask_response",
+                );
+                assert!(futures::poll!(rejected.as_mut()).is_pending());
+
+                if abort {
+                    controls.dismiss_pending();
+                    for pending in [rejected.as_mut(), other.as_mut()] {
+                        assert!(matches!(
+                            futures::poll!(pending),
+                            std::task::Poll::Ready(Ok(response)) if response.dismissed
+                        ));
+                    }
+                } else {
+                    drop(rejected);
+                    assert!(futures::poll!(other.as_mut()).is_pending());
+                    assert!(ask.channel_ui_request_is_pending(&other_id));
+                }
+                let mut cancelled = HashSet::new();
+                {
+                    let mut state = controls.ask_state.lock().expect("bridge state");
+                    state.prune(&ask, |id| {
+                        assert!(cancelled.insert(id.to_string()));
+                        true
+                    });
+                    let expected = if abort {
+                        HashSet::from([rejected_id, other_id.clone()])
+                    } else {
+                        HashSet::from([rejected_id])
+                    };
+                    assert_eq!(cancelled, expected);
+                    state.prune(&ask, |_| panic!("cancellation is emitted exactly once"));
+                    assert_eq!(state.forwarded.contains(&other_id), !abort);
+                }
+                if !abort {
+                    assert!(controls.route_response(&json!({
+                        "id": "other-answer",
+                        "type": "ask_response",
+                        "requestId": other_id,
+                        "dismissed": true,
+                    })));
+                    let response = parse_response(&out_rx.try_recv().expect("other reply"));
+                    assert_ok(&response, "ask_response");
+                    assert_eq!(response["data"]["resolved"], true);
+                    assert!(matches!(
+                        futures::poll!(other.as_mut()),
+                        std::task::Poll::Ready(Ok(response)) if response.dismissed
+                    ));
+                }
+                assert!(
+                    controls
+                        .ask_state
+                        .lock()
+                        .expect("bridge state")
+                        .forwarded
+                        .is_empty()
+                );
+                assert_eq!(ask.close_channel_ui(), 0);
+            }
+        });
+    }
+
     #[test]
     fn ask_cancellation_tracking_preserves_other_cards_and_retries_backpressure() {
         let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
@@ -34073,13 +34341,14 @@ export default function init(pi) {
             .forwarded
             .extend(["cancelled", "answered", "live"].map(str::to_string));
         for id in ["cancelled", "answered"] {
-            ask.respond_ui(
+            let _ = ask.respond_ui(
                 id,
                 crate::ask::AskResponse {
                     answers: Vec::new(),
                     dismissed: true,
                 },
-            );
+            )
+            .expect("dismissal is valid");
         }
         // The normal ask_response path removes its ID while holding this
         // same state lock; only an abandoned wait emits cancellation.
@@ -34154,11 +34423,38 @@ export default function init(pi) {
         }))
         .expect("dismissed");
         assert!(response.dismissed);
+        let (_, response) = rpc_parse_ask_response(&json!({
+            "requestId": "ask-3",
+            "dismissed": true,
+            "answers": [],
+        }))
+        .expect("explicit empty dismissal answers");
+        assert!(response.dismissed);
 
         for (label, bad) in [
             ("missing id", json!({"answers": []})),
             ("missing answers", json!({"requestId": "x"})),
             ("empty answers", json!({"requestId": "x", "answers": []})),
+            (
+                "nonboolean dismissal",
+                json!({
+                    "requestId": "x",
+                    "dismissed": "false",
+                    "answers": [{"questionId": "q1", "selected": ["A"]}],
+                }),
+            ),
+            (
+                "dismissal with answers",
+                json!({
+                    "requestId": "x",
+                    "dismissed": true,
+                    "answers": [{"questionId": "q1", "selected": ["A"]}],
+                }),
+            ),
+            (
+                "dismissal with malformed answers",
+                json!({"requestId": "x", "dismissed": true, "answers": null}),
+            ),
             (
                 "malformed answer",
                 json!({"requestId": "x", "answers": [{"selected": "not-a-list"}]}),

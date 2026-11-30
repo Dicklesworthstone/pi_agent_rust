@@ -768,10 +768,14 @@ fn owner_cancellation_releases_the_exact_prompt_or_reply_review() {
                     .unwrap()
                     .unwrap();
                     if review {
-                        assert!(picker.respond_ui(
-                            &request.id,
-                            answer(&request.request, "Generate this reply")
-                        ));
+                        assert!(
+                            picker
+                                .respond_ui(
+                                    &request.id,
+                                    answer(&request.request, "Generate this reply")
+                                )
+                                .unwrap()
+                        );
                         request = asupersync::time::timeout(
                             asupersync::time::wall_now(),
                             Duration::from_secs(7),
@@ -795,13 +799,17 @@ fn owner_cancellation_releases_the_exact_prompt_or_reply_review() {
                 assert!(result.is_err());
                 let id = McpManager::lock(&cancelled_id).clone().unwrap();
                 assert!(!picker.channel_ui_request_is_pending(&id));
-                assert!(!picker.respond_ui(
-                    &id,
-                    AskResponse {
-                        answers: Vec::new(),
-                        dismissed: true
-                    }
-                ));
+                assert!(
+                    !picker
+                        .respond_ui(
+                            &id,
+                            AskResponse {
+                                answers: Vec::new(),
+                                dismissed: true
+                            }
+                        )
+                        .unwrap()
+                );
                 assert_eq!(picker.close_channel_ui(), 0);
             }));
             assert_eq!(McpManager::lock(&host.requests).len(), usize::from(review));

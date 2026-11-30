@@ -3393,12 +3393,13 @@ After approving access in the browser, press Enter in Pi to complete login."
                     selected,
                     other,
                 });
-                card.question_index += 1;
-                card.selected = 0;
-                card.checked.clear();
-                if card.question_index < card.request.request.questions.len() {
+                let next = card.question_index + 1;
+                if next < card.request.request.questions.len() {
                     // The previous answer belongs to the resolved question,
                     // never to the successor editor state.
+                    card.question_index = next;
+                    card.selected = 0;
+                    card.checked.clear();
                     self.input.reset();
                     self.input.focus();
                     self.active_ask_ui = Some(card);
@@ -3460,11 +3461,26 @@ After approving access in the browser, press Enter in Pi to complete login."
         let delivered = self
             .ask_tool
             .as_ref()
-            .is_some_and(|tool| tool.respond_ui(&card.request.id, response));
-        if !delivered {
-            self.status_message = Some("Ask request expired before the answer".to_string());
-        } else if dismissed {
-            self.status_message = Some("Question dismissed".to_string());
+            .map_or(Ok(false), |tool| tool.respond_ui(&card.request.id, response));
+        match delivered {
+            Ok(false) => {
+                self.status_message = Some("Ask request expired before the answer".to_string());
+            }
+            Ok(true) if dismissed => {
+                self.status_message = Some("Question dismissed".to_string());
+            }
+            Ok(true) => {}
+            Err(error) => {
+                // Invalid replies leave the waiter alive. Keep its editor
+                // reachable so the user can correct the current answer.
+                self.status_message = Some(error.to_string());
+                let mut retry = card.clone();
+                if !dismissed {
+                    retry.answers.truncate(retry.question_index);
+                }
+                self.active_ask_ui = Some(retry);
+                return;
+            }
         }
         self.complete_input_card_transition(InputCardKind::Ask);
     }

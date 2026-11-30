@@ -5277,8 +5277,6 @@ impl PiFtuiModel {
                     || format!("  → {}", selected.join(", ")),
                     |text| format!("  → {text}"),
                 );
-                let echo = sanitize(&echo).into_owned();
-                self.push_entry(EntryRole::Ask, echo);
                 let question_id = question.id.clone().unwrap_or_else(|| index.to_string());
                 ask.answers.push(AskAnswer {
                     question_id,
@@ -5286,6 +5284,27 @@ impl PiFtuiModel {
                     other,
                 });
                 let next = index + 1;
+                if next == ask.request.request.questions.len()
+                    && let Err(error) = crate::ask::validate_response(
+                        &ask.request.request,
+                        &AskResponse {
+                            answers: ask.answers.clone(),
+                            dismissed: false,
+                        },
+                    )
+                {
+                    // The asynchronous reply pump must never be left with
+                    // an invalid answer after this card releases its editor.
+                    let _ = ask.answers.pop();
+                    self.active_ask = Some(ask);
+                    self.input.set_text(&raw);
+                    let text = format!("  ! {}", sanitize(&error.to_string()));
+                    self.push_entry(EntryRole::Ask, text);
+                    self.scroll_from_tail = 0;
+                    return;
+                }
+                let echo = sanitize(&echo).into_owned();
+                self.push_entry(EntryRole::Ask, echo);
                 if next < ask.request.request.questions.len() {
                     self.push_ask_card(&ask.request, next);
                     ask.question_index = next;
@@ -10979,8 +10998,14 @@ fn poll_ask_reply(current_ask: &CurrentAsk, ask_reply_rx: &Receiver<AskUiReply>)
             let guard = current_ask
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ask) = guard.as_ref() {
-                let _ = ask.respond_ui(&reply.request_id, reply.response);
+            if let Some(ask) = guard.as_ref()
+                && let Err(error) = ask.respond_ui(&reply.request_id, reply.response)
+            {
+                tracing::warn!(
+                    request_id = %reply.request_id,
+                    %error,
+                    "local Ask response rejected after UI validation"
+                );
             }
             AskReplyPoll::Resolved
         }
@@ -19248,7 +19273,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 9));
         assert!(sim.model().active_ask.is_none());
         assert_eq!(sim.model().input.text(), "original\ndraft");
@@ -22655,7 +22681,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
             "successor",
             questions.clone(),
@@ -22680,7 +22707,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert!(sim.model().active_ask.is_none());
         assert_eq!(sim.model().input.text(), "original draft");
@@ -22733,6 +22761,97 @@ mod tests {
             vec!["hammer".to_string(), "saw".to_string()]
         );
         assert!(sim.model().active_ask.is_none(), "ask not cleared");
+    }
+
+    #[test]
+    fn ask_duplicate_typed_selections_roundtrip_as_unique_options() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (ui_tx, mut ui_rx) = asupersync::channel::mpsc::channel(1);
+        tool.install_channel_ui(ui_tx);
+        let current = Arc::new(Mutex::new(Some(tool.clone())));
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_current_ask(Arc::clone(&current))
+            .with_ask_reply_channel(reply_tx);
+        model.input.set_text("saved draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let mut pending = Box::pin(tool.prompt_installed(crate::ask::AskRequest {
+            questions: vec![question("Which choices?", &["A", "B", "C"], true)],
+        }));
+        let request = runtime.block_on(async {
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            ui_rx.try_recv().expect("real Ask reaches the UI")
+        });
+        let request_id = request.id.clone();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(request)));
+        type_str(&mut sim, "1,2,1");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+
+        assert!(sim.model().active_ask.is_none());
+        assert!(matches!(
+            poll_ask_reply(&current, &reply_rx),
+            AskReplyPoll::Resolved
+        ));
+        assert!(!tool.channel_ui_request_is_pending(&request_id));
+        let response = runtime.block_on(pending).expect("valid answer delivered");
+        assert!(!response.dismissed);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].question_id, "0");
+        assert_eq!(response.answers[0].selected, vec!["A", "B"]);
+        assert!(response.answers[0].other.is_none());
+        assert_eq!(sim.model().input.text(), "saved draft");
+        assert!(reply_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ask_empty_remapped_submit_keeps_the_question_reachable() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_ask_reply_channel(reply_tx)
+            .with_keybindings(keybindings_from_json(r#"{"submit": ["f6"]}"#));
+        model.input.set_text("saved draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "empty-submit",
+            vec![question("Which option?", &["A", "B"], false)],
+        ))));
+
+        for blank in ["", "   ", "\n\t"] {
+            sim.model_mut().input.set_text(blank);
+            sim.inject_event(key(KeyCode::F(6), Modifiers::empty()));
+            let card = sim
+                .model()
+                .active_ask
+                .as_ref()
+                .expect("question remains active");
+            assert_eq!(card.request.id, "empty-submit");
+            assert_eq!(card.question_index, 0);
+            assert!(card.answers.is_empty());
+            assert!(reply_rx.try_recv().is_err(), "blank is not an Other answer");
+            assert_eq!(
+                sim.model().card_draft_snapshot.as_deref(),
+                Some("saved draft")
+            );
+        }
+
+        type_str(&mut sim, "2");
+        sim.inject_event(key(KeyCode::F(6), Modifiers::empty()));
+        let reply = reply_rx
+            .try_recv()
+            .expect("corrected answer submits normally");
+        assert!(!reply.response.dismissed);
+        assert_eq!(reply.response.answers[0].selected, vec!["B"]);
+        assert!(reply.response.answers[0].other.is_none());
+        assert!(sim.model().active_ask.is_none());
+        assert_eq!(sim.model().input.text(), "saved draft");
+        assert!(sim.model().card_draft_snapshot.is_none());
     }
 
     #[test]
@@ -24965,7 +25084,8 @@ mod tests {
                     answers: Vec::new(),
                     dismissed: true,
                 },
-            );
+            )
+            .expect("dismissal is valid");
             liveness[0].store(false, std::sync::atomic::Ordering::Release);
             liveness[1].store(false, std::sync::atomic::Ordering::Release);
 
@@ -25035,7 +25155,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let reply = ext_rx
             .try_recv()
@@ -29435,7 +29556,8 @@ mod tests {
                     answers: Vec::new(),
                     dismissed: true,
                 },
-            );
+            )
+            .expect("dismissal is valid");
             sim.inject_event(event);
             assert!(sim.model().active_ask.is_none());
             assert_eq!(sim.model().input.text(), "returned prompt\n\nsaved draft");

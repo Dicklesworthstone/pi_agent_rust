@@ -151,6 +151,16 @@ pub fn validate_request(request: AskRequest) -> Result<AskRequest> {
                 "question {index} has an option with a blank label"
             )));
         }
+        let mut labels = std::collections::HashSet::new();
+        if question
+            .options
+            .iter()
+            .any(|option| !labels.insert(&option.label))
+        {
+            return Err(Error::validation(format!(
+                "question {index} reuses an option label; labels must be unique"
+            )));
+        }
         if let Some(recommended) = question.recommended
             && recommended >= question.options.len()
         {
@@ -172,6 +182,73 @@ pub fn validate_request(request: AskRequest) -> Result<AskRequest> {
 #[must_use]
 pub fn effective_question_id(question: &AskQuestion, index: usize) -> String {
     question.id.clone().unwrap_or_else(|| index.to_string())
+}
+
+/// Validate a host response against the question identities and choices it saw.
+/// Answer order is immaterial, but every question must have exactly one answer.
+/// A dismissal is terminal for the whole request and carries no partial answers.
+pub fn validate_response(request: &AskRequest, response: &AskResponse) -> Result<()> {
+    if response.dismissed {
+        return if response.answers.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::validation(
+                "a dismissed ask response must not include answers",
+            ))
+        };
+    }
+    if response.answers.len() != request.questions.len() {
+        return Err(Error::validation(
+            "an ask response must answer every question exactly once",
+        ));
+    }
+    for (index, question) in request.questions.iter().enumerate() {
+        let id = effective_question_id(question, index);
+        let mut matching = response
+            .answers
+            .iter()
+            .filter(|answer| answer.question_id == id);
+        let Some(answer) = matching.next() else {
+            return Err(Error::validation(format!(
+                "ask response is missing an answer for question {index}"
+            )));
+        };
+        if matching.next().is_some() {
+            return Err(Error::validation(format!(
+                "ask response repeats the answer for question {index}"
+            )));
+        }
+        if let Some(other) = &answer.other {
+            if !answer.selected.is_empty() || other.trim().is_empty() {
+                return Err(Error::validation(format!(
+                    "question {index}: Other must be nonblank and cannot accompany selected options"
+                )));
+            }
+            continue;
+        }
+        if answer.selected.is_empty()
+            || (!question.multi && answer.selected.len() != 1)
+            || answer.selected.len() > question.options.len()
+        {
+            return Err(Error::validation(format!(
+                "question {index}: select the permitted number of options or provide Other text"
+            )));
+        }
+        let mut selected = std::collections::HashSet::new();
+        for label in &answer.selected {
+            if !question.options.iter().any(|option| option.label == *label) {
+                return Err(Error::validation(format!(
+                    "question {index}: selected option is not in the request"
+                )));
+            }
+            if !selected.insert(label) {
+                return Err(Error::validation(format!(
+                    "question {index}: selected options must be unique"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a validated request under a non-interactive policy.
@@ -274,6 +351,9 @@ pub fn parse_question_reply(
     input: &str,
 ) -> std::result::Result<QuestionReply, String> {
     let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("select an option or enter a nonblank Other answer".to_string());
+    }
     if trimmed.eq_ignore_ascii_case("cancel") {
         return Ok(QuestionReply::Cancel);
     }
@@ -298,8 +378,12 @@ pub fn parse_question_reply(
         let tokens: Vec<&str> = trimmed.split(',').map(str::trim).collect();
         let resolved: Vec<Option<String>> = tokens.iter().map(|token| resolve(token)).collect();
         if resolved.iter().all(Option::is_some) {
-            let mut selected: Vec<String> = resolved.into_iter().flatten().collect();
-            selected.dedup();
+            let mut selected = Vec::new();
+            for label in resolved.into_iter().flatten() {
+                if !selected.contains(&label) {
+                    selected.push(label);
+                }
+            }
             return Ok(QuestionReply::Selected(selected));
         }
         if resolved.iter().any(Option::is_some) {
@@ -352,11 +436,12 @@ pub fn format_question_card(question: &AskQuestion, index: usize, total: usize) 
     out
 }
 
-type PendingAskReplies = Arc<
-    std::sync::Mutex<
-        std::collections::HashMap<String, asupersync::channel::oneshot::Sender<AskResponse>>,
-    >,
->;
+struct PendingAskReply {
+    request: AskRequest,
+    sender: asupersync::channel::oneshot::Sender<AskResponse>,
+}
+
+type PendingAskReplies = Arc<std::sync::Mutex<std::collections::HashMap<String, PendingAskReply>>>;
 
 struct PendingAskReplyLease {
     pending: PendingAskReplies,
@@ -463,6 +548,10 @@ impl AskTool {
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let (reply_tx, reply_rx) = asupersync::channel::oneshot::channel();
+                let pending_reply = PendingAskReply {
+                    request: request.clone(),
+                    sender: reply_tx,
+                };
                 let ui_request = AskUiRequest {
                     id: id.clone(),
                     request,
@@ -474,7 +563,7 @@ impl AskTool {
                     if !channel_ui_open.load(std::sync::atomic::Ordering::Acquire) {
                         return Err(Error::tool("ask", "picker surface closed"));
                     }
-                    pending.insert(id.clone(), reply_tx);
+                    pending.insert(id.clone(), pending_reply);
                 }
                 // Cancellation can drop this future without entering any of
                 // the result branches below. Keep removal tied to ownership
@@ -520,14 +609,26 @@ impl AskTool {
     }
 
     /// Deliver the host's answer for a pending picker request.
-    pub fn respond_ui(&self, id: &str, response: AskResponse) -> bool {
+    /// Invalid answers leave the request pending so the host can correct them.
+    /// `Ok(false)` means the request or its receiver has already ended.
+    pub fn respond_ui(&self, id: &str, response: AskResponse) -> Result<bool> {
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let sender = self
-            .pending_ui
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-        sender.is_some_and(|sender| sender.send(cx.cx(), response).is_ok())
+        let sender = {
+            let mut pending = self
+                .pending_ui
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(reply) = pending.get(id) else {
+                return Ok(false);
+            };
+            if reply.sender.is_closed() {
+                pending.remove(id);
+                return Ok(false);
+            }
+            validate_response(&reply.request, &response)?;
+            pending.remove(id).map(|reply| reply.sender)
+        };
+        Ok(sender.is_some_and(|sender| sender.send(cx.cx(), response).is_ok()))
     }
 
     /// Forward one queued picker request only while its reply surface remains
@@ -558,7 +659,7 @@ impl AskTool {
             if emit() {
                 return true;
             }
-            pending.remove(id)
+            pending.remove(id).map(|reply| reply.sender)
         };
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         if let Some(sender) = failed_sender {
@@ -589,8 +690,9 @@ impl AskTool {
     /// Test-only: mark `id` pending exactly as the installed channel handler
     /// does before it emits an `AskUiRequest`, so cards that tests inject
     /// directly pass the pending-id guard in the interactive hosts. The reply
-    /// receiver is dropped on purpose: answering such a card reports expiry,
-    /// which is what the direct-injection tests assert.
+    /// receiver is dropped on purpose: dismissing such a card reports expiry,
+    /// which is what the direct-injection tests assert. Answer delivery tests
+    /// must use a real channel request with its actual question constraints.
     #[cfg(test)]
     pub(crate) fn register_channel_ui_request_for_tests(&self, id: &str) {
         let (reply_tx, _reply_rx) = asupersync::channel::oneshot::channel();
@@ -599,7 +701,15 @@ impl AskTool {
         self.pending_ui
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.to_string(), reply_tx);
+            .insert(
+                id.to_string(),
+                PendingAskReply {
+                    request: AskRequest {
+                        questions: Vec::new(),
+                    },
+                    sender: reply_tx,
+                },
+            );
     }
 
     /// Close the installed channel UI and dismiss every outstanding card.
@@ -622,8 +732,8 @@ impl AskTool {
         };
         let count = pending.len();
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        for (_, sender) in pending {
-            let _ = sender.send(
+        for (_, reply) in pending {
+            let _ = reply.sender.send(
                 cx.cx(),
                 AskResponse {
                     answers: Vec::new(),
@@ -650,13 +760,16 @@ impl AskTool {
     /// (print/JSON mode, headless SDK embedders) it errors, which approval
     /// callers map to a deny.
     pub async fn prompt_installed(&self, request: AskRequest) -> Result<AskResponse> {
+        let request = validate_request(request)?;
         let Some(handler) = self.handler() else {
             return Err(Error::tool(
                 "ask",
                 "no interactive picker surface is installed in this session",
             ));
         };
-        handler(request).await
+        let response = handler(request.clone()).await?;
+        validate_response(&request, &response)?;
+        Ok(response)
     }
 }
 
@@ -862,6 +975,7 @@ impl crate::tools::Tool for AskTool {
 
         let (response, auto) = if let Some(handler) = self.handler() {
             let response = handler(request.clone()).await?;
+            validate_response(&request, &response)?;
             if response.dismissed {
                 return Err(Error::tool("ask", "user dismissed the question"));
             }
@@ -951,6 +1065,11 @@ mod tests {
                     "options": [{"label": "A"}, {"label": " "}]}]}),
             ),
             (
+                "duplicate option labels",
+                serde_json::json!({"questions": [{"question": "Q?",
+                    "options": [{"label": "A"}, {"label": "A"}]}]}),
+            ),
+            (
                 "duplicate ids",
                 serde_json::json!({"questions": [
                     {"id": "x", "question": "Q1?", "options": [{"label": "A"}, {"label": "B"}]},
@@ -964,6 +1083,219 @@ mod tests {
                 "must reject: {label}"
             );
         }
+    }
+
+    fn response_contract_request() -> AskRequest {
+        validate_request(question(serde_json::json!({
+            "questions": [
+                {"id": "single", "question": "Pick one?",
+                 "options": [{"label": "A"}, {"label": "B"}]},
+                {"id": "multi", "question": "Pick several?", "multi": true,
+                 "options": [{"label": "X"}, {"label": "Y"}, {"label": "Z"}]},
+                {"question": "Another approach?",
+                 "options": [{"label": "Yes"}, {"label": "No"}]}
+            ]
+        })))
+        .expect("valid contract request")
+    }
+
+    fn response_contract_answer() -> AskResponse {
+        AskResponse {
+            answers: vec![
+                AskAnswer {
+                    question_id: "single".to_string(),
+                    selected: vec!["B".to_string()],
+                    other: None,
+                },
+                AskAnswer {
+                    question_id: "multi".to_string(),
+                    selected: vec!["Z".to_string(), "X".to_string()],
+                    other: None,
+                },
+                AskAnswer {
+                    question_id: "2".to_string(),
+                    selected: Vec::new(),
+                    // MCP form values use JSON quotes for an empty string.
+                    other: Some("\"\"".to_string()),
+                },
+            ],
+            dismissed: false,
+        }
+    }
+
+    fn invalid_contract_answers() -> Vec<(&'static str, AskResponse)> {
+        [
+            "missing answer",
+            "extra answer",
+            "unknown question",
+            "duplicate question",
+            "unknown label",
+            "empty selection",
+            "single multiplicity",
+            "repeated selection",
+            "selection and Other",
+            "blank Other",
+            "dismissal with answers",
+        ]
+        .into_iter()
+        .map(|case| {
+            let mut response = response_contract_answer();
+            match case {
+                "missing answer" => {
+                    let _ = response.answers.pop();
+                }
+                "extra answer" => response.answers.push(response.answers[0].clone()),
+                "unknown question" => response.answers[0].question_id = "foreign".to_string(),
+                "duplicate question" => response.answers[1].question_id = "single".to_string(),
+                "unknown label" => response.answers[0].selected = vec!["invented".to_string()],
+                "empty selection" => response.answers[0].selected.clear(),
+                "single multiplicity" => {
+                    response.answers[0].selected = vec!["A".to_string(), "B".to_string()];
+                }
+                "repeated selection" => {
+                    response.answers[1].selected =
+                        vec!["X".to_string(), "Y".to_string(), "X".to_string()];
+                }
+                "selection and Other" => response.answers[0].other = Some("custom".to_string()),
+                "blank Other" => response.answers[2].other = Some(" \n\t".to_string()),
+                "dismissal with answers" => response.dismissed = true,
+                _ => unreachable!("fixed response cases"),
+            }
+            (case, response)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn response_validation_preserves_identity_order_independence_and_other() {
+        let request = response_contract_request();
+        let mut response = response_contract_answer();
+        response.answers.reverse();
+        assert!(validate_response(&request, &response).is_ok());
+        response.answers[0].other = Some("Yes".to_string());
+        assert!(
+            validate_response(&request, &response).is_ok(),
+            "Other remains distinct even if it spells an option label"
+        );
+        assert!(
+            validate_response(
+                &request,
+                &AskResponse {
+                    answers: Vec::new(),
+                    dismissed: true,
+                },
+            )
+            .is_ok()
+        );
+        for (case, invalid) in invalid_contract_answers() {
+            assert!(validate_response(&request, &invalid).is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn invalid_channel_answers_keep_the_original_waiter_available_for_correction() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let (tx, mut rx) = asupersync::channel::mpsc::channel(1);
+            tool.install_channel_ui(tx);
+            let mut call = Box::pin(tool.prompt_installed(response_contract_request()));
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            let request = rx.try_recv().expect("pending question batch");
+
+            for (case, response) in invalid_contract_answers() {
+                assert!(tool.respond_ui(&request.id, response).is_err(), "{case}");
+                assert!(tool.channel_ui_request_is_pending(&request.id), "{case}");
+                assert!(futures::poll!(call.as_mut()).is_pending(), "{case}");
+            }
+
+            let mut response = response_contract_answer();
+            response.answers.reverse();
+            assert!(
+                tool.respond_ui(&request.id, response.clone())
+                    .expect("corrected complete answer")
+            );
+            let received = call.await.expect("original caller receives correction");
+            assert_eq!(
+                serde_json::to_value(received).unwrap(),
+                serde_json::to_value(&response).unwrap()
+            );
+            assert!(!tool.respond_ui(&request.id, response).expect("stale reply"));
+            assert_eq!(tool.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn custom_handlers_cannot_publish_invalid_answers_through_either_entrypoint() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let request = response_contract_request();
+            for (case, response) in invalid_contract_answers() {
+                tool.set_handler(Arc::new(move |_request| {
+                    let response = response.clone();
+                    Box::pin(async move { Ok(response) })
+                }));
+                assert!(
+                    tool.prompt_installed(request.clone()).await.is_err(),
+                    "{case}"
+                );
+                assert!(
+                    tool.execute(
+                        "invalid-host-reply",
+                        serde_json::to_value(&request).unwrap(),
+                        None,
+                    )
+                    .await
+                    .is_err(),
+                    "{case}"
+                );
+            }
+
+            tool.set_handler(Arc::new(|_request| {
+                Box::pin(async { Ok(response_contract_answer()) })
+            }));
+            assert!(tool.prompt_installed(request.clone()).await.is_ok());
+            let output = tool
+                .execute(
+                    "valid-host-reply",
+                    serde_json::to_value(request).unwrap(),
+                    None,
+                )
+                .await
+                .expect("complete valid custom reply");
+            assert!(!output.is_error);
+        });
+    }
+
+    #[test]
+    fn installed_prompt_rejects_invalid_requests_before_invoking_the_host() {
+        asupersync::test_utils::run_test(|| async {
+            let tool = AskTool::new(AskPolicy::Error);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&calls);
+            tool.set_handler(Arc::new(move |_request| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(response_contract_answer()) })
+            }));
+            let request = question(serde_json::json!({
+                "questions": [{"question": "Ambiguous labels?",
+                    "options": [{"label": "Same"}, {"label": "Same"}]}]
+            }));
+            assert!(tool.prompt_installed(request).await.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn expired_receiver_is_retired_before_response_validation() {
+        let tool = AskTool::new(AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("expired");
+        assert!(
+            !tool
+                .respond_ui("expired", response_contract_answer())
+                .expect("receiver closure is expiry, not a validation failure")
+        );
+        assert!(!tool.channel_ui_request_is_pending("expired"));
+        assert_eq!(tool.close_channel_ui(), 0);
     }
 
     /// Policy resolution: recommended picks the marked option (or the first
@@ -1216,17 +1548,20 @@ mod tests {
                         "later approval must also wait",
                     );
                     assert!(completed.lock().unwrap().is_empty());
-                    assert!(ask.respond_ui(
-                        &first.id,
-                        AskResponse {
-                            answers: vec![AskAnswer {
-                                question_id: "first-question".into(),
-                                selected: vec!["Full redesign".into()],
-                                other: None,
-                            }],
-                            dismissed: false,
-                        },
-                    ));
+                    assert!(
+                        ask.respond_ui(
+                            &first.id,
+                            AskResponse {
+                                answers: vec![AskAnswer {
+                                    question_id: "first-question".into(),
+                                    selected: vec!["Full redesign".into()],
+                                    other: None,
+                                }],
+                                dismissed: false,
+                            },
+                        )
+                        .expect("valid first answer")
+                    );
 
                     assert!(futures::poll!(turn.as_mut()).is_pending());
                     let second = cards
@@ -1239,19 +1574,22 @@ mod tests {
                     assert!(cards.try_recv().is_err());
                     assert_eq!(completed.lock().unwrap().len(), 1);
                     assert_eq!(completed.lock().unwrap()[0].0, "first-question");
-                    assert!(ask.respond_ui(
-                        &second.id,
-                        AskResponse {
-                            answers: vec![AskAnswer {
-                                question_id: "second-question".into(),
-                                selected: Vec::new(),
-                                other: Some(
-                                    "Preserve the public API while changing the internals".into(),
-                                ),
-                            }],
-                            dismissed: false,
-                        },
-                    ));
+                    assert!(
+                        ask.respond_ui(
+                            &second.id,
+                            AskResponse {
+                                answers: vec![AskAnswer {
+                                    question_id: "second-question".into(),
+                                    selected: Vec::new(),
+                                    other: Some(
+                                        "Preserve the public API while changing the internals".into(),
+                                    ),
+                                }],
+                                dismissed: false,
+                            },
+                        )
+                        .expect("valid second answer")
+                    );
                     assert_eq!(
                         turn.await.expect("clarification turn").stop_reason,
                         StopReason::Stop,
@@ -1395,17 +1733,20 @@ mod tests {
                     Err(error) => panic!("unexpected cancellation failure: {error}"),
                 }
                 assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
-                assert!(!ask.respond_ui(
-                    &card.id,
-                    AskResponse {
-                        answers: vec![AskAnswer {
-                            question_id: "cancelled".into(),
-                            selected: vec!["Full redesign".into()],
-                            other: None,
-                        }],
-                        dismissed: false,
-                    },
-                ));
+                assert!(
+                    !ask.respond_ui(
+                        &card.id,
+                        AskResponse {
+                            answers: vec![AskAnswer {
+                                question_id: "cancelled".into(),
+                                selected: vec!["Full redesign".into()],
+                                other: None,
+                            }],
+                            dismissed: false,
+                        },
+                    )
+                    .expect("expired request")
+                );
                 assert_eq!(ask.close_channel_ui(), 0);
                 assert_eq!(agent.plan_state().mode(), crate::plan::PlanMode::Planning);
             }
@@ -1538,7 +1879,10 @@ mod tests {
                         dismissed: false,
                     },
                 );
-                assert!(answered, "pending reply slot must exist");
+                assert!(
+                    answered.expect("valid answer"),
+                    "pending reply slot must exist"
+                );
             };
             let execute = tool.execute(
                 "ask-rt",
@@ -1559,13 +1903,17 @@ mod tests {
             assert!(text.text.contains("A: B"));
 
             // Unknown id → no pending slot.
-            assert!(!tool.respond_ui(
-                "missing",
-                AskResponse {
-                    answers: Vec::new(),
-                    dismissed: true
-                }
-            ));
+            assert!(
+                !tool
+                    .respond_ui(
+                        "missing",
+                        AskResponse {
+                            answers: Vec::new(),
+                            dismissed: true,
+                        },
+                    )
+                    .expect("unknown request")
+            );
         });
     }
 
@@ -1649,17 +1997,20 @@ mod tests {
                     request.request.questions[0].id.as_deref(),
                     Some(question_id.as_str())
                 );
-                assert!(tool.respond_ui(
-                    &request.id,
-                    AskResponse {
-                        answers: vec![AskAnswer {
-                            question_id: question_id.clone(),
-                            selected: vec!["B".to_string()],
-                            other: None,
-                        }],
-                        dismissed: false,
-                    },
-                ));
+                assert!(
+                    tool.respond_ui(
+                        &request.id,
+                        AskResponse {
+                            answers: vec![AskAnswer {
+                                question_id: question_id.clone(),
+                                selected: vec!["B".to_string()],
+                                other: None,
+                            }],
+                            dismissed: false,
+                        },
+                    )
+                    .expect("valid answer")
+                );
                 let response = calls[index]
                     .as_mut()
                     .await
@@ -1752,13 +2103,16 @@ mod tests {
                 rx.try_recv().is_err(),
                 "cancelled request must not appear later"
             );
-            assert!(tool.respond_ui(
-                &live.id,
-                AskResponse {
-                    answers: Vec::new(),
-                    dismissed: true,
-                },
-            ));
+            assert!(
+                tool.respond_ui(
+                    &live.id,
+                    AskResponse {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    },
+                )
+                .expect("valid dismissal")
+            );
             assert!(next.await.expect("next caller resolves").dismissed);
             assert_eq!(tool.close_channel_ui(), 0);
         });
@@ -1920,6 +2274,19 @@ mod tests {
                 "Gamma".to_string()
             ]))
         );
+        for input in ["1, 2, 1", "Alpha, Beta, alpha"] {
+            assert_eq!(
+                parse_question_reply(&multi, input),
+                Ok(QuestionReply::Selected(vec![
+                    "Alpha".to_string(),
+                    "Beta".to_string(),
+                ]))
+            );
+        }
+        for input in ["", " \n\t"] {
+            assert!(parse_question_reply(&single, input).is_err());
+            assert!(parse_question_reply(&multi, input).is_err());
+        }
         assert!(parse_question_reply(&multi, "1, nonsense").is_err());
     }
 
