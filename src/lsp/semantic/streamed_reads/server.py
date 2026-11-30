@@ -13,6 +13,7 @@ root = pathlib.Path(root_arg)
 frames_path = root / "streamed-read-frames.jsonl"
 calls = {}
 old_tokens = {}
+documents = {}
 
 
 def send(value):
@@ -79,20 +80,55 @@ while True:
             send({"jsonrpc": "2.0", "method": "experimental/serverStatus",
                   "params": {"quiescent": True}})
         continue
+    if method == "textDocument/didOpen":
+        document = params["textDocument"]
+        documents[document["uri"]] = document["text"]
+        continue
+    if method == "textDocument/didChange":
+        # This peer negotiates full synchronization. Never read changed files
+        # itself: cross-file results below must depend on actual wire updates.
+        documents[params["textDocument"]["uri"]] = params["contentChanges"][0]["text"]
+        continue
+    if method == "textDocument/didClose":
+        documents.pop(params["textDocument"]["uri"], None)
+        continue
     if "id" not in message:
         continue
     if method == "initialize":
-        reply(message, {"capabilities": {
+        capabilities = {
             "textDocumentSync": 1, "positionEncoding": "utf-16",
             "workspaceSymbolProvider": {"resolveProvider": True},
             "referencesProvider": True, "definitionProvider": True,
             "typeDefinitionProvider": True, "implementationProvider": True,
             "hoverProvider": True,
-        }})
+        }
+        if mode == "peer-sync":
+            capabilities["completionProvider"] = {"resolveProvider": False}
+        reply(message, {"capabilities": capabilities})
         continue
     if method == "shutdown":
         reply(message, None)
         continue
+    if mode == "peer-sync":
+        dependency_uri = (root.resolve() / "dependency.pistream").as_uri()
+        dependency = documents.get(dependency_uri, "not-open").strip()
+        if method == "textDocument/hover":
+            reply(message, {"contents": {"kind": "plaintext", "value": dependency}})
+            continue
+        if method == "textDocument/completion":
+            reply(message, [{"label": dependency, "textEdit": {
+                "range": span(3, 3), "newText": dependency,
+            }}])
+            continue
+        if method in ("textDocument/definition", "textDocument/references",
+                      "textDocument/typeDefinition", "textDocument/implementation"):
+            reply(message, [{"uri": "untitled:" + dependency, "range": span(0, 1)}])
+            continue
+        if method == "workspace/symbol":
+            reply(message, [{"name": dependency, "kind": 12, "location": {
+                "uri": "untitled:" + dependency, "range": span(0, 1),
+            }}])
+            continue
     if method == "textDocument/hover":
         if "partialResultToken" in params:
             error(message, -32602, "hover must not negotiate array fragments")

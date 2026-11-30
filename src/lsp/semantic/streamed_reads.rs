@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::LspTool;
 use crate::config::Config;
 use crate::error::Result;
+use crate::lsp::client::try_path_to_uri;
 use crate::tools::{Tool, ToolOutput};
 
 const SERVER: &str = include_str!("streamed_reads/server.py");
@@ -290,5 +291,175 @@ fn streamed_results_do_not_bypass_the_source_drift_fence() {
         assert!(error.to_string().contains("LSP_SEMANTIC_STALE"), "{error}");
         assert!(peer.frames("workspaceSymbol/resolve").is_empty());
         peer.assert_reusable();
+    }
+}
+
+#[test]
+fn semantic_reads_and_completions_refresh_changed_peer_documents() {
+    for (action, field, location) in [
+        ("hover", "/hover", false),
+        ("completion", "/items/0/label", false),
+        ("definition", "/locations/0/uri", true),
+        ("references", "/locations/0/uri", true),
+        ("type_definition", "/locations/0/uri", true),
+        ("implementation", "/locations/0/uri", true),
+        ("symbols", "/symbols/0/name", false),
+    ] {
+        let Some(peer) = Peer::new("peer-sync") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        let before = payload(peer.run(action, &json!({})).unwrap());
+        assert_eq!(
+            before.pointer(field).and_then(Value::as_str),
+            Some(if location {
+                "untitled:old_name"
+            } else {
+                "old_name"
+            }),
+            "{action}"
+        );
+
+        // An ordinary edit/write/bash changes the disk, not the server's
+        // retained overlay. Query a DIFFERENT file without reopening the peer.
+        // Equal-length contents prevent file-size heuristics from passing.
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        for _ in 0..2 {
+            let after = payload(peer.run(action, &json!({})).unwrap());
+            assert_eq!(
+                after.pointer(field).and_then(Value::as_str),
+                Some(if location {
+                    "untitled:new_name"
+                } else {
+                    "new_name"
+                }),
+                "{action}"
+            );
+        }
+        let changes = peer.frames("textDocument/didChange");
+        assert_eq!(changes.len(), 1, "{action}: unchanged peers are not resent");
+        assert_eq!(
+            changes[0]["params"]["textDocument"]["uri"],
+            try_path_to_uri(&dependency.canonicalize().unwrap()).unwrap()
+        );
+        assert_eq!(
+            changes[0]["params"]["contentChanges"],
+            json!([{"text":"new_name\n"}])
+        );
+        assert_eq!(peer.frames("textDocument/didOpen").len(), 2);
+        assert!(peer.frames("textDocument/didClose").is_empty());
+        assert!(peer.frames("workspace/executeCommand").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(peer.root.path().join("anchor.pistream")).unwrap(),
+            "fn anchor() {}\n"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_retained_peer_cannot_silently_produce_stale_semantic_results() {
+    for (action, method, field) in [
+        ("hover", "textDocument/hover", "/hover"),
+        ("completion", "textDocument/completion", "/items/0/label"),
+    ] {
+        let Some(peer) = Peer::new("peer-sync") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        peer.run(action, &json!({})).unwrap();
+        let requests = peer.frames(method).len();
+
+        // The file is still regular, but no longer valid LSP source text.
+        // Swallowing refresh errors would ask the server using its old copy.
+        std::fs::write(&dependency, [0xff_u8]).unwrap();
+        assert!(peer.run(action, &json!({})).is_err(), "{action}");
+        assert_eq!(peer.frames(method).len(), requests);
+        assert!(peer.frames("textDocument/didChange").is_empty());
+
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        let recovered = payload(peer.run(action, &json!({})).unwrap());
+        assert_eq!(
+            recovered.pointer(field).and_then(Value::as_str),
+            Some("new_name")
+        );
+        assert_eq!(peer.frames(method).len(), requests + 1);
+        assert_eq!(peer.frames("textDocument/didChange").len(), 1);
+    }
+}
+
+#[test]
+fn semantic_reads_retire_moved_peer_overlays_without_reopening_them() {
+    for (action, field) in [("hover", "/hover"), ("completion", "/items/0/label")] {
+        let Some(peer) = Peer::new("peer-sync") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        peer.run(action, &json!({})).unwrap();
+        let uri = try_path_to_uri(&dependency.canonicalize().unwrap()).unwrap();
+        std::fs::rename(&dependency, peer.root.path().join("moved.pistream")).unwrap();
+
+        let result = payload(peer.run(action, &json!({})).unwrap());
+        assert_eq!(result.pointer(field).and_then(Value::as_str), Some("not-open"));
+        let closes = peer.frames("textDocument/didClose");
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0]["params"]["textDocument"]["uri"], uri);
+        assert_eq!(peer.frames("textDocument/didOpen").len(), 2);
+        assert!(peer.frames("textDocument/didChange").is_empty());
+    }
+}
+
+#[test]
+fn cancelled_semantic_reads_do_not_refresh_peers_or_send_requests() {
+    for (action, method, field) in [
+        ("hover", "textDocument/hover", "/hover"),
+        ("completion", "textDocument/completion", "/items/0/label"),
+    ] {
+        let Some(peer) = Peer::new("peer-sync") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        peer.run(action, &json!({})).unwrap();
+        let requests = peer.frames(method).len();
+        std::fs::write(&dependency, "new_name\n").unwrap();
+
+        let owner = crate::agent_cx::AgentCx::for_request();
+        owner.cancel_with(
+            asupersync::types::CancelKind::User,
+            Some("cancel semantic inspection"),
+        );
+        let error = peer
+            .runtime
+            .block_on(owner.with_current(peer.tool.execute(
+                "cancelled-semantic-read",
+                json!({
+                    "action":action,"file":"anchor.pistream",
+                    "position":{"line":0,"character":3},"timeout":5
+                }),
+                None,
+            )))
+            .unwrap_err();
+        assert!(error.to_string().contains("LSP_CANCELLED"), "{error}");
+        assert_eq!(peer.frames(method).len(), requests);
+        assert!(peer.frames("textDocument/didChange").is_empty());
+
+        // Cancellation does not lose the pending refresh or poison the lane.
+        let recovered = payload(peer.run(action, &json!({})).unwrap());
+        assert_eq!(
+            recovered.pointer(field).and_then(Value::as_str),
+            Some("new_name")
+        );
+        assert_eq!(peer.frames("textDocument/didChange").len(), 1);
     }
 }

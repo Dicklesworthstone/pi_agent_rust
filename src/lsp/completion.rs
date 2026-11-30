@@ -437,6 +437,15 @@ impl LspTool {
             Some(Value::Bool(resolve)) => *resolve,
             _ => return Err(malformed("completion resolveProvider must be boolean")),
         };
+        // Completions depend on other open documents as well as the anchor.
+        // Flush their external edits before retaining this listing's source
+        // evidence, within the same deadline. Selecting an existing handle
+        // deliberately does not refresh or replace its original snapshot.
+        entry
+            .client
+            .ensure_open_documents_synced(budget.remaining()?)
+            .await?;
+        budget.remaining()?;
         let synced = entry
             .client
             .synchronized_text(&uri)

@@ -192,6 +192,16 @@ impl Source {
                 "server selected an unadvertised position encoding",
             ));
         }
+        // Previously opened peers remain authoritative overlays in the
+        // server even when edit/write/bash changes their files on disk.
+        // Refresh that bounded working set before asking about this source;
+        // synchronizing only the anchor can return stale cross-file types,
+        // references and symbols. This shares the original request budget.
+        entry
+            .client
+            .ensure_open_documents_synced(budget.remaining()?)
+            .await?;
+        budget.remaining()?;
         let synchronized = entry
             .client
             .synchronized_text(&uri)
