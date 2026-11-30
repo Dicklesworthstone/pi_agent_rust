@@ -601,7 +601,7 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
     render_extension_ui_prompt(request, None).0
 }
 
-pub(crate) fn render_extension_ui_prompt(
+pub fn render_extension_ui_prompt(
     request: &ExtensionUiRequest,
     selected: Option<usize>,
 ) -> (String, Option<usize>) {

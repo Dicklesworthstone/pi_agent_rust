@@ -1808,6 +1808,7 @@ fn ensure_artifact_budget(jobs_dir: &Path, max_bytes: u64, max_entries: usize) -
     .map(|_| ())
 }
 
+#[derive(Debug)]
 struct ArtifactBudgetLock(std::fs::File);
 
 impl Drop for ArtifactBudgetLock {
