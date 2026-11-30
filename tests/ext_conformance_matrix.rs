@@ -380,7 +380,7 @@ fn build_runtime_api_matrix_report() -> Value {
             "tests/npm_module_stubs.rs",
             &[
                 "fn node_pty_spawn_rejects_unsupported_native_io()",
-                "fn chokidar_watch_rejects_unsupported_native_io()",
+                "fn chokidar_watch_discovers_nested_files_and_closes()",
             ][..],
         ),
     ]

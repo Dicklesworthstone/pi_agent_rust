@@ -145,6 +145,7 @@ for optional features.
 | `dotenv` | Functional | `config(opts)`, `parse(src)` |
 | `ms` | Functional | Duration parsing (`ms("2h")` -> `7200000`) |
 | `glob` | Partial | `globSync`, `glob`, `Glob` class (basic `*`, `?`, `**` over VFS-known files) |
+| `chokidar` | Partial | Authorized recursive polling of literal paths, ignored predicates/regexes, write stability, atomic-save coalescing, and owned cleanup; [limits](ext-compat.md#recursive-file-watching-with-chokidar) |
 | `jsonwebtoken` | Partial | `decode()`, HS256/HS384/HS512 `sign()`/`verify()`; asymmetric algorithms fail closed |
 | `undici` | Partial | Capability-gated `fetch`, `Headers`, `Response`; importing `Agent` works, constructing a custom dispatcher fails explicitly |
 
@@ -160,7 +161,6 @@ for ownership, cancellation, resource limits, and regression-test details.
 | Package | Stubbed APIs | Reason |
 |---------|-------------|--------|
 | `chalk` | Passthrough (no color) | Terminal colors not applicable in QuickJS |
-| `chokidar` | `watch()` returns no-op | File watching not available |
 | `jsdom` | `JSDOM` class (empty) | DOM not available |
 | `turndown` | `TurndownService` (passthrough) | HTML-to-markdown not available |
 | `node-pty` | `spawn()` returns no-op | PTY not available in sandbox |

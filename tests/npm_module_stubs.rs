@@ -1,9 +1,7 @@
-//! Tests for npm package virtual module stubs (bd-3opk).
+//! Tests for npm package virtual modules (bd-3opk).
 //!
-//! Verifies that extensions can import the stubbed npm packages and
-//! receive explicit failures for unsupported native operations. These stubs let
-//! extensions requiring native bindings or large dependency trees
-//! at least *load* and register tools/commands in the `QuickJS` sandbox.
+//! Exercises supported adapters, including recursive file watching, and
+//! verifies explicit failures for operations outside the `QuickJS` sandbox.
 #![allow(clippy::needless_raw_string_hashes)]
 
 mod common;
@@ -113,35 +111,112 @@ fn chokidar_import_named() {
 }
 
 #[test]
-fn chokidar_watch_rejects_unsupported_native_io() {
+fn chokidar_watch_discovers_nested_files_and_closes() {
+    let harness = common::TestHarness::new("chokidar_recursive_watch");
+    harness.create_file("watched/top.ts", b"top");
+    harness.create_file("watched/nested/child.ts", b"nested");
+    harness.create_file("watched/node_modules/ignored.ts", b"ignored");
+    let manager = load_ext(
+        &harness,
+        r#"
+import { watch } from "chokidar";
+
+export default function activate(pi) {
+    pi.on("agent_start", async () => {
+        const files = [];
+        let watcher;
+        await new Promise((resolve, reject) => {
+            watcher = watch("watched", {
+                cwd: process.cwd(),
+                ignored: [/node_modules/],
+                ignoreInitial: false,
+                interval: 50,
+            })
+            .on("add", path => files.push(path))
+            .on("error", reject)
+            .on("ready", resolve);
+        });
+        const watched = watcher.getWatched();
+        await watcher.close();
+        return {
+            files: files.sort(),
+            watched,
+            closed: watcher.closed,
+            afterClose: watcher.getWatched(),
+        };
+    });
+}
+"#,
+    );
+    let response = common::run_async({
+        let manager = manager.clone();
+        async move {
+            manager
+                .dispatch_event_with_response(ExtensionEventName::AgentStart, None, 10000)
+                .await
+                .expect("dispatch watch event")
+                .expect("watch event response")
+        }
+    });
+    common::run_async(async move {
+        let _ = manager.shutdown(Duration::from_secs(3)).await;
+    });
+    assert_eq!(
+        response["files"],
+        serde_json::json!(["watched/nested/child.ts", "watched/top.ts"])
+    );
+    assert_eq!(
+        response["watched"]["watched"],
+        serde_json::json!(["nested", "top.ts"])
+    );
+    assert_eq!(
+        response["watched"]["watched/nested"],
+        serde_json::json!(["child.ts"])
+    );
+    assert_eq!(response["closed"], serde_json::json!(true));
+    assert_eq!(response["afterClose"], serde_json::json!({}));
+}
+
+#[test]
+fn chokidar_rejects_unsupported_globs_and_options() {
     let result = eval_ext(
         r#"import { watch } from "chokidar";"#,
         r#"(() => {
-            try {
-                watch('/tmp/test');
-                return 'SILENT_WATCHER';
-            } catch (err) {
-                return err instanceof Error
-                    && err.code === 'ERR_PI_SHIM_UNSUPPORTED_OPERATION'
-                    && err.message.includes('chokidar.watch')
-                    && err.message.includes('fs.watchFile');
-            }
+            const cases = [
+                ["**/*.ts", {}],
+                [".", { ignored: ["**/node_modules/**"] }],
+                [".", { binaryInterval: 300 }],
+                [".", { followSymlinks: false }],
+                [".", { ignorePermissionErrors: true }],
+            ];
+            return cases.every(([paths, options]) => {
+                try {
+                    watch(paths, options);
+                    return false;
+                } catch (error) {
+                    return error.code === "ERR_PI_SHIM_UNSUPPORTED_OPERATION";
+                }
+            });
         })()"#,
     );
     assert_eq!(result, "true");
 }
 
 #[test]
-fn chokidar_change_subscriptions_do_not_require_an_error_listener_to_fail() {
+fn chokidar_closed_watcher_rejects_rearming() {
     let result = eval_ext(
         r#"import { watch } from "chokidar";"#,
         r#"(() => {
-            let callbackCalled = false;
+            let called = false;
+            const watcher = watch([]).on("change", () => { called = true; });
+            const closed = watcher.close();
+            if (watcher.close() !== closed || !watcher.closed || called) return false;
             try {
-                watch('/tmp').on('change', () => { callbackCalled = true; });
-                return 'SILENT_SUBSCRIPTION';
-            } catch (err) {
-                return err.code === 'ERR_PI_SHIM_UNSUPPORTED_OPERATION' && !callbackCalled;
+                watcher.add(".");
+                return false;
+            } catch (error) {
+                return error.code === "ERR_FS_WATCHER_CLOSED"
+                    && Object.keys(watcher.getWatched()).length === 0;
             }
         })()"#,
     );
@@ -727,30 +802,28 @@ fn node_pty_default_and_named_spawns_cannot_return_fake_processes() {
 }
 
 #[test]
-fn chokidar_default_and_named_watches_fail_before_returning_a_handle() {
+fn chokidar_default_and_named_watchers_close_without_queued_callbacks() {
     let result = eval_ext(
         r#"import chokidar, { watch } from "chokidar";"#,
         r#"(() => {
-            const codes = [];
-            for (const fn of [
+            let callbacks = 0;
+            const results = [];
+            for (const create of [
                 () => watch([]),
-                () => chokidar.watch('/tmp/secret', { persistent: false, ignoreInitial: true }),
-                () => watch(['/tmp/a', '/tmp/b'], { usePolling: true }),
+                () => chokidar.watch(".", { persistent: false, ignoreInitial: true }),
+                () => watch([".", "./nested"], { usePolling: true }),
             ]) {
-                try {
-                    fn();
-                    codes.push('SILENT_WATCHER');
-                } catch (err) {
-                    codes.push(err.message.includes('secret') ? 'LEAKED_ARGUMENTS' : err.code);
-                }
+                const watcher = create()
+                    .on("ready", () => callbacks++)
+                    .on("all", () => callbacks++);
+                const opened = !watcher.closed && typeof watcher.getWatched === "function";
+                watcher.close();
+                results.push(opened && watcher.closed && Object.keys(watcher.getWatched()).length === 0);
             }
-            return codes.join(',');
+            return chokidar.watch === watch && results.every(Boolean) && callbacks === 0;
         })()"#,
     );
-    assert_eq!(
-        result,
-        "ERR_PI_SHIM_UNSUPPORTED_OPERATION,ERR_PI_SHIM_UNSUPPORTED_OPERATION,ERR_PI_SHIM_UNSUPPORTED_OPERATION"
-    );
+    assert_eq!(result, "true");
 }
 
 // ─── axios ─────────────────────────────────────────────────────────────────

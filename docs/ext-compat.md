@@ -517,7 +517,7 @@ repository gate.
 | Package | Key exports |
 |---------|-------------|
 | `node-pty` | Importable; `spawn` throws `ERR_PI_SHIM_UNSUPPORTED_OPERATION` (use `pi.exec` for subprocesses) |
-| `chokidar` | Importable; `watch` throws `ERR_PI_SHIM_UNSUPPORTED_OPERATION` (use `fs.watchFile` for stat polling) |
+| `chokidar` | Bounded recursive `watch` with `add`/`unwatch`/`getWatched`/`close`, change events, ignored paths, and write stability; see below |
 | `@xterm/headless` | `Terminal` |
 | `@xterm/addon-serialize` | `SerializeAddon` |
 | `turndown` | `TurndownService` |
@@ -525,6 +525,37 @@ repository gate.
 | `@mozilla/readability` | `Readability`, `isProbablyReaderable` |
 | `beautiful-mermaid` | `render` |
 | `jsdom` | `JSDOM` |
+
+### Recursive file watching with `chokidar`
+
+`chokidar.watch` composes the sandbox's authorized `fs.watch` and `fs.watchFile`
+metadata pollers. It watches literal files and directories recursively, including
+paths created after watching begins. The watcher emits `add`, `addDir`, `change`,
+`unlink`, `unlinkDir`, `ready`, `raw`, `all`, and `error` events, and supports
+`on`/`once`/`off`, `add`, `unwatch`, `getWatched`, and asynchronous `close`.
+
+Supported options include `cwd`, `depth`, `persistent`, `ignoreInitial`,
+`ignored` (predicates, regular expressions, or literal paths), `interval`,
+`atomic`, and `awaitWriteFinish`. The latter holds file notifications until the
+size is stable for `stabilityThreshold`, sampled at `pollInterval`; this covers
+`pi-watch`'s recursive watching and write-stability configuration. Every scan
+retains the scheduling extension's read authority, and closing one adapter
+preserves other callers' shared `fs.watchFile` listeners.
+
+Overlapping root watches by the same extension share a `fs.watchFile` poller.
+Its first registration determines that shared poller's interval and persistence;
+mixed settings can affect process liveness and discovery of recreated roots.
+The adapter's directory pollers and write-stability timer are separate, but the
+shared root poller does not yet track persistence per subscriber.
+
+This is bounded polling: short-lived changes entirely between polls may be
+missed. Each adapter accepts at most 64 roots and tracks at most 4,096 entries;
+it also shares the underlying filesystem watcher limits. Glob paths, binary
+interval tuning, permission-error suppression, and `followSymlinks: false`
+fail explicitly with `ERR_PI_SHIM_UNSUPPORTED_OPERATION`. Followed symlinks
+remain subject to read admission and cycle bounds. Scan failures emit an error
+and close owned resources rather than fabricating deletion events. Runtime
+reset invalidates old watcher handles and cancels their queued work.
 
 ### Observability Modules
 

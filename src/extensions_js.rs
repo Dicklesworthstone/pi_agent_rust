@@ -14733,6 +14733,9 @@ function readDirectory(path, opts, limit) {
   return names;
 }
 export function readdirSync(path, opts) { return readDirectory(path, opts); }
+// Recursive adapters use the same bounded, fail-closed scan as fs.watch.
+// This is not a new read capability: readDirectory retains path admission.
+export function __pi_read_watch_directory(path) { return readDirectory(path, undefined, 4096); }
 
 const __fakeStat = {
   isFile() { return false; },
@@ -19962,13 +19965,398 @@ export default { spawn };
         "chokidar".to_string(),
         compressed_js_literal!(
             r"
-function __pi_chokidar_unsupported(op) {
-    const err = new Error(`${op} is not supported in the PiJS QuickJS sandbox (native filesystem watching is unavailable; use fs.watchFile for stat polling)`);
-    err.code = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
-    return err;
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import process from 'node:process';
+const bridge = globalThis.__pi_fs_watch_runtime;
+const completed = Promise.resolve();
+function unsupported(message) {
+    const error = new Error('chokidar.watch: ' + message);
+    error.code = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
+    return error;
 }
-export function watch(_paths, _options) {
-    throw __pi_chokidar_unsupported('chokidar.watch');
+function limit(message) {
+    const error = new RangeError('chokidar.watch: ' + message);
+    error.code = 'ERR_FS_WATCHER_LIMIT';
+    return error;
+}
+function slash(value) { return value.replace(/\\/g, '/'); }
+function within(value, parent) { return value === parent || value.startsWith(parent.replace(/\/$/, '') + '/'); }
+function literal(value) {
+    if (typeof value !== 'string' || !value || value.includes('\0')) throw new TypeError('watch paths must be nonempty strings');
+    if (/[*?{}\[\]]/.test(value)) throw unsupported('glob paths are unavailable; watch a directory with an ignored predicate');
+    return slash(value);
+}
+function integer(value, name, minimum) {
+    if (!Number.isInteger(value) || value < minimum || value > 2147483647) throw new RangeError(name + ' is out of range');
+    return value;
+}
+// Compose admitted shallow pollers instead of introducing a second native
+// watcher backend. Short-lived changes between polls can still be coalesced.
+export function watch(paths, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('watch options must be an object');
+    const supported = new Set(['persistent', 'ignoreInitial', 'ignored', 'cwd', 'depth', 'awaitWriteFinish', 'atomic',
+        'interval', 'usePolling', 'alwaysStat', 'followSymlinks', 'ignorePermissionErrors']);
+    for (const key of Object.keys(options)) if (!supported.has(key)) throw unsupported('option ' + key + ' is unavailable');
+    for (const key of ['persistent', 'ignoreInitial', 'usePolling', 'alwaysStat', 'followSymlinks', 'ignorePermissionErrors']) {
+        if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new TypeError(key + ' must be a boolean');
+    }
+    if (options.followSymlinks === false) throw unsupported('followSymlinks: false is unavailable');
+    if (options.ignorePermissionErrors === true) throw unsupported('permission errors cannot be suppressed');
+    const persistent = options.persistent !== false;
+    const ignoreInitial = options.ignoreInitial === true;
+    const interval = integer(options.interval ?? 100, 'interval', 50);
+    const depth = options.depth === undefined || options.depth === Infinity ? Infinity : integer(options.depth, 'depth', 0);
+    const atomic = options.atomic === undefined || options.atomic === true ? 100
+        : options.atomic === false ? 0 : integer(options.atomic, 'atomic', 0);
+    const awf = options.awaitWriteFinish;
+    if (awf !== undefined && typeof awf !== 'boolean' && (!awf || typeof awf !== 'object' || Array.isArray(awf))) {
+        throw new TypeError('awaitWriteFinish must be a boolean or options object');
+    }
+    if (awf && typeof awf === 'object') {
+        for (const key of Object.keys(awf)) if (!['stabilityThreshold', 'pollInterval'].includes(key)) throw unsupported('awaitWriteFinish.' + key + ' is unavailable');
+    }
+    const stability = awf ? integer(awf.stabilityThreshold ?? 2000, 'stabilityThreshold', 0) : 0;
+    const settleInterval = Math.min(interval, awf ? integer(awf.pollInterval ?? 100, 'pollInterval', 1) : interval, atomic || interval);
+    const processCwd = slash(process.cwd());
+    const hasCwd = options.cwd !== undefined;
+    const absolute = value => path.isAbsolute(value) || /^[A-Za-z]:\//.test(value);
+    const baseInput = !hasCwd ? processCwd
+        : ((value) => absolute(value) ? value : processCwd + '/' + value)(literal(options.cwd));
+    const base = slash(path.resolve(baseInput));
+    function inputPath(value) {
+        const text = literal(value);
+        // Preserve authored traversal for the existing protected-storage checks.
+        const input = absolute(text) ? text : baseInput.replace(/\/$/, '') + '/' + text;
+        return { input, key: slash(path.resolve(input)), relative: !absolute(text) };
+    }
+    const ignored = (Array.isArray(options.ignored) ? options.ignored : options.ignored === undefined ? [] : [options.ignored]).map(matcher => {
+        if (typeof matcher === 'function') return matcher;
+        if (matcher instanceof RegExp) {
+            const own = new RegExp(matcher.source, matcher.flags);
+            return value => { own.lastIndex = 0; return own.test(value); };
+        }
+        if (typeof matcher === 'string') {
+            const key = inputPath(matcher).key;
+            return value => within(value, key);
+        }
+        throw new TypeError('ignored must contain functions, regular expressions, or literal paths');
+    });
+    if (ignored.length > 64) throw limit('ignored matcher limit is 64');
+    const owner = bridge.owner(), generation = bridge.generation();
+    const roots = new Map(), observers = new Map(), excluded = new Set(), writes = new Map(), removals = new Map();
+    let known = new Map(), listeners = [], closed = false, queued = false, initial = true, timer = null;
+    let handle;
+    function requireOwner() {
+        if (bridge.owner() !== owner) {
+            const error = new Error('host read denied: chokidar watcher belongs to another extension');
+            error.code = 'EACCES'; throw error;
+        }
+    }
+    function discard() {
+        roots.clear(); observers.clear(); excluded.clear(); writes.clear(); removals.clear(); known.clear(); listeners = [];
+        timer = null;
+    }
+    function live() {
+        if (!closed && generation !== bridge.generation()) { closed = true; discard(); }
+        return !closed;
+    }
+    function requireOpen() {
+        requireOwner();
+        if (!live()) { const error = new Error('chokidar watcher is closed'); error.code = 'ERR_FS_WATCHER_CLOSED'; throw error; }
+    }
+    function releaseRoot(root) {
+        if (!root.handle) return;
+        root.handle.off('error', root.error).off('close', root.close);
+        // watchFile shares its handle with other callers belonging to this
+        // owner. Only this adapter's change listener may be removed.
+        fs.unwatchFile(root.input, root.change);
+        root.handle = null;
+    }
+    function releaseObserver(observer) {
+        observer.retired = true;
+        observer.handle.close();
+    }
+    function stop() {
+        if (!live()) return;
+        closed = true;
+        if (timer !== null) bridge.clear(timer);
+        // A listener exception on a shared StatWatcher must not strand this
+        // adapter's remaining, independently owned directory pollers.
+        for (const root of roots.values()) { try { releaseRoot(root); } catch (_) {} }
+        for (const observer of observers.values()) { try { releaseObserver(observer); } catch (_) {} }
+        discard();
+    }
+    function emit(event, ...args) {
+        if (!live()) return;
+        const selected = listeners.filter(item => item.event === event);
+        if (event === 'error' && selected.length === 0) throw args[0];
+        for (const item of selected) {
+            if (!live()) return;
+            if (!listeners.includes(item)) continue;
+            if (item.once) listeners.splice(listeners.indexOf(item), 1);
+            bridge.apply(item.callback, handle, args);
+        }
+    }
+    function fail(error) {
+        if (!live()) return;
+        try { emit('error', error); } finally { stop(); }
+    }
+    function pollerFailure(error) {
+        // Shared StatWatchers must finish notifying sibling adapters even if
+        // this adapter's error listener throws. Report that exception through
+        // the captured owner-bound callback queue after cleanup completes.
+        try { fail(error); }
+        catch (failure) { bridge.enqueue(() => { throw failure; }, []); }
+    }
+    function display(entry) {
+        return hasCwd ? slash(path.relative(base, entry.key)) || '.'
+            : entry.relative ? slash(path.relative(processCwd, entry.key)) || '.' : entry.key;
+    }
+    function notify(event, entry) {
+        if (!live() || suppressed(entry.key)) return;
+        const args = event === 'unlink' || event === 'unlinkDir' ? [display(entry)] : [display(entry), entry.stat];
+        emit(event, ...args);
+        if (live() && !suppressed(entry.key)) emit('all', event, ...args);
+    }
+    function suppressed(key) {
+        for (const value of excluded) {
+            if (within(key, value) && !Array.from(roots.keys()).some(root => within(root, value) && within(key, root))) return true;
+        }
+        return false;
+    }
+    function ignoredPath(key, stat) {
+        if (suppressed(key)) return true;
+        if (atomic && /(?:^|\/)\..*\.(?:sw[px]|subl.*\.tmp)$|~$/.test(key)) return true;
+        for (const matcher of ignored) {
+            if (bridge.apply(matcher, undefined, stat === undefined ? [key] : [key, stat])) return true;
+            if (!live()) return true;
+        }
+        return suppressed(key);
+    }
+    function readStat(input, link = false) {
+        try { return link ? fs.lstatSync(input) : fs.statSync(input); }
+        catch (error) { if (error && error.code === 'ENOENT') return null; throw error; }
+    }
+    function signature(stat) {
+        return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs].join(':');
+    }
+    function enqueueScan() {
+        if (!live() || queued) return;
+        queued = true;
+        bridge.enqueue(() => {
+            queued = false;
+            if (!live()) return;
+            try { reconcile(); } catch (error) { fail(error); }
+        }, []);
+    }
+    function observe(entry, wanted) {
+        wanted.add(entry.key);
+        if (observers.has(entry.key) || !live()) return;
+        const observer = { retired: false, handle: null };
+        observer.handle = fs.watch(entry.input, { persistent, interval }, (event, name) => {
+            if (!live()) return;
+            try {
+                emit('raw', event, name, { watchedPath: display(entry) });
+                enqueueScan();
+            } catch (error) { fail(error); }
+        });
+        observers.set(entry.key, observer);
+        observer.handle.on('error', fail).on('close', () => {
+            if (!observer.retired && live()) { observers.delete(entry.key); enqueueScan(); }
+        });
+    }
+    function ensureRoot(root) {
+        if (root.handle || !live()) return;
+        // Missing paths are admitted by watchFile, then discovered on creation.
+        root.change = () => enqueueScan();
+        root.error = error => pollerFailure(error);
+        root.close = () => { if (live()) pollerFailure(new Error('chokidar root poller was closed')); };
+        root.handle = fs.watchFile(root.input, { persistent, interval }, root.change);
+        root.handle.on('error', root.error).on('close', root.close);
+    }
+    function scan(root, next, wanted) {
+        const stack = [{ key: root.key, input: root.input, level: 0, ancestors: [] }];
+        while (stack.length && live()) {
+            const item = stack.pop();
+            if (ignoredPath(item.key)) continue;
+            let stat = readStat(item.input, true);
+            if (!stat) continue;
+            const link = stat.isSymbolicLink();
+            if (link) { stat = readStat(item.input); if (!stat) continue; }
+            if (ignoredPath(item.key, stat) || !live()) continue;
+            const entry = { key: item.key, input: item.input, relative: root.relative,
+                stat, dir: stat.isDirectory(), signature: signature(stat), size: stat.size };
+            if (!next.has(entry.key) && next.size >= 4096) throw limit('tracked entry limit is 4096');
+            next.set(entry.key, entry);
+            if (entry.dir && item.level <= depth) {
+                const canonical = slash(fs.realpathSync(entry.input));
+                if (item.ancestors.includes(canonical)) continue;
+                if (item.ancestors.length >= 128) throw limit('directory ancestry limit is 128');
+                // Subscribe before enumerating so writes racing this scan are
+                // still compared against the underlying poller's snapshot.
+                observe(entry, wanted);
+                const names = fs.__pi_read_watch_directory(entry.input);
+                const ancestors = [...item.ancestors, canonical];
+                for (let index = names.length - 1; index >= 0; index--) {
+                    const name = names[index];
+                    stack.push({ key: entry.key.replace(/\/$/, '') + '/' + name,
+                        input: entry.input.replace(/\/$/, '') + '/' + name, level: item.level + 1, ancestors });
+                }
+            } else if (!entry.dir && (entry.key === root.key || link)) observe(entry, wanted);
+        }
+    }
+    function scheduleWrite(event, entry) {
+        if (!awf || initial) { notify(event, entry); return; }
+        const before = writes.get(entry.key), now = bridge.now();
+        writes.set(entry.key, { event: before?.event === 'add' ? 'add' : event, entry,
+            since: before && before.entry.size === entry.size ? before.since : now });
+    }
+    function reconcile() {
+        if (!live()) return;
+        const next = new Map(), wanted = new Set();
+        for (const root of Array.from(roots.values())) {
+            if (ignoredPath(root.key) || !live()) continue;
+            ensureRoot(root);
+            scan(root, next, wanted);
+            if (!live()) return;
+        }
+        for (const [key, observer] of observers) {
+            if (!wanted.has(key)) { observers.delete(key); releaseObserver(observer); }
+        }
+        const previous = known;
+        known = next;
+        // Children disappear before parents. Never turn a failed scan into an
+        // empty tree: scan errors above close all owned resources instead.
+        for (const entry of Array.from(previous.values()).reverse()) {
+            const after = next.get(entry.key);
+            if (after && after.dir === entry.dir) continue;
+            const pending = writes.get(entry.key);
+            writes.delete(entry.key);
+            if (pending?.event === 'add') continue;
+            if (!entry.dir && atomic && !after) {
+                if (!removals.has(entry.key) && removals.size >= 4096) throw limit('pending removal limit is 4096');
+                removals.set(entry.key, { entry, until: bridge.now() + atomic });
+            } else notify(entry.dir ? 'unlinkDir' : 'unlink', entry);
+        }
+        for (const entry of next.values()) {
+            if (!live()) return;
+            const before = previous.get(entry.key), removed = removals.get(entry.key);
+            if (!before || before.dir !== entry.dir) {
+                removals.delete(entry.key);
+                if (!(initial && ignoreInitial)) {
+                    if (entry.dir) {
+                        if (removed) notify('unlink', removed.entry);
+                        notify('addDir', entry);
+                    } else scheduleWrite(removed ? 'change' : 'add', entry);
+                }
+            } else if (!entry.dir && before.signature !== entry.signature) scheduleWrite('change', entry);
+        }
+        if (initial && live()) { initial = false; emit('ready'); }
+        if (live() && roots.size && timer === null) {
+            // Keep each adapter's persistence independent of shared StatWatchers.
+            timer = bridge.interval(() => {
+                if (!live()) return;
+                try { settle(); } catch (error) { fail(error); }
+            }, settleInterval);
+            bridge.reference(timer, persistent);
+        }
+    }
+    function settle() {
+        const now = bridge.now();
+        for (const [key, pending] of removals) {
+            if (!live()) return;
+            if (now >= pending.until) { removals.delete(key); notify('unlink', pending.entry); }
+        }
+        for (const [key, pending] of writes) {
+            if (!live()) return;
+            const stat = readStat(pending.entry.input);
+            if (!stat || stat.isDirectory()) { enqueueScan(); continue; }
+            if (stat.size !== pending.entry.size) {
+                pending.entry = { ...pending.entry, stat, size: stat.size, signature: signature(stat) };
+                pending.since = now;
+            }
+            if (now - pending.since >= stability) {
+                writes.delete(key);
+                // Advance the stored fingerprint before a later directory
+                // poll observes the same write, avoiding a duplicate change.
+                const entry = { ...pending.entry, stat, signature: signature(stat) };
+                if (known.has(key)) known.set(key, entry);
+                notify(pending.event, entry);
+            }
+        }
+    }
+    function pathList(values) {
+        const list = Array.isArray(values) ? values : [values];
+        if (list.length > 64) throw limit('root path limit is 64');
+        return list.map(inputPath);
+    }
+    function add(values) {
+        requireOpen();
+        const list = pathList(values);
+        if (new Set([...roots.keys(), ...list.map(item => item.key)]).size > 64) throw limit('root path limit is 64');
+        for (const item of list) {
+            for (const value of excluded) if (within(value, item.key)) excluded.delete(value);
+            if (!roots.has(item.key)) roots.set(item.key, item);
+        }
+        enqueueScan();
+        return handle;
+    }
+    function unwatch(values) {
+        requireOpen();
+        const list = pathList(values);
+        if (new Set([...excluded, ...list.map(item => item.key)]).size > 128) throw limit('unwatched path limit is 128');
+        try {
+            for (const item of list) {
+                excluded.add(item.key);
+                for (const [key, root] of roots) if (within(key, item.key)) { roots.delete(key); releaseRoot(root); }
+                for (const [key, observer] of observers) if (within(key, item.key)) { observers.delete(key); releaseObserver(observer); }
+                for (const key of known.keys()) if (within(key, item.key)) { known.delete(key); writes.delete(key); removals.delete(key); }
+                for (const key of removals.keys()) if (within(key, item.key)) removals.delete(key);
+            }
+        } catch (error) { fail(error); return handle; }
+        if (!roots.size && timer !== null) { bridge.clear(timer); timer = null; }
+        enqueueScan();
+        return handle;
+    }
+    function on(event, callback, once = false) {
+        requireOpen();
+        if (typeof event !== 'string' || typeof callback !== 'function') throw new TypeError('watcher listener requires an event name and function');
+        if (listeners.length >= 64) throw limit('listener limit is 64');
+        listeners.push({ event, callback, once });
+        return handle;
+    }
+    function off(event, callback) {
+        requireOwner(); live();
+        for (let index = listeners.length - 1; index >= 0; index--) {
+            if (listeners[index].event === event && listeners[index].callback === callback) { listeners.splice(index, 1); break; }
+        }
+        return handle;
+    }
+    handle = bridge.freeze({ __proto__: null,
+        add, unwatch,
+        on(event, callback) { return on(event, callback); },
+        addListener(event, callback) { return on(event, callback); },
+        once(event, callback) { return on(event, callback, true); },
+        off, removeListener: off,
+        removeAllListeners(event) { requireOwner(); live(); listeners = event === undefined ? [] : listeners.filter(item => item.event !== event); return handle; },
+        close() { requireOwner(); stop(); return completed; },
+        get closed() { requireOwner(); return !live(); },
+        getWatched() {
+            requireOwner();
+            const result = Object.create(null);
+            if (!live()) return result;
+            for (const entry of known.values()) {
+                const directory = slash(path.dirname(entry.key));
+                const key = !hasCwd ? directory : slash(path.relative(base, directory)) || '.';
+                (result[key] ??= []).push(path.basename(entry.key));
+                if (entry.dir) result[!hasCwd ? entry.key : slash(path.relative(base, entry.key)) || '.'] ??= [];
+            }
+            for (const names of Object.values(result)) names.sort();
+            return result;
+        },
+    });
+    return add(paths);
 }
 export default { watch };
 "
@@ -31224,6 +31612,8 @@ Object.defineProperty(globalThis, '__pi_fs_watch_runtime', {
             clearForReset: __pi_timer_runtime.clearForReset,
             reference: __pi_timer_runtime.reference,
             owner: () => __pi_get_current_extension_id() || '',
+            generation: () => callbackEpoch,
+            now: __pi_now_ms_native,
             apply: __pi_reflect_apply_primordial,
             freeze: Object.freeze,
             Date,
@@ -33307,8 +33697,8 @@ mod tests {
         // UTF-8 encoding (f774e7185), adding 4,300 reviewed bytes.
         (
             BRIDGE_RECEIPT,
-            328_507,
-            "74c56a4d1e492333c423dbee90dea248451bc1224c234aab75160e8ccd87a400",
+            328_589,
+            "b94f7efe3c325abca7fdc423b6c67dd915b2e8c7d06fc5281399ab9879d126a8",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized
@@ -33318,8 +33708,16 @@ mod tests {
         // at node:fs import time adds 119 bytes (ca7c4bc25).
         (
             "node:fs",
-            111_323,
-            "15b85f03c8d46df0ada3f1e34e8be78b1eb40347bbf47b84215f49a24dff887b",
+            111_570,
+            "ffd46f1cc687e273c51e3362cb99961be68540bff1c3c433aac46839549e2bfe",
+        ),
+        // Recursive chokidar adapters reuse the admitted polling lifecycle.
+        // The bridge adds a read-only reset generation and scheduler clock;
+        // node:fs exposes its existing bounded, fail-closed directory scan.
+        (
+            "chokidar",
+            20_454,
+            "89bc622d30a70cd0a29a97e09311063b526698870551553833094ad2bddfa9cf",
         ),
         (
             "@mariozechner/pi-ai",
@@ -41906,6 +42304,457 @@ return checks;
             runtime.tick().await.expect("reset poll remains silent");
             assert_eq!(get_global_json(&runtime, "eventWatchOwner").await, before);
             assert_eq!(runtime.scheduler.borrow().next_timer_deadline(), None);
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_tracks_recursive_stable_host_writes() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let workspace = temp_dir.path().join("workspace");
+            let nested = workspace.join("src");
+            let ignored = workspace.join("node_modules");
+            std::fs::create_dir_all(&nested).expect("nested directory");
+            std::fs::create_dir(&ignored).expect("ignored directory");
+            let existing = nested.join("existing.ts");
+            let existing_path = existing.to_string_lossy().replace('\\', "/");
+            std::fs::write(&existing, "old").expect("initial source");
+            std::fs::write(ignored.join("hidden.ts"), "ignored").expect("ignored source");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: workspace.display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.commentWatch = {{ events: [], contents: [], ready: 0, errors: [] }};
+                    Promise.all([import('chokidar'), import('node:fs')]).then(([chokidar, fs]) => {{
+                        globalThis.commentWatcher = chokidar.watch({workspace:?}, {{
+                            ignored: [/\.git/, /node_modules/, /dist/, /build/, /\.pi/],
+                            ignoreInitial: true, persistent: true, interval: 50,
+                            awaitWriteFinish: {{ stabilityThreshold: 500, pollInterval: 50 }},
+                        }})
+                        .on('all', (event, path) => commentWatch.events.push([event, path]))
+                        .on('change', path => commentWatch.contents.push(fs.readFileSync(path, 'utf8')))
+                        .on('ready', () => commentWatch.ready++)
+                        .on('error', error => commentWatch.errors.push(error.code || error.message));
+                    }});
+                    "
+                ))
+                .await
+                .expect("start recursive comment watcher");
+            let initial = get_global_json(&runtime, "commentWatch").await;
+            assert_eq!(initial["ready"], json!(1));
+            assert_eq!(initial["events"], json!([]));
+
+            std::fs::write(&existing, "// AI! first chunk").expect("start chunked edit");
+            clock.advance(50);
+            runtime.tick().await.expect("observe first chunk");
+            std::fs::write(&existing, "// AI! finished growing source").expect("finish growing edit");
+            clock.advance(50);
+            runtime.tick().await.expect("observe second chunk");
+            for _ in 0..9 {
+                clock.advance(50);
+                runtime.tick().await.expect("wait for stable file");
+            }
+            assert_eq!(
+                get_global_json(&runtime, "commentWatch").await["events"],
+                json!([])
+            );
+            clock.advance(50);
+            runtime.tick().await.expect("publish stable change");
+            let stable = get_global_json(&runtime, "commentWatch").await;
+            assert_eq!(stable["events"], json!([["change", existing_path]]));
+            assert_eq!(
+                stable["contents"],
+                json!(["// AI! finished growing source"])
+            );
+
+            let added_dir = workspace.join("new");
+            let added_file = added_dir.join("added.ts");
+            let added_dir_path = added_dir.to_string_lossy().replace('\\', "/");
+            let added_file_path = added_file.to_string_lossy().replace('\\', "/");
+            std::fs::create_dir(&added_dir).expect("new nested directory");
+            std::fs::write(&added_file, "// AI! new file").expect("new nested source");
+            std::fs::write(ignored.join("hidden.ts"), "changed ignored source")
+                .expect("change ignored source");
+            for _ in 0..11 {
+                clock.advance(50);
+                runtime.tick().await.expect("discover and settle new file");
+            }
+            let added = get_global_json(&runtime, "commentWatch").await;
+            assert_eq!(
+                added["events"],
+                json!([
+                    ["change", existing_path],
+                    ["addDir", added_dir_path],
+                    ["add", added_file_path],
+                ])
+            );
+            assert_eq!(added["errors"], json!([]));
+            std::fs::rename(&existing, temp_dir.path().join("moved.ts"))
+                .expect("remove source from watched tree");
+            for _ in 0..3 {
+                clock.advance(50);
+                runtime.tick().await.expect("observe removal");
+            }
+            assert_eq!(
+                get_global_json(&runtime, "commentWatch").await["events"][3],
+                json!(["unlink", existing_path])
+            );
+
+            runtime
+                .eval("commentWatcher.close(); commentWatcher.close();")
+                .await
+                .expect("close recursive watcher");
+            std::fs::write(&added_file, "after close").expect("write after close");
+            clock.advance(500);
+            runtime.tick().await.expect("closed watcher stays silent");
+            assert_eq!(
+                get_global_json(&runtime, "commentWatch").await["events"]
+                    .as_array()
+                    .expect("watcher events")
+                    .len(),
+                4
+            );
+            let counts = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(counts["vfsWatchers"], json!(0));
+            assert_eq!(counts["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_overlap_preserves_independent_stat_subscriptions() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let watched = temp_dir.path().join("watched");
+            std::fs::create_dir(&watched).expect("watched directory");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: temp_dir.path().display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.overlapWatch = {{ first: [], second: [], direct: 0, errors: [] }};
+                    Promise.all([import('chokidar'), import('node:fs')]).then(([chokidar, fs]) => {{
+                        globalThis.overlapFs = fs;
+                        globalThis.independentChange = () => overlapWatch.direct++;
+                        fs.watchFile({watched:?}, {{ interval: 50 }}, independentChange);
+                        const options = {{ interval: 50, ignoreInitial: true, atomic: false }};
+                        globalThis.firstOverlap = chokidar.watch({watched:?}, options)
+                            .on('all', (event, path) => overlapWatch.first.push([event, path]))
+                            .on('error', error => overlapWatch.errors.push(error.message));
+                        globalThis.secondOverlap = chokidar.watch({watched:?}, options)
+                            .on('all', (event, path) => overlapWatch.second.push([event, path]))
+                            .on('error', error => overlapWatch.errors.push(error.message));
+                    }});
+                    "
+                ))
+                .await
+                .expect("start overlapping watchers");
+            let before = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(before["vfsWatchers"], json!(3));
+            runtime
+                .eval(&format!(
+                    "firstOverlap.unwatch({watched:?}); firstOverlap.close();"
+                ))
+                .await
+                .expect("unwatch and close only first adapter");
+            let result_file = watched.join("result.json");
+            let result_path = result_file.to_string_lossy().replace('\\', "/");
+            std::fs::write(&result_file, "{}").expect("publish result");
+            clock.advance(50);
+            runtime.tick().await.expect("remaining subscriptions observe change");
+            let result = get_global_json(&runtime, "overlapWatch").await;
+            assert_eq!(result["first"], json!([]));
+            assert_eq!(result["second"], json!([["add", result_path]]));
+            assert!(result["direct"].as_u64().expect("direct callbacks") > 0);
+            assert_eq!(result["errors"], json!([]));
+            runtime
+                .eval("secondOverlap.close();")
+                .await
+                .expect("close second adapter");
+            let remaining = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(remaining["vfsWatchers"], json!(1));
+            assert_eq!(remaining["timerHandles"], json!(1));
+            runtime
+                .eval(&format!(
+                    "overlapFs.unwatchFile({watched:?}, independentChange);"
+                ))
+                .await
+                .expect("remove independent subscription");
+            let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(closed["vfsWatchers"], json!(0));
+            assert_eq!(closed["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_callbacks_and_partial_scan_failures_release_resources() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let watched = temp_dir.path().join("watched");
+            std::fs::create_dir_all(watched.join("nested")).expect("nested directory");
+            std::fs::write(watched.join("nested/source.ts"), "initial").expect("initial source");
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                DeterministicClock::new(0),
+                PiJsRuntimeConfig {
+                    cwd: temp_dir.path().display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.failedWatch = {{ errors: [], closed: [] }};
+                    Promise.all([import('chokidar'), import('node:fs')]).then(([chokidar, fs]) => {{
+                        const ready = chokidar.watch({watched:?}).on('ready', () => {{ throw new Error('ready failure'); }})
+                            .on('error', error => failedWatch.errors.push(error.message));
+                        const added = chokidar.watch({watched:?}).on('add', () => {{ throw new Error('add failure'); }})
+                            .on('error', error => failedWatch.errors.push(error.message));
+                        let scans = 0;
+                        const partial = chokidar.watch({watched:?}, {{
+                            ignored: path => {{
+                                if (path.endsWith('/nested/source.ts')) {{ scans++; throw new Error('scan failure'); }}
+                                return false;
+                            }},
+                        }}).on('error', error => failedWatch.errors.push(error.message));
+                        const independent = () => {{}};
+                        const shared = fs.watchFile({watched:?}, {{ interval: 50 }}, independent);
+                        shared.on('close', () => {{ throw new Error('shared close failure'); }});
+                        const cleanup = chokidar.watch({watched:?}).on('ready', () => {{
+                            fs.unwatchFile({watched:?}, independent);
+                            cleanup.unwatch({watched:?});
+                        }}).on('error', error => failedWatch.errors.push(error.message));
+                        globalThis.failedWatchHandles = [ready, added, partial, cleanup];
+                        globalThis.failedWatchScans = () => scans;
+                    }});
+                    "
+                ))
+                .await
+                .expect("run failing watcher callbacks");
+            runtime
+                .eval(
+                    "failedWatch.closed = failedWatchHandles.map(watcher => watcher.closed); failedWatch.scans = failedWatchScans();",
+                )
+                .await
+                .expect("inspect terminal watcher state");
+            let result = get_global_json(&runtime, "failedWatch").await;
+            let mut errors = result["errors"]
+                .as_array()
+                .expect("callback errors")
+                .iter()
+                .map(|value| value.as_str().expect("error message"))
+                .collect::<Vec<_>>();
+            errors.sort_unstable();
+            assert_eq!(
+                errors,
+                vec!["add failure", "ready failure", "scan failure", "shared close failure"]
+            );
+            assert_eq!(result["closed"], json!([true, true, true, true]));
+            assert_eq!(result["scans"], json!(1));
+            let counts = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(counts["vfsWatchers"], json!(0));
+            assert_eq!(counts["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_owner_scope_and_reset_prevent_stale_rearming() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let workspace = temp_dir.path().join("workspace");
+            let ext_a = temp_dir.path().join("ext-a");
+            let ext_b = temp_dir.path().join("ext-b");
+            for path in [&workspace, &ext_a, &ext_b] {
+                std::fs::create_dir(path).expect("scope directory");
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: workspace.display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime.add_extension_root_with_id(ext_a.clone(), Some("ext.a"));
+            runtime.add_extension_root_with_id(ext_b.clone(), Some("ext.b"));
+            let script = format!(
+                r"
+                globalThis.chokidarScope = {{ denials: [], owners: [], errors: [] }};
+                import('chokidar').then(chokidar => {{
+                    globalThis.scopedChokidar = chokidar;
+                    return __pi_with_extension_async(__pi_test_secret, 'ext.a', async () => {{
+                        const options = {{ cwd: {ext_a:?}, ignoreInitial: true, atomic: false, interval: 50 }};
+                        globalThis.scopedWatcher = chokidar.watch('.', options)
+                            .on('all', () => chokidarScope.owners.push(__pi_get_current_extension_id()))
+                            .on('error', error => chokidarScope.errors.push(error.code));
+                        Object.defineProperty(options, 'cwd', {{ get() {{ throw new Error('mutable options accessed'); }} }});
+                        globalThis.deniedScan = chokidar.watch([{workspace:?}, {ext_b:?}])
+                            .on('error', error => chokidarScope.errors.push(error.code));
+                    }}).then(() => __pi_with_extension_async(__pi_test_secret, 'ext.b', async () => {{
+                        for (const operation of [
+                            () => scopedWatcher.add('.'), () => scopedWatcher.unwatch('.'),
+                            () => scopedWatcher.on('add', () => {{}}), () => scopedWatcher.off('add', () => {{}}),
+                            () => scopedWatcher.removeAllListeners(), () => scopedWatcher.getWatched(),
+                            () => scopedWatcher.closed, () => scopedWatcher.close(),
+                        ]) {{
+                            try {{ operation(); chokidarScope.denials.push('allowed'); }}
+                            catch (error) {{ chokidarScope.denials.push(error.code); }}
+                        }}
+                    }}));
+                }});
+                "
+            );
+            runtime
+                .eval(&privileged_test_script(&runtime, &script))
+                .await
+                .expect("register owner-scoped recursive watcher");
+            std::fs::write(ext_a.join("result.ts"), "owner result").expect("owner source");
+            clock.advance(50);
+            runtime.tick().await.expect("owner callback");
+            let before = get_global_json(&runtime, "chokidarScope").await;
+            assert_eq!(before["denials"], json!(vec!["EACCES"; 8]));
+            assert_eq!(before["owners"], json!(["ext.a"]));
+            assert_eq!(before["errors"], json!(["EACCES"]));
+
+            let reset = call_global_fn_json(&runtime, "__pi_reset_extension_runtime_state").await;
+            assert_eq!(reset["after"]["vfsWatchers"], json!(0));
+            assert_eq!(reset["after"]["timerHandles"], json!(0));
+            runtime
+                .eval(&privileged_test_script(
+                    &runtime,
+                    &format!(
+                        r"
+                        __pi_with_extension_async(__pi_test_secret, 'ext.a', async () => {{
+                            try {{ scopedWatcher.add('.'); chokidarScope.stale = 'allowed'; }}
+                            catch (error) {{ chokidarScope.stale = error.code; }}
+                            scopedWatcher.close();
+                            chokidarScope.watched = scopedWatcher.getWatched();
+                        }}).then(() => __pi_with_extension_async(__pi_test_secret, 'ext.b', async () => {{
+                            globalThis.freshScopedWatcher = scopedChokidar.watch({ext_b:?}, {{ ignoreInitial: true }});
+                        }}));
+                        "
+                    ),
+                ))
+                .await
+                .expect("held facade cannot rearm after reset");
+            runtime
+                .eval(&privileged_test_script(
+                    &runtime,
+                    "__pi_with_extension_async(__pi_test_secret, 'ext.a', async () => scopedWatcher.close());",
+                ))
+                .await
+                .expect("stale close leaves new owner alone");
+            let after = get_global_json(&runtime, "chokidarScope").await;
+            assert_eq!(after["stale"], json!("ERR_FS_WATCHER_CLOSED"));
+            assert_eq!(after["watched"], json!({}));
+            assert_eq!(after["owners"], json!(["ext.a"]));
+            let fresh = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(fresh["vfsWatchers"], json!(2));
+            runtime
+                .eval(&privileged_test_script(
+                    &runtime,
+                    "__pi_with_extension_async(__pi_test_secret, 'ext.b', async () => freshScopedWatcher.close());",
+                ))
+                .await
+                .expect("close fresh owner watcher");
+            let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(closed["vfsWatchers"], json!(0));
+            assert_eq!(closed["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_rediscovers_recreated_root_until_closed() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let root = temp_dir.path().join("watched");
+            std::fs::create_dir(&root).expect("root directory");
+            let original = root.join("original.ts");
+            let original_path = original.to_string_lossy().replace('\\', "/");
+            let root_path = root.to_string_lossy().replace('\\', "/");
+            std::fs::write(&original, "original").expect("original source");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: temp_dir.path().display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.rootWatch = {{ events: [], errors: [] }};
+                    import('chokidar').then(chokidar => {{
+                        globalThis.rootWatcher = chokidar.watch({root:?}, {{ ignoreInitial: true, interval: 50, atomic: false }})
+                            .on('all', (event, path) => rootWatch.events.push([event, path]))
+                            .on('error', error => rootWatch.errors.push(error.message));
+                    }});
+                    "
+                ))
+                .await
+                .expect("watch removable root");
+            std::fs::rename(&root, temp_dir.path().join("retired")).expect("move root away");
+            clock.advance(50);
+            runtime.tick().await.expect("observe removed root");
+            assert_eq!(
+                get_global_json(&runtime, "rootWatch").await["events"],
+                json!([["unlink", original_path], ["unlinkDir", root_path]])
+            );
+            let missing = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(missing["vfsWatchers"], json!(1));
+            std::fs::create_dir(&root).expect("recreate root");
+            let recreated = root.join("new.ts");
+            let recreated_path = recreated.to_string_lossy().replace('\\', "/");
+            std::fs::write(&recreated, "new").expect("new source");
+            clock.advance(50);
+            runtime.tick().await.expect("rediscover recreated root");
+            let result = get_global_json(&runtime, "rootWatch").await;
+            assert_eq!(
+                result["events"],
+                json!([
+                    ["unlink", original_path], ["unlinkDir", root_path],
+                    ["addDir", root_path], ["add", recreated_path],
+                ])
+            );
+            assert_eq!(result["errors"], json!([]));
+            runtime
+                .eval("rootWatcher.close();")
+                .await
+                .expect("close root watcher");
+            std::fs::write(&recreated, "after close").expect("write after close");
+            clock.advance(500);
+            runtime.tick().await.expect("no root resurrection after close");
+            assert_eq!(get_global_json(&runtime, "rootWatch").await, result);
+            let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(closed["vfsWatchers"], json!(0));
+            assert_eq!(closed["timerHandles"], json!(0));
         });
     }
 

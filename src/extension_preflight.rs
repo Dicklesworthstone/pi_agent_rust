@@ -391,11 +391,11 @@ pub fn known_module_support(specifier: &str) -> Option<ModuleSupport> {
         "@sinclair/typebox" | "zod" => Some(ModuleSupport::Real),
 
         // Known npm packages with partial shims
-        "glob" => Some(ModuleSupport::Partial),
+        "glob" | "chokidar" => Some(ModuleSupport::Partial),
 
         // Known npm packages with stubs
-        "chokidar" | "jsdom" | "turndown" | "beautiful-mermaid" | "node-pty" | "ws" | "axios"
-        | "open" | "commander" | "chalk" | "better-sqlite3" => Some(ModuleSupport::Stub),
+        "jsdom" | "turndown" | "beautiful-mermaid" | "node-pty" | "ws" | "axios" | "open"
+        | "commander" | "chalk" | "better-sqlite3" => Some(ModuleSupport::Stub),
 
         // @modelcontextprotocol
         "@modelcontextprotocol" => Some(ModuleSupport::Stub),
@@ -449,7 +449,7 @@ pub fn module_remediation(specifier: &str, support: ModuleSupport) -> Option<Str
             format!("The `{module_root}` module is not supported in the extension runtime.")
         ),
         ("chokidar", _) => Some(
-            "File watching is not supported. Consider polling with fs.existsSync or using event hooks instead.".to_string()
+            "chokidar provides bounded recursive polling for literal paths, ignored predicates/regexes, and awaitWriteFinish. Globs and native watcher options are unavailable; changes entirely between polls may be missed.".to_string()
         ),
         ("jsdom", _) => Some(
             "DOM parsing is not available. Consider extracting text content without DOM manipulation.".to_string()
@@ -3255,8 +3255,9 @@ mod tests {
     }
 
     #[test]
-    fn known_modules_glob_partial() {
+    fn known_modules_glob_and_chokidar_partial() {
         assert_eq!(known_module_support("glob"), Some(ModuleSupport::Partial));
+        assert_eq!(known_module_support("chokidar"), Some(ModuleSupport::Partial));
     }
 
     #[test]
@@ -3307,7 +3308,7 @@ mod tests {
             known_module_support("node:http2"),
             Some(ModuleSupport::Stub)
         );
-        assert_eq!(known_module_support("chokidar"), Some(ModuleSupport::Stub));
+        assert_eq!(known_module_support("jsdom"), Some(ModuleSupport::Stub));
     }
 
     #[test]
@@ -3585,7 +3586,7 @@ const key = process.env.API_KEY;
     }
 
     #[test]
-    fn analyze_source_stub_module_warns() {
+    fn analyze_source_chokidar_reports_polling_limits() {
         let policy = ExtensionPolicy::default();
         let analyzer = PreflightAnalyzer::new(&policy, None);
         let source = r#"
@@ -3593,12 +3594,20 @@ import chokidar from "chokidar";
 "#;
         let report = analyzer.analyze_source("watch-ext", source);
         assert_eq!(report.verdict, PreflightVerdict::Warn);
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|f| f.message.contains("chokidar"))
-        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| {
+                finding.category == FindingCategory::ModuleCompat
+                    && finding.message.contains("chokidar")
+            })
+            .expect("partial module coverage is disclosed");
+        assert_eq!(finding.severity, FindingSeverity::Warning);
+        assert!(finding.message.contains("partially supported"));
+        let remediation = finding.remediation.as_deref().unwrap();
+        assert!(remediation.contains("bounded recursive polling"));
+        assert!(remediation.contains("awaitWriteFinish"));
+        assert!(remediation.contains("Globs"));
     }
 
     #[test]
