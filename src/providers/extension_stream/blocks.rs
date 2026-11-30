@@ -8,12 +8,15 @@
 //! Successful terminal messages must also preserve every observed block type
 //! and every completed block payload. A terminal is not permission to replace
 //! a tool call after its completed preview has already been displayed.
-//! Tool IDs and names are bound at their first nonempty indexed preview, not
+//! Tool IDs and names are bound at their first nonempty preview, not
 //! just at the end: arguments may accumulate, but a preview cannot change the
 //! identity of the operation that stream consumers have already observed.
 //! Nonblank IDs cannot identify two different preview indices. Text/thinking
 //! deltas must agree with their snapshots, and later snapshots and successful
 //! terminals may extend, but never rewrite, an already observed text prefix.
+//! A populated message Start is itself an observed snapshot, even if no block
+//! events follow it. It binds the same identities and prefixes without marking
+//! those blocks as indexed or complete; their first indexed Start remains valid.
 
 use super::{MAX_BLOCKS, limit, protocol};
 use crate::error::Result;
@@ -27,6 +30,7 @@ enum Kind {
     Text,
     Thinking,
     Tool,
+    Opaque,
 }
 
 impl Kind {
@@ -36,6 +40,12 @@ impl Kind {
             (Self::Text, ContentBlock::Text(_))
                 | (Self::Thinking, ContentBlock::Thinking(_))
                 | (Self::Tool, ContentBlock::ToolCall(_))
+                | (
+                    Self::Opaque,
+                    ContentBlock::RedactedThinking(_)
+                        | ContentBlock::Image(_)
+                        | ContentBlock::Media(_)
+                )
         )
     }
 }
@@ -53,6 +63,10 @@ struct State {
     // A fixed-size commitment, not a retained copy of potentially huge tool
     // arguments or cumulative text. None denotes an unfinished preview.
     fingerprint: Option<[u8; 32]>,
+    // A message Start can seed a block before its first indexed event. Keep
+    // the last phase so an initial snapshot replay is distinct from replaying
+    // a delta that consumers have already observed.
+    phase: Option<Phase>,
 }
 
 // Keep identity commitments separate from completed-payload commitments. An
@@ -146,6 +160,47 @@ impl Ledger {
         }
     }
 
+    fn admit_start(&mut self, content: &[ContentBlock]) -> Result<()> {
+        if content.len() > MAX_BLOCKS {
+            return Err(limit());
+        }
+        if !self.entries.is_empty() {
+            return Err(protocol("message start received after observed content"));
+        }
+
+        // Prepare atomically: a duplicate identity in the initial snapshot
+        // must not leave a partially admitted ledger behind.
+        let mut seeded = Self::new();
+        for (index, block) in content.iter().enumerate() {
+            let (kind, fingerprint) = match block {
+                ContentBlock::Text(_) => (Kind::Text, None),
+                ContentBlock::Thinking(_) => (Kind::Thinking, None),
+                ContentBlock::ToolCall(call) => {
+                    let identity = seeded.observe_tool(index, call)?;
+                    seeded.tool_identities.resize(index + 1, None);
+                    seeded.tool_identities[index] = Some(identity);
+                    (Kind::Tool, None)
+                }
+                // These blocks have no incremental event form. Preserve the
+                // complete opaque payload that was already delivered.
+                ContentBlock::RedactedThinking(_)
+                | ContentBlock::Image(_)
+                | ContentBlock::Media(_) => (Kind::Opaque, Some(block_fingerprint(block)?)),
+            };
+            if let Some(text) = text_payload(block) {
+                seeded.text_prefixes.resize(index + 1, None);
+                seeded.text_prefixes[index] = Some(TextPrefix::new(text));
+            }
+            seeded.entries.push(Some(State {
+                kind,
+                fingerprint,
+                phase: None,
+            }));
+        }
+        *self = seeded;
+        Ok(())
+    }
+
     fn observe_tool(&self, index: usize, call: &ToolCall) -> Result<ToolIdentity> {
         let previous = self
             .tool_identities
@@ -187,9 +242,14 @@ impl Ledger {
             AssistantMessageEvent::TextEnd { .. } | AssistantMessageEvent::ThinkingEnd { .. } => {
                 None
             }
-            // Indexed Start events deliver only the index, not their text.
-            // They must not consume a prefix before the first actual delta.
-            _ => return Ok(None),
+            // An indexed Start does not itself deliver text. It still must
+            // preserve any prefix delivered by the enclosing message Start.
+            _ => {
+                if let Some(Some(previous)) = self.text_prefixes.get(index) {
+                    previous.check(text)?;
+                }
+                return Ok(None);
+            }
         };
         let before_delta = if let Some(delta) = delta {
             text.strip_suffix(delta).ok_or_else(|| {
@@ -199,9 +259,17 @@ impl Ledger {
             text
         };
         if let Some(Some(previous)) = self.text_prefixes.get(index) {
-            // A sparse stream can skip intervening updates, but the new
-            // delta cannot replay/overlap text that was already observed.
-            previous.check(before_delta)?;
+            let already_streamed = self
+                .entries
+                .get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|state| matches!(state.phase, Some(Phase::Delta | Phase::End)));
+            // A populated message Start may precede the first delta replaying
+            // that same initial text. The full snapshot must preserve the seed,
+            // but only an earlier indexed delta must precede the new delta.
+            // Later sparse updates may skip text, never replay or overlap it.
+            previous.check(if already_streamed { before_delta } else { text })?;
         }
         Ok(delta.map(|_| TextPrefix::new(text)))
     }
@@ -253,7 +321,8 @@ impl Ledger {
                 ..
             } => (*content_index, Kind::Tool, Phase::End, partial),
             E::Done { message, .. } => return self.admit_terminal(&message.content),
-            E::Start { .. } | E::Error { .. } => return Ok(()),
+            E::Start { partial } => return self.admit_start(&partial.content),
+            E::Error { .. } => return Ok(()),
         };
         // Check before index + 1 or any allocation, even when called without
         // the outer decoder's message-shape validation.
@@ -306,7 +375,7 @@ impl Ledger {
                     "content index changed block type during the stream",
                 ));
             }
-            if phase == Phase::Start {
+            if phase == Phase::Start && previous.phase.is_some() {
                 return Err(protocol(
                     "block start must precede other events for that index",
                 ));
@@ -338,7 +407,11 @@ impl Ledger {
             }
             self.text_prefixes[index] = Some(prefix);
         }
-        self.entries[index] = Some(State { kind, fingerprint });
+        self.entries[index] = Some(State {
+            kind,
+            fingerprint,
+            phase: Some(phase),
+        });
         Ok(())
     }
 
@@ -602,6 +675,7 @@ mod tests {
             Kind::Text => text("complete"),
             Kind::Thinking => thinking("complete"),
             Kind::Tool => ContentBlock::ToolCall(call()),
+            Kind::Opaque => panic!("opaque blocks have no indexed events"),
         }]);
         match (kind, phase) {
             (Kind::Text, Phase::Start) => E::TextStart {
@@ -646,6 +720,7 @@ mod tests {
                 tool_call: call(),
                 partial,
             },
+            (Kind::Opaque, _) => panic!("opaque blocks have no indexed events"),
         }
     }
 
@@ -988,7 +1063,7 @@ mod tests {
         blocks.push(match kind {
             Kind::Text => text(content),
             Kind::Thinking => thinking(content),
-            Kind::Tool => panic!("expected text or thinking"),
+            Kind::Tool | Kind::Opaque => panic!("expected text or thinking"),
         });
         let partial = message(blocks);
         match (kind, phase) {
@@ -1020,7 +1095,7 @@ mod tests {
                 content: content.into(),
                 partial,
             },
-            (Kind::Tool, _) => unreachable!(),
+            (Kind::Tool | Kind::Opaque, _) => unreachable!(),
         }
     }
 
@@ -1473,6 +1548,7 @@ mod tests {
                     arguments: json!({"path": "output.txt", "content": "final arguments"}),
                     ..call()
                 }),
+                Kind::Opaque => panic!("opaque blocks have no indexed events"),
             };
             let result = push(
                 &mut decoder,
@@ -1518,6 +1594,252 @@ mod tests {
             let output = push(&mut decoder, terminal(reason, vec![])).unwrap();
             assert!(matches!(&output[0], StreamEvent::Error { .. }));
             assert!(decoder.finished());
+        }
+    }
+
+    #[test]
+    fn populated_message_start_binds_tool_identity_before_indexed_previews() {
+        for change_name in [false, true] {
+            for next in [None, Some(Phase::Start), Some(Phase::Delta), Some(Phase::End)] {
+                let mut decoder = decoder();
+                push(
+                    &mut decoder,
+                    AssistantMessageEvent::Start {
+                        partial: message(vec![ContentBlock::ToolCall(call())]),
+                    },
+                )
+                .unwrap();
+                let mut changed = call();
+                if change_name {
+                    changed.name = "PRIVATE-CANARY".into();
+                } else {
+                    changed.id = "PRIVATE-CANARY".into();
+                }
+                let event = next.map_or_else(
+                    || {
+                        terminal(
+                            StopReason::ToolUse,
+                            vec![ContentBlock::ToolCall(changed.clone())],
+                        )
+                    },
+                    |phase| tool_preview(phase, changed.clone()),
+                );
+                reject(&mut decoder, event);
+            }
+        }
+    }
+
+    #[test]
+    fn populated_message_start_binds_prefixes_and_block_layout() {
+        for kind in [Kind::Text, Kind::Thinking] {
+            for next in [None, Some(Phase::Start), Some(Phase::Delta), Some(Phase::End)] {
+                let mut decoder = decoder();
+                let seeded = if kind == Kind::Text {
+                    text("seed 🦀")
+                } else {
+                    thinking("seed 🦀")
+                };
+                push(
+                    &mut decoder,
+                    AssistantMessageEvent::Start {
+                        partial: message(vec![seeded]),
+                    },
+                )
+                .unwrap();
+                let changed = if kind == Kind::Text {
+                    text("PRIVATE-CANARY")
+                } else {
+                    thinking("PRIVATE-CANARY")
+                };
+                let event = next.map_or_else(
+                    || terminal(StopReason::Stop, vec![changed]),
+                    |phase| text_preview(kind, 0, phase, "CANARY", "PRIVATE-CANARY"),
+                );
+                reject(&mut decoder, event);
+            }
+        }
+        for replacement in [vec![], vec![thinking("seed 🦀")]] {
+            let mut decoder = decoder();
+            push(
+                &mut decoder,
+                AssistantMessageEvent::Start {
+                    partial: message(vec![text("seed 🦀")]),
+                },
+            )
+            .unwrap();
+            reject(&mut decoder, terminal(StopReason::Stop, replacement));
+        }
+    }
+
+    #[test]
+    fn seeded_blocks_allow_their_first_indexed_start_and_incremental_completion() {
+        let mut incomplete = call();
+        incomplete.id.clear();
+        incomplete.arguments = Value::Null;
+        let initial = message(vec![
+            text("seed 🦀"),
+            thinking("reason"),
+            ContentBlock::ToolCall(incomplete),
+        ]);
+        let mut decoder = decoder();
+        push(
+            &mut decoder,
+            AssistantMessageEvent::Start {
+                partial: Arc::clone(&initial),
+            },
+        )
+        .unwrap();
+        for event in [
+            AssistantMessageEvent::TextStart {
+                content_index: 0,
+                partial: Arc::clone(&initial),
+            },
+            AssistantMessageEvent::ThinkingStart {
+                content_index: 1,
+                partial: Arc::clone(&initial),
+            },
+            AssistantMessageEvent::ToolCallStart {
+                content_index: 2,
+                partial: Arc::clone(&initial),
+            },
+            text_preview(Kind::Text, 0, Phase::Delta, "!", "seed 🦀!"),
+            text_preview(Kind::Thinking, 1, Phase::End, "", "reason completed"),
+            indexed_tool_preview(2, Phase::End, call()),
+        ] {
+            push(&mut decoder, event).unwrap();
+        }
+        let output = push(
+            &mut decoder,
+            terminal(
+                StopReason::ToolUse,
+                vec![
+                    text("seed 🦀!"),
+                    thinking("reason completed"),
+                    ContentBlock::ToolCall(call()),
+                ],
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            &output[0],
+            StreamEvent::Done {
+                reason: StopReason::ToolUse,
+                message,
+            } if message.content.len() == 3
+        ));
+    }
+
+    #[test]
+    fn seeded_text_replay_is_allowed_only_before_the_first_indexed_delta() {
+        for kind in [Kind::Text, Kind::Thinking] {
+            for emit_start in [false, true] {
+                let mut decoder = decoder();
+                let seeded = if kind == Kind::Text {
+                    text("seed 🦀")
+                } else {
+                    thinking("seed 🦀")
+                };
+                push(
+                    &mut decoder,
+                    AssistantMessageEvent::Start {
+                        partial: message(vec![seeded]),
+                    },
+                )
+                .unwrap();
+                if emit_start {
+                    push(
+                        &mut decoder,
+                        text_preview(kind, 0, Phase::Start, "", "seed 🦀"),
+                    )
+                    .unwrap();
+                }
+                // Existing providers can seed their full first text snapshot
+                // before delivering the first delta that describes that text.
+                for (delta, content) in [("seed 🦀", "seed 🦀"), ("!", "seed 🦀!")] {
+                    push(
+                        &mut decoder,
+                        text_preview(kind, 0, Phase::Delta, delta, content),
+                    )
+                    .unwrap();
+                }
+                assert!(!decoder.finished());
+                // The initial replay exception must not admit later overlap.
+                reject(
+                    &mut decoder,
+                    text_preview(kind, 0, Phase::Delta, "seed 🦀!", "seed 🦀!"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn initial_snapshot_rejects_duplicate_tool_ids_without_partial_admission() {
+        let mut ledger = Ledger::new();
+        let duplicate = AssistantMessageEvent::Start {
+            partial: message(vec![
+                ContentBlock::ToolCall(call()),
+                text("intervening content"),
+                ContentBlock::ToolCall(call()),
+            ]),
+        };
+        assert!(ledger.admit(&duplicate).is_err());
+        assert!(ledger.entries.is_empty());
+        assert!(ledger.tool_identities.is_empty());
+        assert!(ledger.text_prefixes.is_empty());
+        reject(&mut decoder(), duplicate);
+        ledger
+            .admit(&AssistantMessageEvent::Start {
+                partial: message(vec![ContentBlock::ToolCall(call())]),
+            })
+            .unwrap();
+        ledger
+            .admit(&terminal(
+                StopReason::ToolUse,
+                vec![ContentBlock::ToolCall(call())],
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn initial_opaque_blocks_must_survive_success_but_not_failure() {
+        for block in [
+            json!({"type":"image", "data":"YQ==", "mimeType":"image/png"}),
+            json!({"type":"media", "data":"YQ==", "mimeType":"audio/wav", "name":"sample.wav"}),
+            json!({"type":"redacted_thinking", "data":"opaque-signature"}),
+        ] {
+            let original: ContentBlock = serde_json::from_value(block.clone()).unwrap();
+            let mut changed = block;
+            changed["data"] = json!("PRIVATE-CANARY");
+            let changed: ContentBlock = serde_json::from_value(changed).unwrap();
+            for replacement in [vec![], vec![changed], vec![text("replacement")]] {
+                let mut decoder = decoder();
+                push(
+                    &mut decoder,
+                    AssistantMessageEvent::Start {
+                        partial: message(vec![original.clone()]),
+                    },
+                )
+                .unwrap();
+                reject(&mut decoder, terminal(StopReason::Stop, replacement));
+            }
+            for reason in [StopReason::Stop, StopReason::Error, StopReason::Aborted] {
+                let mut decoder = decoder();
+                push(
+                    &mut decoder,
+                    AssistantMessageEvent::Start {
+                        partial: message(vec![original.clone()]),
+                    },
+                )
+                .unwrap();
+                let content = if reason == StopReason::Stop {
+                    vec![original.clone(), text("additional final block")]
+                } else {
+                    vec![]
+                };
+                let output = push(&mut decoder, terminal(reason, content)).unwrap();
+                assert_eq!(output.len(), 1);
+                assert!(decoder.finished());
+            }
         }
     }
 

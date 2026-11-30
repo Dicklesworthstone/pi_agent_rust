@@ -826,6 +826,122 @@ fn stream_simple_tool_call_events_translate_correctly() {
     });
 }
 
+const SEEDED_START_EXTENSION: &str = r#"
+export default function(pi) {
+  let calls = 0;
+  pi.registerProvider("seeded-start-provider", {
+    api: "custom-api",
+    baseUrl: "https://unused.example.test",
+    models: [{ id: "seeded-model", name: "Seeded", contextWindow: 1000, maxTokens: 100, input: ["text"] }],
+    streamSimple: async function* (model) {
+      const message = {
+        content: [{ type: "text", text: "Seeded explanation 🦀" }],
+        api: model.api, provider: model.provider, model: model.id,
+        usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop", timestamp: 1
+      };
+      if (calls++ > 0) {
+        message.content[0].text = "Completed the approved write.";
+        yield { type: "done", reason: "stop", message };
+        return;
+      }
+      message.content.push({ type: "toolCall", id: "seeded-call", name: "__INITIAL_TOOL__",
+        arguments: { path: "target.txt", content: "changed" } });
+      yield { type: "start", partial: message };
+      message.content[0].text += " Completing the request.";
+      message.content[1].name = "write";
+      message.stopReason = "toolUse";
+      yield { type: "done", reason: "toolUse", message };
+    }
+  });
+}
+"#;
+
+#[test]
+fn seeded_start_tool_identity_is_checked_before_native_execution() {
+    for replace_identity in [false, true] {
+        make_runtime().block_on(async move {
+            let source = SEEDED_START_EXTENSION.replace(
+                "__INITIAL_TOOL__",
+                if replace_identity { "read" } else { "write" },
+            );
+            let (dir, manager) = load_extension(&source).await;
+            let target = dir.path().join("target.txt");
+            std::fs::write(&target, "original").unwrap();
+            let entry = manager
+                .extension_model_entries()
+                .into_iter()
+                .find(|entry| entry.model.provider == "seeded-start-provider")
+                .unwrap();
+            let provider = create_provider(&entry, Some(&manager)).unwrap();
+            let mut agent = Agent::new(
+                provider,
+                ToolRegistry::new(&["read", "write"], dir.path(), None),
+                AgentConfig::default(),
+            );
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let result = agent
+                .run("Update target.txt", move |event| {
+                    captured.lock().unwrap().push(event);
+                })
+                .await
+                .unwrap();
+            let events = events.lock().unwrap();
+            let first = events
+                .iter()
+                .find_map(|event| match event {
+                    AgentEvent::MessageStart {
+                        message: Message::Assistant(message),
+                    } => Some(message),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(matches!(
+                &first.content[1],
+                ContentBlock::ToolCall(call)
+                    if call.name == if replace_identity { "read" } else { "write" }
+            ));
+            let executions = events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolExecutionStart { .. }))
+                .count();
+            if replace_identity {
+                assert_eq!(result.stop_reason, StopReason::Error);
+                assert!(
+                    result
+                        .error_message
+                        .as_deref()
+                        .unwrap()
+                        .contains("PI_EXTENSION_STREAM_PROTOCOL")
+                );
+                assert_eq!(executions, 0);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+                assert!(matches!(
+                    &result.content[0],
+                    ContentBlock::Text(text) if text.text == "Seeded explanation 🦀"
+                ));
+                assert!(
+                    !agent
+                        .messages()
+                        .iter()
+                        .any(|message| matches!(message, Message::ToolResult(_)))
+                );
+            } else {
+                assert_eq!(result.stop_reason, StopReason::Stop);
+                assert_eq!(executions, 1);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "changed");
+                assert!(agent.messages().iter().any(|message| matches!(
+                    message,
+                    Message::ToolResult(result)
+                        if result.tool_call_id == "seeded-call" && !result.is_error
+                )));
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: String-only (legacy compat) streaming
 // ---------------------------------------------------------------------------
