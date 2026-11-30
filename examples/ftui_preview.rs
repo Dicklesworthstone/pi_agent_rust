@@ -37,7 +37,9 @@ fn main() -> std::io::Result<()> {
         for command in submit_rx {
             let prompt = match command {
                 UiCommand::Prompt(prompt) => prompt,
-                UiCommand::SetModel { provider, model, .. } => {
+                UiCommand::SetModel {
+                    provider, model, ..
+                } => {
                     let _ = agent_tx.send(PiMsg::System(format!(
                         "(fake agent) pretending to switch to {provider}/{model}"
                     )));

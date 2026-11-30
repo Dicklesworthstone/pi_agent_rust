@@ -1116,8 +1116,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
                 &session.header,
                 &session.entries,
             )?;
-            let allowed =
-                model_choices_for_workspace(registry.models().to_vec(), config, &cwd);
+            let allowed = model_choices_for_workspace(registry.models().to_vec(), config, &cwd);
             let ready: Vec<_> = allowed
                 .iter()
                 .filter(|entry| model_entry_is_ready(entry))
@@ -5653,8 +5652,13 @@ mod tests {
             if expected_provider == "anthropic" {
                 assert!(selected.fallback_message.is_none());
             } else {
-                let warning = selected.fallback_message.expect("explain missing credentials");
-                assert!(warning.contains("default_provider 'anthropic'"), "{warning}");
+                let warning = selected
+                    .fallback_message
+                    .expect("explain missing credentials");
+                assert!(
+                    warning.contains("default_provider 'anthropic'"),
+                    "{warning}"
+                );
                 assert!(warning.contains("openai-codex/gpt-5.6-sol"), "{warning}");
                 assert!(warning.contains("credentials"), "{warning}");
             }
@@ -5706,8 +5710,13 @@ mod tests {
             if exclude_provider {
                 assert_eq!(selected.model_entry.model.provider, "openai-codex");
                 assert_eq!(selected.thinking_level, model::ThinkingLevel::Low);
-                let warning = selected.fallback_message.expect("explain the scoped fallback");
-                assert!(warning.contains("default_provider 'anthropic'"), "{warning}");
+                let warning = selected
+                    .fallback_message
+                    .expect("explain the scoped fallback");
+                assert!(
+                    warning.contains("default_provider 'anthropic'"),
+                    "{warning}"
+                );
                 assert!(warning.contains("openai-codex/gpt-5.6-sol"), "{warning}");
                 assert!(warning.contains("enabled_models/--models"), "{warning}");
             } else {
@@ -5756,7 +5765,10 @@ mod tests {
                         warning.contains(&format!("default_provider '{provider}'")),
                         "{warning}"
                     );
-                    assert!(warning.contains(&format!("{competitor}/shared")), "{warning}");
+                    assert!(
+                        warning.contains(&format!("{competitor}/shared")),
+                        "{warning}"
+                    );
                 }
             }
         }
@@ -5824,7 +5836,11 @@ mod tests {
             assert_eq!(selected.model_entry.model.id, "gpt-5.6", "{source}");
             assert!(selected.fallback_message.is_none(), "{source}");
             if matches!(source, "saved" | "role") {
-                assert_eq!(selected.thinking_level, model::ThinkingLevel::Low, "{source}");
+                assert_eq!(
+                    selected.thinking_level,
+                    model::ThinkingLevel::Low,
+                    "{source}"
+                );
             }
         }
     }
@@ -5859,15 +5875,9 @@ mod tests {
         let cli = cli::Cli::parse_from(["pi"]);
         let mut session = Session::in_memory();
         session.header.cwd.clone_from(&original);
-        let selected = select_model_and_thinking(
-            &cli,
-            &config,
-            &session,
-            &registry,
-            &[],
-            dir.path(),
-        )
-        .expect("the original workdir permits the configured provider");
+        let selected =
+            select_model_and_thinking(&cli, &config, &session, &registry, &[], dir.path())
+                .expect("the original workdir permits the configured provider");
         assert_eq!(selected.model_entry.model.provider, "anthropic");
         assert!(selected.fallback_message.is_none());
 
@@ -5879,35 +5889,29 @@ mod tests {
                 "cwd": attached,
             })),
         );
-        let selected = select_model_and_thinking(
-            &cli,
-            &config,
-            &session,
-            &registry,
-            &[],
-            dir.path(),
-        )
-        .expect("the attached workdir's policy supplies the allowed fallback");
+        let selected =
+            select_model_and_thinking(&cli, &config, &session, &registry, &[], dir.path())
+                .expect("the attached workdir's policy supplies the allowed fallback");
         assert_eq!(session.header.cwd, original, "retain provenance");
         assert_eq!(selected.model_entry.model.provider, "openai");
-        let warning = selected.fallback_message.expect("explain the policy substitution");
-        assert!(warning.contains("default_provider 'anthropic'"), "{warning}");
+        let warning = selected
+            .fallback_message
+            .expect("explain the policy substitution");
+        assert!(
+            warning.contains("default_provider 'anthropic'"),
+            "{warning}"
+        );
         assert!(warning.contains("openai/gpt-5.6"), "{warning}");
 
-        config.disabled_providers =
-            Some(vec!["openai-codex".to_string(), "openai".to_string()]);
-        let error = select_model_and_thinking(
-            &cli,
-            &config,
-            &session,
-            &registry,
-            &[],
-            dir.path(),
-        )
-        .expect_err("an empty allowed pool cannot escape into global catalog defaults");
+        config.disabled_providers = Some(vec!["openai-codex".to_string(), "openai".to_string()]);
+        let error = select_model_and_thinking(&cli, &config, &session, &registry, &[], dir.path())
+            .expect_err("an empty allowed pool cannot escape into global catalog defaults");
         let message = error.to_string();
         assert!(message.contains("[MODEL_SCOPE_DISABLED]"), "{message}");
-        assert!(message.contains("default_provider 'anthropic'"), "{message}");
+        assert!(
+            message.contains("default_provider 'anthropic'"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -5948,7 +5952,10 @@ mod tests {
             let warning = selected
                 .fallback_message
                 .expect("empty or retired namespace must not borrow its native alias");
-            assert!(warning.contains("default_provider 'open-router'"), "{warning}");
+            assert!(
+                warning.contains("default_provider 'open-router'"),
+                "{warning}"
+            );
             assert!(warning.contains("openai-codex/gpt-5.6-sol"), "{warning}");
         }
     }
@@ -5965,18 +5972,17 @@ mod tests {
         };
         let cli = cli::Cli::parse_from(["pi"]);
         let session = Session::in_memory();
-        let selected = select_model_and_thinking(
-            &cli,
-            &config,
-            &session,
-            &registry,
-            &[],
-            Path::new("/tmp"),
-        )
-        .expect("an unavailable provider preference retains the automatic fallback");
+        let selected =
+            select_model_and_thinking(&cli, &config, &session, &registry, &[], Path::new("/tmp"))
+                .expect("an unavailable provider preference retains the automatic fallback");
         assert_eq!(selected.model_entry.model.provider, "openai-codex");
-        let warning = selected.fallback_message.expect("unknown provider must not be ignored");
-        assert!(warning.contains("default_provider 'missing-provider'"), "{warning}");
+        let warning = selected
+            .fallback_message
+            .expect("unknown provider must not be ignored");
+        assert!(
+            warning.contains("default_provider 'missing-provider'"),
+            "{warning}"
+        );
         assert!(warning.contains("openai-codex/gpt-5.6-sol"), "{warning}");
         assert!(warning.contains("--list-models"), "{warning}");
 
@@ -6000,7 +6006,10 @@ mod tests {
                 assert_eq!(selected.model_entry.model.provider, "frontend-provider");
                 assert_eq!(selected.model_entry.model.id, "allowed");
             } else {
-                assert!(result.is_err(), "an empty frontend pool must not select Anthropic");
+                assert!(
+                    result.is_err(),
+                    "an empty frontend pool must not select Anthropic"
+                );
             }
         }
     }

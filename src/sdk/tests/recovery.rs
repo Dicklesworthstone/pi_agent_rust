@@ -2174,7 +2174,11 @@ fn model_and_thinking_selection_commits_one_clamped_durable_transition() {
             usize::from(reasoning),
             "no intermediate reasoning setting may be saved"
         );
-        assert!(saved.active_failover_provenance_for_current_path().is_none());
+        assert!(
+            saved
+                .active_failover_provenance_for_current_path()
+                .is_none()
+        );
 
         run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
             .expect("repeated selection is idempotent");
@@ -2190,8 +2194,7 @@ fn rejected_combined_selection_preserves_model_thinking_and_fallback() {
     for fail_save in [false, true] {
         let dir = tempdir().unwrap();
         let mut handle = saving_fallback_selection_handle(dir.path());
-        let mut entry =
-            crate::models::ad_hoc_model_entry("openai", "selection-reasoning").unwrap();
+        let mut entry = crate::models::ad_hoc_model_entry("openai", "selection-reasoning").unwrap();
         entry.model.reasoning = true;
         entry.api_key = Some("fixture-key".to_string()); // ubs:ignore test fixture credential
         handle
@@ -2218,9 +2221,8 @@ fn rejected_combined_selection_preserves_model_thinking_and_fallback() {
         } else {
             "unregistered-selection"
         };
-        let error =
-            run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
-                .expect_err("an incomplete combined selection must be refused");
+        let error = run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+            .expect_err("an incomplete combined selection must be refused");
 
         assert_eq!(error.is_session_persistence(), fail_save);
         assert_eq!(handle.model(), original_model);

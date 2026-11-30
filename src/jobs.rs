@@ -9054,21 +9054,23 @@ mod tests {
                 .unwrap()
         };
         futures::executor::block_on(async {
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let held = hub.lock().unwrap();
-            let shutdown = scope.begin_shutdown().unwrap();
-            let mut signal = Box::pin(scope.wait_for_shutdown());
-            assert!(
-                std::future::Future::poll(signal.as_mut(), &mut cx).is_ready(),
-                "retirement is visible before the busy hub unlocks"
-            );
-            assert_eq!(
-                held.get(&child.id).unwrap().status,
-                crate::agent_hub::ChildStatus::Starting
-            );
-            let mut finish = Box::pin(shutdown.finish());
-            assert!(std::future::Future::poll(finish.as_mut(), &mut cx).is_pending());
-            drop(held);
+            let finish = {
+                let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                let held = hub.lock().unwrap();
+                let shutdown = scope.begin_shutdown().unwrap();
+                let mut signal = Box::pin(scope.wait_for_shutdown());
+                assert!(
+                    std::future::Future::poll(signal.as_mut(), &mut cx).is_ready(),
+                    "retirement is visible before the busy hub unlocks"
+                );
+                assert_eq!(
+                    held.get(&child.id).unwrap().status,
+                    crate::agent_hub::ChildStatus::Starting
+                );
+                let mut finish = Box::pin(shutdown.finish());
+                assert!(std::future::Future::poll(finish.as_mut(), &mut cx).is_pending());
+                finish
+            };
             finish.await.unwrap();
         });
         assert_eq!(

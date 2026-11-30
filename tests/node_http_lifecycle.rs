@@ -1,6 +1,6 @@
 //! Terminal ownership for node:http relay requests (issue #270).
 //! The shared cases replace fetch's I/O boundary and use a small upload limit.
-//! The runtime tests also check cancellation of PiJS streaming hostcalls after headers.
+//! The runtime tests also check cancellation of `PiJS` streaming hostcalls after headers.
 
 use pi::extensions_js::PiJsRuntime;
 use pi::http_shim::NODE_HTTP_JS;

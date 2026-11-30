@@ -4926,7 +4926,12 @@ impl PiFtuiModel {
         // Locate the formatter's option rows by structure, not by searching
         // model-authored question/description text for a numeric prefix.
         let mut option_line = 2
-            + question.header.as_deref().unwrap_or("ask").matches('\n').count()
+            + question
+                .header
+                .as_deref()
+                .unwrap_or("ask")
+                .matches('\n')
+                .count()
             + question.question.trim().matches('\n').count();
         let mut focused_line = None;
         for (i, option) in question.options.iter().enumerate() {
@@ -8847,10 +8852,8 @@ impl PiFtuiModel {
                     .lines()
                     .take(focus.line)
                     .map(|line| {
-                        let line = ftui::text::Line::styled(
-                            line.to_string(),
-                            entry.role.style(&palette),
-                        );
+                        let line =
+                            ftui::text::Line::styled(line.to_string(), entry.role.style(&palette));
                         wrap_body_line(&line, wrap_width, &theme).len()
                     })
                     .sum();
@@ -9812,8 +9815,7 @@ impl PiFtuiModel {
             // Conversation body with tail-follow scroll. `scroll_from_tail
             // == 0` sticks to the bottom; scrolling up pins an offset
             // measured from the tail so streaming appends don't yank the view.
-            let (body_text, focused_row) =
-                self.conversation_text_scoped(regions.body.width, scope);
+            let (body_text, focused_row) = self.conversation_text_scoped(regions.body.width, scope);
             let total_lines = body_text.lines().len();
             let visible = usize::from(regions.body.height).max(1);
             // Record the authoritative total for update()'s scroll clamping
@@ -21632,7 +21634,9 @@ mod tests {
             );
 
             let (events, receiver) = mpsc::channel();
-            assert!(!run_set_model_command(&mut handle, &provider, &model, thinking, &events).await);
+            assert!(
+                !run_set_model_command(&mut handle, &provider, &model, thinking, &events).await
+            );
             assert_eq!(handle.model(), original_model);
             assert_eq!(handle.thinking_level(), original_thinking);
             assert!(matches!(receiver.try_recv().unwrap(), PiMsg::AgentError(_)));
@@ -22707,9 +22711,8 @@ mod tests {
             );
             assert!(reply_rx.try_recv().is_err(), "navigation must not answer");
         }
-        let card = &sim.model().transcript
-            [sim.model().active_ask.as_ref().unwrap().card_entry]
-            .text;
+        let card =
+            &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
         assert!(card.contains("  1) header text, not an option"));
         assert!(card.contains("  2) description text, not an option"));
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
@@ -22825,7 +22828,10 @@ mod tests {
         let rendered = buffer_text(sim.capture_frame(20, 8), 20, 8);
         assert!(rendered.contains("> 1) choice-1"), "{rendered:?}");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-        assert_eq!(reply_rx.try_recv().unwrap().value, Some(serde_json::json!(1)));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!(1))
+        );
         assert!(sim.model().prompt_viewport_focus.is_none());
     }
 
@@ -22895,7 +22901,11 @@ mod tests {
             }
             sim.send(PiFtuiMsg::Agent(PiMsg::System("later notice".into())));
             let original_card = if extension {
-                sim.model().active_ext_navigation.as_ref().unwrap().card_entry
+                sim.model()
+                    .active_ext_navigation
+                    .as_ref()
+                    .unwrap()
+                    .card_entry
             } else {
                 sim.model().active_ask.as_ref().unwrap().card_entry
             };
@@ -22906,14 +22916,22 @@ mod tests {
                 output: Some("second result".into()),
             }));
             let current_card = if extension {
-                sim.model().active_ext_navigation.as_ref().unwrap().card_entry
+                sim.model()
+                    .active_ext_navigation
+                    .as_ref()
+                    .unwrap()
+                    .card_entry
             } else {
                 sim.model().active_ask.as_ref().unwrap().card_entry
             };
             assert_eq!(current_card + 1, original_card);
             sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
             assert_eq!(sim.model().transcript.last().unwrap().text, "later notice");
-            assert!(sim.model().transcript[current_card].text.contains("> 2) second"));
+            assert!(
+                sim.model().transcript[current_card]
+                    .text
+                    .contains("> 2) second")
+            );
             let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
             assert!(rendered.contains("> 2) second"), "{rendered:?}");
         }
@@ -32662,7 +32680,8 @@ mod tests {
                 provider,
                 model,
                 thinking,
-            } = commands.try_recv().unwrap() else {
+            } = commands.try_recv().unwrap()
+            else {
                 panic!("explicit model names are validated by the driver");
             };
             assert!(
