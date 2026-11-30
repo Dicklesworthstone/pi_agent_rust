@@ -8031,10 +8031,8 @@ mod tests {
                     .model_registry
                     .merge_extension_entries(vec![stale.clone()])
                     .expect("register extension model");
-                options.available_models = vec![
-                    stale.clone(),
-                    ready_selection_model("openrouter", "shared"),
-                ];
+                options.available_models =
+                    vec![stale.clone(), ready_selection_model("openrouter", "shared")];
                 let bindings = if active {
                     vec![crate::models::ExtensionProviderBinding {
                         provider: "open-router".to_string(),
@@ -8052,7 +8050,9 @@ mod tests {
                 assert_eq!(selected.model_entry.model.provider, "openrouter");
                 assert_eq!(selected.model_entry.model.id, "shared");
                 if preferred.is_some() {
-                    let warning = selected.fallback_message.expect("provider fallback warning");
+                    let warning = selected
+                        .fallback_message
+                        .expect("provider fallback warning");
                     assert!(warning.contains("default_provider 'open-router'"));
                     assert!(warning.contains("openrouter/shared"));
                     assert!(warning.contains("--provider/--model"));
@@ -8350,7 +8350,10 @@ mod tests {
                 )
                 .expect("live extension destination");
                 assert_eq!(selected.model_entry.model.provider, provider);
-                assert_eq!(selected.model_entry.model.base_url, extension.model.base_url);
+                assert_eq!(
+                    selected.model_entry.model.base_url,
+                    extension.model.base_url
+                );
 
                 let bindings = if active {
                     vec![crate::models::ExtensionProviderBinding {

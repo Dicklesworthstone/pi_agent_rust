@@ -868,7 +868,10 @@ mod tests {
         status: u16,
         response_body: String,
     ) -> (Client, tempfile::TempDir) {
-        playback_client(test_name, vec![token_exchange_interaction(status, response_body)])
+        playback_client(
+            test_name,
+            vec![token_exchange_interaction(status, response_body)],
+        )
     }
 
     fn token_exchange_interaction(status: u16, response_body: String) -> Interaction {
