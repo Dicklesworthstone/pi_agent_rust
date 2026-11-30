@@ -2119,6 +2119,129 @@ fn rejected_model_selection_keeps_the_previous_fallback_cycle() {
     assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
 }
 
+#[test]
+fn model_and_thinking_selection_commits_one_clamped_durable_transition() {
+    use crate::model::ThinkingLevel;
+    use crate::session::SessionEntry;
+
+    for (model, reasoning, expected) in [
+        ("selection-reasoning", true, ThinkingLevel::High),
+        ("selection-plain", false, ThinkingLevel::Off),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut handle = saving_fallback_selection_handle(dir.path());
+        let mut entry = crate::models::ad_hoc_model_entry("openai", model).unwrap();
+        entry.model.reasoning = reasoning;
+        entry.api_key = Some("fixture-key".to_string()); // ubs:ignore test fixture credential
+        handle
+            .session
+            .set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry]));
+        let (path, before) = {
+            let store = handle.session_store();
+            let session = store.try_lock().unwrap();
+            (session.path.clone().unwrap(), session.entries.len())
+        };
+
+        run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+            .expect("model and reasoning commit together");
+        assert_eq!(handle.model(), ("openai".to_string(), model.to_string()));
+        assert_eq!(handle.thinking_level(), Some(expected));
+        assert!(handle.failover_state.primary().is_none());
+
+        let saved = run_async(Session::open(&path.display().to_string())).unwrap();
+        assert_eq!(
+            saved.effective_model_for_current_path(),
+            Some(("openai".to_string(), model.to_string()))
+        );
+        assert_eq!(
+            saved.effective_thinking_level_for_current_path(),
+            Some(expected.to_string())
+        );
+        let added = &saved.entries[before..];
+        assert_eq!(
+            added
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ModelChange(_)))
+                .count(),
+            1,
+            "one requested model selection"
+        );
+        assert_eq!(
+            added
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ThinkingLevelChange(_)))
+                .count(),
+            usize::from(reasoning),
+            "no intermediate reasoning setting may be saved"
+        );
+        assert!(saved.active_failover_provenance_for_current_path().is_none());
+
+        run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+            .expect("repeated selection is idempotent");
+        let repeated = run_async(Session::open(&path.display().to_string())).unwrap();
+        assert_eq!(repeated.entries.len(), saved.entries.len());
+    }
+}
+
+#[test]
+fn rejected_combined_selection_preserves_model_thinking_and_fallback() {
+    use crate::model::ThinkingLevel;
+
+    for fail_save in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut handle = saving_fallback_selection_handle(dir.path());
+        let mut entry =
+            crate::models::ad_hoc_model_entry("openai", "selection-reasoning").unwrap();
+        entry.model.reasoning = true;
+        entry.api_key = Some("fixture-key".to_string()); // ubs:ignore test fixture credential
+        handle
+            .session
+            .set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry]));
+        let original_model = handle.model();
+        let original_thinking = handle.thinking_level();
+        let path = handle
+            .session_store()
+            .try_lock()
+            .unwrap()
+            .path
+            .clone()
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let before = handle.session_store().try_lock().unwrap().entries.len();
+        if fail_save {
+            let blocked = dir.path().join("blocked-combined-selection.jsonl");
+            std::fs::create_dir(&blocked).unwrap();
+            handle.session_store().try_lock().unwrap().path = Some(blocked);
+        }
+        let model = if fail_save {
+            "selection-reasoning"
+        } else {
+            "unregistered-selection"
+        };
+        let error =
+            run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+                .expect_err("an incomplete combined selection must be refused");
+
+        assert_eq!(error.is_session_persistence(), fail_save);
+        assert_eq!(handle.model(), original_model);
+        assert_eq!(handle.thinking_level(), original_thinking);
+        assert_eq!(
+            handle.failover_state.lifecycle_id(),
+            Some("selection-fixture")
+        );
+        assert_eq!(handle.failover_state.chain_position(), 2);
+        assert_eq!(
+            handle.session_store().try_lock().unwrap().entries.len(),
+            before
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            handle.session.ensure_provider_reentry_allowed().is_err(),
+            fail_save
+        );
+    }
+}
+
 fn assert_quarantined_entrypoints(handle: &mut AgentSessionHandle, calls: &AtomicUsize) {
     let before = calls.load(Ordering::SeqCst);
     for entrypoint in ENTRYPOINTS {

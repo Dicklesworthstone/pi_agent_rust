@@ -1878,8 +1878,12 @@ pub enum UiCommand {
     RestoredGoalInput(goal_control::RestoredInput),
     /// Consume the driver's prepared CLI attachment message exactly once.
     InitialPrompt,
-    /// Switch the session's active model (`/model provider/model`).
-    SetModel { provider: String, model: String },
+    /// Switch the model and optional reasoning level in one transaction.
+    SetModel {
+        provider: String,
+        model: String,
+        thinking: Option<crate::model::ThinkingLevel>,
+    },
     /// Read effective settings from the live session for `/settings` or F2.
     Settings,
     /// Save one preference, then apply it to the existing live session.
@@ -5886,12 +5890,11 @@ impl PiFtuiModel {
                             format!("switching model to {target} ..."),
                         );
                         self.begin_busy(format!("switching model to {target} ..."));
-                        self.send_command(UiCommand::SetModel { provider, model });
-                        // The driver runs commands in order: the level
-                        // applies to the model just selected.
-                        if let Some(level) = level {
-                            self.send_command(UiCommand::SetThinking(Some(level)));
-                        }
+                        self.send_command(UiCommand::SetModel {
+                            provider,
+                            model,
+                            thinking: level,
+                        });
                     }
                     Err(message) => self.push_entry(EntryRole::Error, message),
                 }
@@ -6829,6 +6832,7 @@ impl PiFtuiModel {
                     self.send_command(UiCommand::SetModel {
                         provider: provider.to_string(),
                         model: model.to_string(),
+                        thinking: None,
                     });
                 } else {
                     self.push_entry(EntryRole::Error, format!("malformed model entry: {choice}"));
@@ -12393,9 +12397,13 @@ pub(crate) async fn run_set_model_command(
     handle: &mut crate::sdk::AgentSessionHandle,
     provider: &str,
     model: &str,
+    thinking: Option<crate::model::ThinkingLevel>,
     agent_tx: &Sender<PiMsg>,
 ) -> bool {
-    let result = handle.set_model(provider, model).await;
+    let result = match thinking {
+        Some(level) => handle.set_model_with_thinking(provider, model, level).await,
+        None => handle.set_model(provider, model).await,
+    };
     let selected = result.is_ok();
     let msg = match result {
         Ok(()) => {
@@ -12405,7 +12413,12 @@ pub(crate) async fn run_set_model_command(
                 || format!("{provider}/{model}"),
                 |entry| entry.model.display_label(),
             );
-            PiMsg::System(format!("model set to {label}"))
+            if thinking.is_some() {
+                let level = handle.thinking_level().unwrap_or_default();
+                PiMsg::System(format!("model set to {label}; thinking: {level}"))
+            } else {
+                PiMsg::System(format!("model set to {label}"))
+            }
         }
         Err(err) => PiMsg::AgentError(format!("model switch: {err}")),
     };
@@ -13474,7 +13487,7 @@ async fn run_cycle_model_command(
         )));
         return false;
     };
-    run_set_model_command(handle, provider, model, agent_tx).await
+    run_set_model_command(handle, provider, model, None, agent_tx).await
 }
 
 /// Handle `AppAction::CycleThinkingLevel` (shift+tab): step to the next
@@ -15109,8 +15122,8 @@ pub fn run(
                             )
                             .await;
                         }
-                        Ok(UiCommand::SetModel { provider, model }) => {
-                            if run_set_model_command(&mut handle, &provider, &model, &agent_tx).await {
+                        Ok(UiCommand::SetModel { provider, model, thinking }) => {
+                            if run_set_model_command(&mut handle, &provider, &model, thinking, &agent_tx).await {
                                 plans.forget_model_restore();
                             }
                         }
@@ -21372,6 +21385,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "openai".into(),
                 model: "gpt-5".into(),
+                thinking: None,
             }
         );
         // Bad spec: error entry, nothing sent.
@@ -21456,13 +21470,11 @@ mod tests {
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert_eq!(
             submit_rx.try_iter().collect::<Vec<_>>(),
-            [
-                UiCommand::SetModel {
-                    provider: "anthropic".into(),
-                    model: "claude-sonnet-5".into(),
-                },
-                UiCommand::SetThinking(Some(crate::model::ThinkingLevel::Low)),
-            ]
+            [UiCommand::SetModel {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-5".into(),
+                thinking: Some(crate::model::ThinkingLevel::Low),
+            }]
         );
         // OMP's `/models` alias takes the same selector.
         type_str(&mut sim, "/models sonnet");
@@ -21472,8 +21484,45 @@ mod tests {
             [UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-sonnet-5".into(),
+                thinking: None,
             }]
         );
+    }
+
+    #[test]
+    fn rejected_model_selector_cannot_apply_its_reasoning_to_the_old_model() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut handle = native_prompt_handle(Arc::new(NativePromptProbe::default()));
+            let original_model = handle.model();
+            let original_thinking = handle.thinking_level();
+            let (_agent_tx, rx) = mpsc::channel();
+            let (submit_tx, submit_rx) = mpsc::channel();
+            let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+            model.route_model_command("missing-provider/missing-model:high");
+            let UiCommand::SetModel {
+                provider,
+                model,
+                thinking,
+            } = submit_rx.try_recv().expect("selection reaches the driver")
+            else {
+                panic!("expected one combined selection");
+            };
+            assert_eq!(thinking, Some(crate::model::ThinkingLevel::High));
+            assert!(
+                submit_rx.try_recv().is_err(),
+                "reasoning must never be queued as an independent mutation"
+            );
+
+            let (events, receiver) = mpsc::channel();
+            assert!(!run_set_model_command(&mut handle, &provider, &model, thinking, &events).await);
+            assert_eq!(handle.model(), original_model);
+            assert_eq!(handle.thinking_level(), original_thinking);
+            assert!(matches!(receiver.try_recv().unwrap(), PiMsg::AgentError(_)));
+            assert!(receiver.try_recv().is_err());
+        });
     }
 
     /// OMP /queue: idle it is just a prompt; mid-turn it is a follow-up,
@@ -25904,6 +25953,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "deepseek".into(),
                 model: "deepseek-v4-pro".into(),
+                thinking: None,
             }
         );
     }
@@ -25936,6 +25986,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                thinking: None,
             }
         );
         assert!(sim.model().picker.is_none());
@@ -25985,6 +26036,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                thinking: None,
             }
         );
         assert!(sim.model().picker.is_none());
@@ -26718,6 +26770,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                thinking: None,
             }
         );
         assert!(submit_rx.try_recv().is_err(), "exactly one selection");
@@ -32204,6 +32257,7 @@ mod tests {
                     UiCommand::SetModel {
                         provider: "late-ftui".to_string(),
                         model: id.to_string(),
+                        thinking: None,
                     }
                 );
                 refresh_live_models(
@@ -32240,11 +32294,15 @@ mod tests {
                 "an open picker cannot retain retired models"
             );
             ui.route_model_command("late-ftui/replacement");
-            let UiCommand::SetModel { provider, model } = commands.try_recv().unwrap() else {
+            let UiCommand::SetModel {
+                provider,
+                model,
+                thinking,
+            } = commands.try_recv().unwrap() else {
                 panic!("explicit model names are validated by the driver");
             };
             assert!(
-                !run_set_model_command(&mut handle, &provider, &model, &sender).await,
+                !run_set_model_command(&mut handle, &provider, &model, thinking, &sender).await,
                 "a retired model cannot be installed from stale or explicit input"
             );
             let _ = handle.shutdown_owned_resources().await;

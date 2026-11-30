@@ -739,6 +739,7 @@ fn explicit_same_model_or_thinking_selection_retires_automatic_restore() {
                 &mut handle,
                 "anthropic",
                 "plan-role-fixture",
+                None,
                 &send,
             ))
         };
@@ -765,8 +766,10 @@ fn failed_manual_selection_and_thinking_query_do_not_retire_restore() {
         &mut handle,
         "anthropic",
         "missing-model",
+        Some(ThinkingLevel::High),
         &send,
     )));
+    assert_eq!(handle.thinking_level(), Some(ThinkingLevel::Low));
     assert!(!run(crate::interactive_ftui::run_set_thinking_command(
         &mut handle,
         None,

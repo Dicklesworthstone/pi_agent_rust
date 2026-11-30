@@ -23967,11 +23967,24 @@ impl AgentSession {
             .stream_options()
             .thinking_level
             .unwrap_or_default();
+        self.set_provider_model_with_thinking(provider_id, model_id, current_thinking)
+            .await
+    }
+
+    /// Select a model and its requested reasoning level in one durable
+    /// transaction. Neither live setting changes unless the whole selection
+    /// can be prepared and saved; the destination model clamps the level.
+    pub async fn set_provider_model_with_thinking(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        thinking: crate::model::ThinkingLevel,
+    ) -> Result<()> {
         let admission = self.provider_admission.clone();
         self.set_provider_model_selection(
             provider_id,
             model_id,
-            current_thinking,
+            thinking,
             ProviderSwapAdmission::Gate(&admission),
             false,
             false,

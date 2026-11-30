@@ -3556,6 +3556,22 @@ impl AgentSessionHandle {
         Ok(())
     }
 
+    /// Select a model and reasoning level together, clamping the level to the
+    /// destination model's capabilities. Validation or persistence failure
+    /// leaves both live settings and the previous fallback cycle unchanged.
+    pub async fn set_model_with_thinking(
+        &mut self,
+        provider: &str,
+        model_id: &str,
+        thinking: crate::model::ThinkingLevel,
+    ) -> Result<()> {
+        self.session
+            .set_provider_model_with_thinking(provider, model_id, thinking)
+            .await?;
+        self.failover_state.clear();
+        Ok(())
+    }
+
     /// A terminal's explicit selection also permits its existing native
     /// ad-hoc model syntax, without broadening the public SDK contract.
     pub(crate) async fn set_model_from_origin(
