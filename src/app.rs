@@ -83,7 +83,6 @@ struct ContextFile {
 
 struct RestoreResult {
     model: Option<ModelEntry>,
-    fallback_message: Option<String>,
     deferred_warning: Option<String>,
 }
 
@@ -829,6 +828,91 @@ fn configured_provider_default(
     Some((default_model_from_available(&candidates), None))
 }
 
+/// Return the catalog available for an automatic replacement. A saved or
+/// explicitly configured destination may bypass discovery policy; its fallback
+/// must not. Callers with an admitted scope use that scope instead.
+fn automatic_model_catalog(
+    cli: &cli::Cli,
+    config: &Config,
+    session: &Session,
+    registry: &ModelRegistry,
+) -> Result<Vec<ModelEntry>> {
+    let cwd =
+        crate::session_workdir::binding_path_from_entries(&session.header, &session.entries)?;
+    let scope_override = config
+        .model_scope_overrides
+        .as_deref()
+        .and_then(|overrides| crate::failover::best_scope_override(overrides, &cwd));
+    let patterns = cli
+        .models
+        .as_deref()
+        .map(parse_models_arg)
+        .or_else(|| scope_override.and_then(|scope| scope.enabled_models.clone()))
+        .or_else(|| config.enabled_models.clone())
+        .unwrap_or_default();
+    // Scope resolution permits an empty pool when the saved identity still
+    // exists. Losing that identity's credentials does not authorize an
+    // unrelated replacement outside the requested scope.
+    if !patterns.is_empty() {
+        bail!(
+            "[MODEL_SCOPE_EMPTY] No admitted models remain in the requested scope {patterns:?} \
+             for automatic selection. Check enabled_models/--models, disabled_providers, \
+             workspace model scope overrides and credentials, run pi --list-models, or use \
+             --provider/--model to select a destination explicitly."
+        );
+    }
+    let allowed = model_choices_for_workspace(registry.models().to_vec(), config, &cwd);
+    if allowed.is_empty() && !registry.models().is_empty() {
+        let preference = config.default_provider.as_deref().map_or_else(
+            String::new,
+            |provider| format!(" while resolving configured default_provider '{provider}'"),
+        );
+        bail!(
+            "[MODEL_SCOPE_DISABLED] No models are allowed by provider settings{preference}. \
+             Check disabled_providers and workspace model scope overrides, run pi --list-models, \
+             or use --provider/--model to select a destination explicitly."
+        );
+    }
+    Ok(allowed)
+}
+
+/// Keep credential recovery inside the same admitted pool as startup. Scope
+/// order and thinking levels take precedence over global catalog ranking.
+fn automatic_fallback_model(
+    cli: &cli::Cli,
+    config: &Config,
+    session: &Session,
+    registry: &ModelRegistry,
+    scoped_models: &[ScopedModel],
+) -> Result<Option<ScopedModel>> {
+    if let Some(first) = scoped_models.first() {
+        let fallback = scoped_models
+            .iter()
+            .find(|entry| model_entry_is_ready(&entry.model))
+            .unwrap_or(first);
+        return Ok(Some(fallback.clone()));
+    }
+
+    let catalog = automatic_model_catalog(cli, config, session, registry)?;
+    if catalog.is_empty() {
+        return Ok(None);
+    }
+    let ready: Vec<_> = catalog
+        .iter()
+        .filter(|entry| model_entry_is_ready(entry))
+        .cloned()
+        .collect();
+    let model = if ready.is_empty() {
+        default_model_from_catalog(&catalog)
+    } else {
+        default_model_from_available(&ready)
+    };
+    Ok(Some(ScopedModel {
+        model,
+        thinking_level: None,
+    }))
+}
+
 pub fn select_model_and_thinking(
     cli: &cli::Cli,
     config: &Config,
@@ -860,10 +944,8 @@ pub(crate) fn select_model_and_thinking_with_fallback(
 ) -> Result<ModelSelection> {
     let use_registry_fallback = automatic_fallback.is_none();
     let is_continuing = cli.r#continue || cli.resume || cli.session.is_some();
-    let use_scope = !scoped_models.is_empty()
-        && !is_continuing
-        && cli.provider.is_none()
-        && cli.model.is_none();
+    let has_startup_scope =
+        !scoped_models.is_empty() && cli.provider.is_none() && cli.model.is_none();
     let has_api_key_override = cli
         .api_key
         .as_deref()
@@ -874,6 +956,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
     let mut deferred_restore_warning = None;
     let mut deferred_provider_warning = None;
     let mut keep_selected_destination = false;
+    let mut automatic_setup = false;
 
     if let (Some(provider), Some(model_id)) = (cli.provider.as_deref(), cli.model.as_deref()) {
         let found = crate::models::resolve_model_entry(registry.models(), provider, model_id);
@@ -1064,15 +1147,18 @@ pub(crate) fn select_model_and_thinking_with_fallback(
     }
 
     if selected_model.is_none()
-        && !use_scope
+        && (!has_startup_scope || is_continuing)
         && let Some((provider, model_id)) = model_from_session_state(session)
     {
-        let restore =
-            restore_model_from_session(&provider, &model_id, registry, use_registry_fallback);
+        let restore = restore_model_from_session(&provider, &model_id, registry);
         selected_model = restore.model;
-        fallback_message = restore.fallback_message;
         deferred_restore_warning = restore.deferred_warning;
     }
+
+    // A successfully restored identity outranks discovery scope. A missing
+    // saved model, or a continuation with no model yet, uses normal startup
+    // selection within the active scope.
+    let use_scope = has_startup_scope && selected_model.is_none();
 
     if selected_model.is_none()
         && let Some(resolution) = resolve_role_model(ModelRole::Default, cli, config, registry)
@@ -1109,14 +1195,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
         let automatic_models = if use_scope {
             Vec::new()
         } else {
-            // Scope resolution already applies the workspace policy. Without
-            // a scope, apply it here to both the preference and its fallback.
-            // A relocated session's latest attachment owns its working directory.
-            let cwd = crate::session_workdir::binding_path_from_entries(
-                &session.header,
-                &session.entries,
-            )?;
-            let allowed = model_choices_for_workspace(registry.models().to_vec(), config, &cwd);
+            let allowed = automatic_model_catalog(cli, config, session, registry)?;
             let ready: Vec<_> = allowed
                 .iter()
                 .filter(|entry| model_entry_is_ready(entry))
@@ -1129,18 +1208,10 @@ pub(crate) fn select_model_and_thinking_with_fallback(
             }
         };
         if !use_scope && automatic_models.is_empty() {
-            if registry.models().is_empty() {
-                return Err(StartupError::NoModelsAvailable {
-                    models_path: default_models_path(global_dir),
-                }
-                .into());
+            return Err(StartupError::NoModelsAvailable {
+                models_path: default_models_path(global_dir),
             }
-            bail!(
-                "[MODEL_SCOPE_DISABLED] No models are allowed by provider settings while \
-                 resolving configured default_provider '{provider}'. Check disabled_providers \
-                 and workspace model scope overrides, run pi --list-models, or use \
-                 --provider/--model to select a destination explicitly."
-            );
+            .into());
         }
         if let Some((entry, thinking)) = configured_provider_default(
             provider,
@@ -1149,12 +1220,15 @@ pub(crate) fn select_model_and_thinking_with_fallback(
             &automatic_models,
             use_scope,
         ) {
+            automatic_setup = !model_entry_is_ready(&entry) && !has_api_key_override;
             selected_model = Some(entry);
             scoped_thinking = thinking;
             keep_selected_destination = true;
         } else {
             if !use_scope {
-                selected_model = Some(default_model_from_available(&automatic_models));
+                let fallback = default_model_from_available(&automatic_models);
+                automatic_setup = !model_entry_is_ready(&fallback) && !has_api_key_override;
+                selected_model = Some(fallback);
                 keep_selected_destination = true;
             }
             deferred_provider_warning = Some(provider);
@@ -1207,25 +1281,20 @@ pub(crate) fn select_model_and_thinking_with_fallback(
         }
     }
 
-    if selected_model.is_none() && use_registry_fallback {
-        let available = registry.get_available();
-        if !available.is_empty() {
-            let fallback = default_model_from_available(&available);
-            if fallback_message.is_none()
-                && let Some(warning) = deferred_restore_warning.take()
-            {
-                fallback_message = Some(format!(
-                    "{warning} Using {}/{}.",
-                    fallback.model.provider, fallback.model.id
-                ));
-            }
-            selected_model = Some(fallback);
-        }
+    if selected_model.is_none()
+        && use_registry_fallback
+        && let Some(fallback) =
+            automatic_fallback_model(cli, config, session, registry, scoped_models)?
+    {
+        automatic_setup = !model_entry_is_ready(&fallback.model) && !has_api_key_override;
+        scoped_thinking = fallback.thinking_level;
+        selected_model = Some(fallback.model);
+        keep_selected_destination = true;
     }
 
-    // If we restored or defaulted into a model that requires credentials but has
-    // none configured, prefer falling back to any ready model instead of forcing
-    // an immediate setup prompt. (Explicit CLI selection should still error.)
+    // If a restored or scoped model lacks credentials, prefer a ready model
+    // from the same admitted pool. Explicit selections keep their destination
+    // for credential setup instead of silently switching providers.
     let preserve_selection =
         cli.provider.is_some() || cli.model.is_some() || keep_selected_destination;
     // A scoped/configured entry can be unready in the catalog while --api-key
@@ -1244,45 +1313,28 @@ pub(crate) fn select_model_and_thinking_with_fallback(
             }
         })
     };
-    if let Some((missing_provider, missing_model_id)) = missing_creds {
-        let available = registry.get_available();
-        if !available.is_empty() {
-            let fallback = default_model_from_available(&available);
-            if fallback_message.is_none() {
-                fallback_message = Some(format!(
-                    "Missing credentials for {missing_provider}/{missing_model_id}. Using {}/{} based on detected keys.",
-                    fallback.model.provider, fallback.model.id
-                ));
-            }
-            selected_model = Some(fallback);
-        } else if !registry.models().is_empty() {
-            // No detected keys anywhere, but we still want to pick a stable default
-            // so startup can guide the user through the correct login flow.
-            let fallback = default_model_from_catalog(registry.models());
-            if fallback_message.is_none() {
-                fallback_message = Some(format!(
-                    "Missing credentials for {missing_provider}/{missing_model_id}. Defaulting to {}/{} for setup.",
-                    fallback.model.provider, fallback.model.id
-                ));
-            }
-            selected_model = Some(fallback);
-        }
-    }
-
-    // If nothing was selected yet, default to our preferred catalog entry even
-    // when no credentials are configured. This keeps first-run UX consistent
-    // and avoids the misleading "No models configured" path when built-ins exist.
-    if selected_model.is_none() && use_registry_fallback && !registry.models().is_empty() {
-        let fallback = default_model_from_catalog(registry.models());
-        if fallback_message.is_none()
-            && let Some(warning) = deferred_restore_warning.take()
-        {
-            fallback_message = Some(format!(
-                "{warning} Defaulting to {}/{} for setup.",
-                fallback.model.provider, fallback.model.id
-            ));
-        }
-        selected_model = Some(fallback);
+    if let Some((missing_provider, missing_model_id)) = missing_creds
+        && let Some(fallback) =
+            automatic_fallback_model(cli, config, session, registry, scoped_models)?
+    {
+        automatic_setup = !model_entry_is_ready(&fallback.model);
+        let warning = if automatic_setup {
+            format!(
+                "Missing credentials for {missing_provider}/{missing_model_id}. Defaulting to {}/{} for setup.",
+                fallback.model.model.provider, fallback.model.model.id
+            )
+        } else {
+            format!(
+                "Missing credentials for {missing_provider}/{missing_model_id}. Using {}/{} based on detected keys.",
+                fallback.model.model.provider, fallback.model.model.id
+            )
+        };
+        fallback_message = Some(match fallback_message.take() {
+            Some(previous) => format!("{previous} {warning}"),
+            None => warning,
+        });
+        scoped_thinking = fallback.thinking_level;
+        selected_model = Some(fallback.model);
     }
 
     let Some(model_entry) = selected_model else {
@@ -1304,13 +1356,21 @@ pub(crate) fn select_model_and_thinking_with_fallback(
         });
     }
 
-    if let Some(warning) = deferred_restore_warning.take() {
-        fallback_message = Some(match fallback_message.take() {
-            Some(message) => format!("{warning} {message}"),
-            None => format!(
-                "{warning} Using {}/{}.",
+    if let Some(warning) = deferred_restore_warning {
+        let destination = if automatic_setup {
+            format!(
+                "Defaulting to {}/{} for setup.",
                 model_entry.model.provider, model_entry.model.id
-            ),
+            )
+        } else {
+            format!(
+                "Using {}/{}.",
+                model_entry.model.provider, model_entry.model.id
+            )
+        };
+        fallback_message = Some(match fallback_message.take() {
+            Some(message) => format!("{warning} {destination} {message}"),
+            None => format!("{warning} {destination}"),
         });
     }
 
@@ -1829,42 +1889,18 @@ fn restore_model_from_session(
     saved_provider: &str,
     saved_model_id: &str,
     registry: &ModelRegistry,
-    use_registry_fallback: bool,
 ) -> RestoreResult {
-    let restored =
-        crate::models::resolve_model_entry(registry.models(), saved_provider, saved_model_id);
-
-    if restored.is_some() {
-        return RestoreResult {
-            model: restored,
-            fallback_message: None,
-            deferred_warning: None,
-        };
-    }
-
-    let reason = "model no longer exists";
-
-    if use_registry_fallback {
-        let available = registry.get_available();
-        if !available.is_empty() {
-            let fallback = default_model_from_available(&available);
-            return RestoreResult {
-                model: Some(fallback.clone()),
-                fallback_message: Some(format!(
-                    "Could not restore model {saved_provider}/{saved_model_id} ({reason}). Using {}/{}.",
-                    fallback.model.provider, fallback.model.id
-                )),
-                deferred_warning: None,
-            };
-        }
-    }
-
+    let restored = registry.resolve(saved_provider, saved_model_id);
+    let deferred_warning = restored.is_none().then(|| {
+        format!(
+            "Could not restore model {saved_provider}/{saved_model_id} (model no longer exists)."
+        )
+    });
+    // Choosing a substitute belongs to the ordinary selection chain, after
+    // configured defaults and within the active scope or admitted catalog.
     RestoreResult {
-        model: None,
-        fallback_message: None,
-        deferred_warning: Some(format!(
-            "Could not restore model {saved_provider}/{saved_model_id} ({reason})."
-        )),
+        model: restored,
+        deferred_warning,
     }
 }
 
@@ -2246,7 +2282,8 @@ pub fn resolve_startup_model_scope(
         // the normal selector can actually restore from this branch, before
         // its unrelated-default fallback. Match restore_model_from_session.
         && !model_from_session_state(session).is_some_and(|(provider, model_id)| {
-            crate::models::resolve_model_entry(registry.models(), &provider, &model_id)
+            restore_model_from_session(&provider, &model_id, registry)
+                .model
                 .is_some()
         })
     {
@@ -3549,21 +3586,13 @@ mod tests {
                 assert!(
                     resolve_role_spec(&format!("{declared}/unlisted:high"), &registry).is_none()
                 );
-                let restore = restore_model_from_session(declared, "unlisted", &registry, false);
+                let restore = restore_model_from_session(declared, "unlisted", &registry);
                 assert!(restore.model.is_none());
                 assert!(
                     restore
                         .deferred_warning
                         .expect("missing saved destination warning")
                         .contains(&format!("{declared}/unlisted"))
-                );
-                let fallback = restore_model_from_session(declared, "unlisted", &registry, true);
-                assert!(fallback.model.is_some());
-                assert!(
-                    fallback
-                        .fallback_message
-                        .expect("permitted restore fallback is visible")
-                        .contains("Could not restore model")
                 );
             }
         }
@@ -4293,6 +4322,545 @@ mod tests {
                 "Could not restore model missing-provider/missing-model (model no longer exists). Using openai-codex/gpt-4o-mini."
             )
         );
+    }
+
+    #[test]
+    fn missing_saved_model_uses_configured_precedence_before_global_ranking() {
+        let registry = registry_with_entries(vec![
+            test_model_entry("gpt-5.6-sol", "openai-codex", true),
+            test_model_entry("gpt-5.6", "openai", true),
+            test_model_entry("claude-sonnet-4-6", "anthropic", true),
+            test_model_entry("role-model", "role-provider", true),
+        ]);
+        for header_only in [false, true] {
+            let mut session = Session::in_memory();
+            session.header.provider = Some("removed-custom".to_string());
+            session.header.model_id = Some("gone".to_string());
+            session.header.thinking_level = Some("low".to_string());
+            if !header_only {
+                session.append_model_change("removed-custom".to_string(), "gone".to_string());
+                session.append_thinking_level_change("low".to_string());
+            }
+            for (source, provider, id, thinking) in [
+                (
+                    "role",
+                    "role-provider",
+                    "role-model",
+                    model::ThinkingLevel::Medium,
+                ),
+                ("model", "openai", "gpt-5.6", model::ThinkingLevel::Low),
+                (
+                    "provider",
+                    "anthropic",
+                    "claude-sonnet-4-6",
+                    model::ThinkingLevel::Low,
+                ),
+                (
+                    "automatic",
+                    "openai-codex",
+                    "gpt-5.6-sol",
+                    model::ThinkingLevel::Low,
+                ),
+            ] {
+                let mut config = Config {
+                    default_provider: Some("anthropic".to_string()),
+                    ..Config::default()
+                };
+                match source {
+                    "role" => {
+                        config.model_roles = Some(crate::config::ModelRoleSettings {
+                            default: Some("role-provider/role-model:medium".to_string()),
+                            ..Default::default()
+                        });
+                        config.default_model = Some("removed-custom/invalid-default".to_string());
+                    }
+                    "model" => config.default_model = Some("openai/gpt-5.6".to_string()),
+                    "automatic" => config.default_provider = None,
+                    _ => {}
+                }
+                let selected = select_model_and_thinking(
+                    &cli::Cli::parse_from(["pi", "--continue"]),
+                    &config,
+                    &session,
+                    &registry,
+                    &[],
+                    Path::new("/tmp"),
+                )
+                .expect("recovery uses configured choices before automatic ranking");
+                assert_eq!(selected.model_entry.model.provider, provider, "{source}");
+                assert_eq!(selected.model_entry.model.id, id, "{source}");
+                assert_eq!(selected.thinking_level, thinking, "{source}");
+                let warning = selected.fallback_message.expect("explain the removed model");
+                assert!(warning.contains("removed-custom/gone"), "{warning}");
+                assert!(warning.contains(&format!("Using {provider}/{id}.")), "{warning}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_saved_model_cannot_hide_an_invalid_configured_default() {
+        let registry = registry_with_entries(vec![
+            test_model_entry("gpt-5.6-sol", "openai-codex", true),
+            test_model_entry("known", "configured-provider", true),
+        ]);
+        let config = Config {
+            default_model: Some("configured-provider/typo".to_string()),
+            ..Config::default()
+        };
+        let mut session = Session::in_memory();
+        session.append_model_change("removed-custom".to_string(), "gone".to_string());
+        let error = select_model_and_thinking(
+            &cli::Cli::parse_from(["pi", "--resume"]),
+            &config,
+            &session,
+            &registry,
+            &[],
+            Path::new("/tmp"),
+        )
+        .expect_err("a ready unrelated model must not suppress default validation")
+        .to_string();
+        assert!(error.contains("Configured default_model"), "{error}");
+        assert!(error.contains("configured-provider/typo"), "{error}");
+        assert!(error.contains("--list-models"), "{error}");
+    }
+
+    #[test]
+    fn empty_or_missing_model_continuations_activate_scope_and_keep_its_thinking() {
+        let outside = test_model_entry("gpt-5.6-sol", "openai-codex", true);
+        let registry = registry_with_entries(vec![
+            outside.clone(),
+            test_model_entry("first", "anthropic", true),
+            test_model_entry("claude-sonnet-4-6", "anthropic", true),
+        ]);
+        let scope = resolve_model_scope(
+            &[
+                "anthropic/first:high".to_string(),
+                "anthropic/claude-sonnet-4-6:low".to_string(),
+            ],
+            &registry,
+            false,
+        );
+        for args in [
+            vec!["pi", "--continue"],
+            vec!["pi", "--resume"],
+            vec!["pi", "--session", "continued.jsonl"],
+        ] {
+            let cli = cli::Cli::parse_from(args);
+            for missing_saved_model in [false, true] {
+                let mut session = Session::in_memory();
+                session.append_thinking_level_change("low".to_string());
+                if missing_saved_model {
+                    session.append_model_change("removed-custom".to_string(), "gone".to_string());
+                }
+                for source in ["role", "model", "provider", "automatic"] {
+                    let mut config = Config::default();
+                    match source {
+                        "role" => {
+                            config.model_roles = Some(crate::config::ModelRoleSettings {
+                                default: Some("openai-codex/gpt-5.6-sol:medium".to_string()),
+                                ..Default::default()
+                            });
+                        }
+                        "model" => {
+                            config.default_model = Some("openai-codex/gpt-5.6-sol".to_string());
+                        }
+                        "provider" => config.default_provider = Some("anthropic".to_string()),
+                        _ => {}
+                    }
+                    for frontend_pool in [false, true] {
+                        let selected = select_model_and_thinking_with_fallback(
+                            &cli,
+                            &config,
+                            &session,
+                            &registry,
+                            &scope,
+                            Path::new("/tmp"),
+                            frontend_pool.then(|| AutomaticModelFallback {
+                                model_entry: Some(outside.clone()),
+                                warning: None,
+                            }),
+                        )
+                        .expect("continuation fallback stays in scope");
+                        assert_eq!(selected.model_entry.model.provider, "anthropic", "{source}");
+                        assert_eq!(selected.model_entry.model.id, "first", "{source}");
+                        assert_eq!(selected.thinking_level, model::ThinkingLevel::High, "{source}");
+                        if missing_saved_model {
+                            let warning = selected.fallback_message.expect("explain recovery");
+                            assert!(warning.contains("removed-custom/gone"), "{warning}");
+                            assert!(warning.contains("Using anthropic/first."), "{warning}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_startup_and_recovery_use_attached_workdir_policy_for_ready_and_setup_models() {
+        let dir = tempdir().expect("workdir policy fixture");
+        let original = dir.path().join("original").display().to_string();
+        let attached = dir.path().join("attached").display().to_string();
+        let config = Config {
+            disabled_providers: Some(vec!["openai-codex".to_string(), "saved-custom".to_string()]),
+            model_scope_overrides: Some(vec![
+                crate::config::ModelScopeOverride {
+                    path: original.clone(),
+                    enabled_models: None,
+                    disabled_providers: Some(vec!["openai".to_string()]),
+                },
+                crate::config::ModelScopeOverride {
+                    path: attached.clone(),
+                    enabled_models: None,
+                    disabled_providers: Some(vec!["anthropic".to_string()]),
+                },
+            ]),
+            ..Config::default()
+        };
+        for ready in [false, true] {
+            let mut entries = vec![
+                test_model_entry("gpt-5.6-sol", "openai-codex", true),
+                test_model_entry("gpt-5.6", "openai", true),
+                test_model_entry("claude-sonnet-4-6", "anthropic", true),
+            ];
+            if !ready {
+                for entry in &mut entries {
+                    entry.api_key = None;
+                }
+            }
+            let mut saved = test_model_entry("saved", "saved-custom", true);
+            saved.api_key = None;
+            entries.push(saved);
+            let registry = registry_with_entries(entries);
+            for state in ["fresh", "removed", "auth-loss"] {
+                let mut session = Session::in_memory();
+                session.header.cwd.clone_from(&original);
+                let mut cli = cli::Cli::parse_from(["pi"]);
+                if state != "fresh" {
+                    cli.r#continue = true;
+                    let (provider, id) = if state == "removed" {
+                        ("removed-custom", "gone")
+                    } else {
+                        ("saved-custom", "saved")
+                    };
+                    session.append_model_change(provider.to_string(), id.to_string());
+                }
+                for (relocated, provider, id) in [
+                    (false, "anthropic", "claude-sonnet-4-6"),
+                    (true, "openai", "gpt-5.6"),
+                ] {
+                    if relocated {
+                        session.append_custom_entry(
+                            crate::session_workdir::WORKDIR_BINDING_TYPE.to_string(),
+                            Some(serde_json::json!({
+                                "originalCwd": original,
+                                "previousCwd": original,
+                                "cwd": attached,
+                            })),
+                        );
+                    }
+                    let selected = select_model_and_thinking(
+                        &cli,
+                        &config,
+                        &session,
+                        &registry,
+                        &[],
+                        dir.path(),
+                    )
+                    .expect("automatic replacements obey the effective workdir policy");
+                    assert_eq!(selected.model_entry.model.provider, provider, "{state}");
+                    assert_eq!(selected.model_entry.model.id, id, "{state}");
+                    assert_eq!(selected.model_entry.api_key.is_some(), ready);
+                    assert_eq!(session.header.cwd, original);
+                    if state == "fresh" {
+                        assert!(selected.fallback_message.is_none());
+                    } else {
+                        let warning = selected.fallback_message.expect("explain recovery");
+                        let requested = if state == "removed" {
+                            "removed-custom/gone"
+                        } else {
+                            "saved-custom/saved"
+                        };
+                        assert!(warning.contains(requested), "{warning}");
+                        assert!(warning.contains(&format!("{provider}/{id}")), "{warning}");
+                        assert_eq!(warning.contains("for setup"), !ready, "{warning}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_recovery_cannot_reopen_a_fully_disabled_catalog() {
+        let registry = registry_with_entries(vec![
+            test_model_entry("gpt-5.6-sol", "openai-codex", true),
+            test_model_entry("claude-sonnet-4-6", "anthropic", true),
+        ]);
+        let config = Config {
+            disabled_providers: Some(vec!["openai-codex".to_string(), "anthropic".to_string()]),
+            ..Config::default()
+        };
+        for saved_model in [false, true] {
+            let mut session = Session::in_memory();
+            if saved_model {
+                session.append_model_change("removed-custom".to_string(), "gone".to_string());
+            }
+            let error = select_model_and_thinking(
+                &cli::Cli::parse_from(["pi"]),
+                &config,
+                &session,
+                &registry,
+                &[],
+                Path::new("/tmp"),
+            )
+            .expect_err("global ranking must not bypass disabled providers")
+            .to_string();
+            assert!(error.contains("[MODEL_SCOPE_DISABLED]"), "{error}");
+            assert!(error.contains("disabled_providers"), "{error}");
+            assert!(error.contains("--provider/--model"), "{error}");
+        }
+    }
+
+    #[test]
+    fn saved_model_auth_loss_uses_scoped_order_and_effort_without_leaking_an_explicit_key() {
+        for ready_scoped_model in [false, true] {
+            let mut saved = test_model_entry("saved", "saved-custom", true);
+            saved.api_key = None;
+            let mut first = test_model_entry("first", "scope-provider", true);
+            first.api_key = None;
+            let mut second = test_model_entry("second", "scope-provider", true);
+            if !ready_scoped_model {
+                second.api_key = None;
+            }
+            let scope = vec![
+                ScopedModel {
+                    model: first.clone(),
+                    thinking_level: Some(model::ThinkingLevel::Low),
+                },
+                ScopedModel {
+                    model: second.clone(),
+                    thinking_level: Some(model::ThinkingLevel::High),
+                },
+            ];
+            let registry = registry_with_entries(vec![
+                test_model_entry("gpt-5.6-sol", "openai-codex", true),
+                saved,
+                first,
+                second,
+            ]);
+            let config = Config {
+                default_model: Some("removed-custom/invalid-default".to_string()),
+                ..Config::default()
+            };
+            let mut session = Session::in_memory();
+            session.append_model_change("saved-custom".to_string(), "saved".to_string());
+            session.append_thinking_level_change("medium".to_string());
+            for explicit_key in [false, true] {
+                let mut cli = cli::Cli::parse_from(["pi", "--continue"]);
+                cli.api_key = explicit_key.then(|| "saved-provider-key".to_string());
+                let selected = select_model_and_thinking(
+                    &cli, &config, &session, &registry, &scope, Path::new("/tmp"),
+                )
+                .expect("saved credentials recover within scope or use the explicit override");
+                if explicit_key {
+                    assert_eq!(selected.model_entry.model.provider, "saved-custom");
+                    assert_eq!(selected.model_entry.model.id, "saved");
+                    assert_eq!(selected.thinking_level, model::ThinkingLevel::Medium);
+                    assert!(selected.fallback_message.is_none());
+                } else {
+                    let (id, thinking) = if ready_scoped_model {
+                        ("second", model::ThinkingLevel::High)
+                    } else {
+                        ("first", model::ThinkingLevel::Low)
+                    };
+                    assert_eq!(selected.model_entry.model.provider, "scope-provider");
+                    assert_eq!(selected.model_entry.model.id, id);
+                    assert_eq!(selected.thinking_level, thinking);
+                    let warning = selected.fallback_message.expect("explain missing credentials");
+                    assert!(
+                        warning.contains("Missing credentials for saved-custom/saved"),
+                        "{warning}"
+                    );
+                    assert!(warning.contains(&format!("scope-provider/{id}")), "{warning}");
+                    assert_eq!(warning.contains("for setup"), !ready_scoped_model, "{warning}");
+                    assert!(!warning.contains("openai-codex"), "{warning}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_model_auth_loss_cannot_reopen_an_empty_requested_scope() {
+        let dir = tempdir().expect("scope policy fixture");
+        let mut saved = test_model_entry("saved", "scope-provider", true);
+        saved.api_key = None;
+        let registry = registry_with_entries(vec![
+            test_model_entry("gpt-5.6-sol", "openai-codex", true),
+            saved,
+        ]);
+        let mut session = Session::in_memory();
+        session.header.cwd = dir.path().display().to_string();
+        session.append_model_change("scope-provider".to_string(), "saved".to_string());
+        session.append_thinking_level_change("low".to_string());
+        let patterns = vec!["scope-provider/saved:high".to_string()];
+        for source in ["cli", "global", "workspace"] {
+            let mut cli = cli::Cli::parse_from(["pi", "--continue"]);
+            let mut config = Config::default();
+            match source {
+                "cli" => cli.models = Some(patterns[0].clone()),
+                "global" => config.enabled_models = Some(patterns.clone()),
+                "workspace" => {
+                    config.model_scope_overrides = Some(vec![crate::config::ModelScopeOverride {
+                        path: session.header.cwd.clone(),
+                        enabled_models: Some(patterns.clone()),
+                        disabled_providers: None,
+                    }]);
+                }
+                _ => unreachable!(),
+            }
+            let scope = resolve_startup_model_scope(
+                &cli, &session, &patterns, &registry, &config, dir.path(),
+            )
+            .expect("the existing saved identity permits restore before credential recovery");
+            assert!(scope.is_empty(), "{source}");
+            let error = select_model_and_thinking(
+                &cli, &config, &session, &registry, &scope, dir.path(),
+            )
+            .expect_err("an admitted-empty scope does not authorize another provider")
+            .to_string();
+            assert!(error.contains("[MODEL_SCOPE_EMPTY]"), "{source}: {error}");
+            assert!(error.contains("scope-provider/saved"), "{error}");
+
+            let requested_models = cli.models.clone();
+            cli.models = Some(String::new());
+            let cleared = select_model_and_thinking(
+                &cli, &config, &session, &registry, &[], dir.path(),
+            )
+            .expect("an explicitly cleared CLI scope permits ordinary recovery");
+            assert_eq!(cleared.model_entry.model.provider, "openai-codex");
+
+            cli.models = requested_models;
+            cli.api_key = Some("saved-provider-key".to_string());
+            let scope = resolve_startup_model_scope(
+                &cli, &session, &patterns, &registry, &config, dir.path(),
+            )
+            .expect("the explicit key admits the saved scoped destination");
+            let keyed = select_model_and_thinking(
+                &cli, &config, &session, &registry, &scope, dir.path(),
+            )
+            .expect("an explicit key keeps the restored destination");
+            assert_eq!(keyed.model_entry.model.provider, "scope-provider");
+            assert_eq!(keyed.model_entry.model.id, "saved");
+            assert_eq!(keyed.thinking_level, model::ThinkingLevel::Low);
+            assert!(keyed.fallback_message.is_none());
+        }
+    }
+
+    #[test]
+    fn automatic_recovery_rejects_a_malformed_latest_workdir_binding() {
+        let mut saved = test_model_entry("saved", "saved-custom", true);
+        saved.api_key = None;
+        let registry = registry_with_entries(vec![
+            test_model_entry("gpt-5.6-sol", "openai-codex", true),
+            saved,
+        ]);
+        for missing_model in [false, true] {
+            let mut session = Session::in_memory();
+            let (provider, id) = if missing_model {
+                ("removed-custom", "gone")
+            } else {
+                ("saved-custom", "saved")
+            };
+            session.append_model_change(provider.to_string(), id.to_string());
+            session.append_custom_entry(
+                crate::session_workdir::WORKDIR_BINDING_TYPE.to_string(),
+                Some(serde_json::json!({
+                    "originalCwd": session.header.cwd,
+                    "previousCwd": session.header.cwd,
+                    "cwd": session.header.cwd,
+                })),
+            );
+            session.append_custom_entry(
+                crate::session_workdir::WORKDIR_BINDING_TYPE.to_string(),
+                Some(serde_json::json!({"cwd": "relative-and-incomplete"})),
+            );
+            let error = select_model_and_thinking(
+                &cli::Cli::parse_from(["pi", "--continue"]),
+                &Config::default(),
+                &session,
+                &registry,
+                &[],
+                Path::new("/tmp"),
+            )
+            .expect_err("recovery cannot guess a directory for provider policy")
+            .to_string();
+            assert!(error.contains("PI_SESSION_WORKDIR_BINDING_INVALID"), "{error}");
+        }
+    }
+
+    #[test]
+    fn removed_extension_namespaces_are_not_restored_through_native_aliases() {
+        for retired in [false, true] {
+            let mut registry = registry_with_entries(vec![
+                test_model_entry("shared", "openrouter", true),
+                test_model_entry("gpt-5.6-sol", "openai-codex", true),
+                test_model_entry("claude-sonnet-4-6", "anthropic", true),
+            ]);
+            registry
+                .merge_extension_registry(
+                    &[crate::models::ExtensionProviderBinding {
+                        provider: "open-router".to_string(),
+                        oauth_config: None,
+                    }],
+                    Vec::new(),
+                )
+                .expect("record the empty extension namespace");
+            if retired {
+                registry
+                    .merge_extension_registry(&[], Vec::new())
+                    .expect("retire the extension namespace");
+            }
+            let mut session = Session::in_memory();
+            session.append_model_change("open-router".to_string(), "shared".to_string());
+            let config = Config {
+                default_model: Some("anthropic/claude-sonnet-4-6".to_string()),
+                ..Config::default()
+            };
+            let cli = cli::Cli::parse_from(["pi", "--continue"]);
+            let scope_error = resolve_startup_model_scope(
+                &cli,
+                &session,
+                &["missing-provider/*".to_string()],
+                &registry,
+                &config,
+                Path::new("/tmp"),
+            )
+            .expect_err("a retired alias namespace cannot bypass empty-scope admission")
+            .to_string();
+            assert!(scope_error.contains("[MODEL_SCOPE_EMPTY]"), "{scope_error}");
+            let selected = select_model_and_thinking(
+                &cli, &config, &session, &registry, &[], Path::new("/tmp"),
+            )
+            .expect("a missing extension identity re-enters configured selection");
+            assert_eq!(selected.model_entry.model.provider, "anthropic");
+            let warning = selected.fallback_message.expect("explain the lost extension");
+            assert!(warning.contains("Could not restore model open-router/shared"), "{warning}");
+            assert!(warning.contains("Using anthropic/claude-sonnet-4-6."), "{warning}");
+        }
+
+        let native_registry = registry_with_entries(vec![
+            test_model_entry("known", "openai", true),
+            test_model_entry("shared", "openrouter", true),
+        ]);
+        for (provider, id, expected_provider) in [
+            ("openai", "unlisted-native-model", "openai"),
+            ("open-router", "shared", "openrouter"),
+        ] {
+            let restored = restore_model_from_session(provider, id, &native_registry);
+            let model = restored.model.expect("native ad-hoc IDs and undeclared aliases restore");
+            assert_eq!(model.model.provider, expected_provider);
+            assert_eq!(model.model.id, id);
+            assert!(restored.deferred_warning.is_none());
+        }
     }
 
     #[test]
@@ -6147,7 +6715,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_cli_key_keeps_the_selected_provider_even_without_stored_credentials() {
+    fn scoped_cli_key_never_reopens_out_of_scope_credential_fallback() {
         let mut scoped_entry = test_model_entry("scoped-private", "scoped-provider", true);
         scoped_entry.api_key = None;
         scoped_entry.auth_header = true;
@@ -6159,10 +6727,7 @@ mod tests {
             model: scoped_entry,
             thinking_level: Some(model::ThinkingLevel::Low),
         }];
-        for (key, expected_provider) in [
-            ("  explicit-fixture-key  ", "scoped-provider"),
-            (" \t ", "other-provider"),
-        ] {
+        for key in ["  explicit-fixture-key  ", " \t "] {
             let mut cli = cli::Cli::parse_from(["pi"]);
             cli.provider = None;
             cli.model = None;
@@ -6175,10 +6740,15 @@ mod tests {
                 &scope,
                 Path::new("/tmp"),
             )
-            .expect("select scoped model with credential precedence");
-            assert_eq!(selection.model_entry.model.provider, expected_provider);
-            if expected_provider == "scoped-provider" {
-                assert_eq!(selection.thinking_level, model::ThinkingLevel::Low);
+            .expect("credential setup stays inside the admitted scope");
+            assert_eq!(selection.model_entry.model.provider, "scoped-provider");
+            assert_eq!(selection.thinking_level, model::ThinkingLevel::Low);
+            if key.trim().is_empty() {
+                let warning = selection.fallback_message.expect("explain credential setup");
+                assert!(warning.contains("scoped-provider/scoped-private"), "{warning}");
+                assert!(warning.contains("for setup"), "{warning}");
+                assert!(!warning.contains("other-provider"), "{warning}");
+            } else {
                 assert!(selection.fallback_message.is_none());
             }
         }
