@@ -318,6 +318,81 @@ fn notification_loss_during_pull_rejects_old_reports_and_recovers() {
 }
 
 #[test]
+fn a_peer_edit_invalidates_an_inflight_pull_but_preserves_its_exact_previous_result_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let Some(peer) = Fixture::connect(
+        temp.path(),
+        json!({
+            "textDocumentSync":1,
+            "diagnosticProvider":{
+                "identifier":"dependent-diagnostics",
+                "interFileDependencies":true,"workspaceDiagnostics":false
+            }
+        }),
+    ) else {
+        return;
+    };
+    let dependency = temp.path().join("dependency.rs");
+    std::fs::write(&dependency, "before").unwrap();
+    peer.client.ensure_synced(&dependency, "rust").unwrap();
+    let (path, uri) = source(&peer, temp.path(), "unchanged source");
+    peer.configure(json!({"textDocument/diagnostic":[
+        {"result":{"kind":"full","resultId":"baseline +/=","items":[]}},
+        {"hold":true},
+        {"result":{"kind":"full","resultId":"fresh","items":[diagnostic("fresh context")]}},
+        {"result":{"kind":"unchanged","resultId":"revalidated"}}
+    ]}));
+    refresh(&peer, &uri).unwrap();
+    let version = peer.client.document_snapshots()[&path].version;
+    let error = peer
+        .runtime
+        .block_on(async {
+            let mut pending = Box::pin(
+                peer.client
+                    .refresh_document_diagnostics(&uri, Duration::from_secs(5)),
+            );
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            std::fs::write(&dependency, "after").unwrap();
+            peer.client.ensure_synced(&dependency, "rust").unwrap();
+            assert!(!peer.client.diagnostics_snapshot().contains_key(&uri));
+            peer.client
+                .call_no_wait_notify(
+                    "test/release",
+                    json!({"result":{"kind":"unchanged","resultId":"obsolete"}}),
+                )
+                .unwrap();
+            pending.await
+        })
+        .expect_err("a pull started before the dependency update is not fresh evidence");
+    assert!(error.to_string().contains("LSP_DIAGNOSTICS_PENDING"), "{error}");
+    assert!(!peer.client.diagnostics_snapshot().contains_key(&uri));
+    assert_eq!(
+        peer.client.document_snapshots()[&path].version,
+        version,
+        "a pull refresh does not need a synthetic anchor revision"
+    );
+    refresh(&peer, &uri).unwrap();
+    assert_eq!(
+        peer.client.diagnostics_snapshot()[&uri],
+        vec![diagnostic("fresh context")]
+    );
+    refresh(&peer, &uri).unwrap();
+    assert_eq!(
+        peer.client.diagnostics_snapshot()[&uri],
+        vec![diagnostic("fresh context")]
+    );
+    let frames = peer.frames();
+    let pulls: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "textDocument/diagnostic")
+        .collect();
+    assert_eq!(pulls.len(), 4);
+    assert_eq!(pulls[1]["params"]["previousResultId"], "baseline +/=");
+    assert_eq!(pulls[2]["params"]["previousResultId"], "baseline +/=");
+    assert_eq!(pulls[3]["params"]["previousResultId"], "fresh");
+}
+
+#[test]
 fn accepted_push_during_pull_invalidates_only_the_affected_document() {
     for (push_case, refuse) in [
         ("current", true),

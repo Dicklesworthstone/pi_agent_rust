@@ -166,6 +166,11 @@ impl LspTool {
             }
             let entry = self.client_for(&path).await?;
             checkpoint(&owner)?;
+            entry
+                .client
+                .ensure_open_documents_synced(timeout.saturating_sub(started.elapsed()))
+                .await?;
+            checkpoint(&owner)?;
             let remaining = timeout.saturating_sub(started.elapsed());
             let reports = entry.client.workspace_diagnostics(remaining).await?;
             let output = render_report(&entry.spec_name, entry.client.root(), reports, limit)?;

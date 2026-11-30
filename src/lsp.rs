@@ -39,6 +39,55 @@ use crate::tools::{Tool, ToolEffects, ToolOutput, ToolUpdate};
 
 const MAX_PAYLOAD_BYTES: usize = 200 * 1024;
 
+// Fresh analysis shares one owner/deadline across startup, peer refresh and
+// dependent requests. Retained selection handles keep their original evidence.
+struct AnalysisBudget {
+    owner: crate::agent_cx::AgentCx,
+    start: asupersync::types::Time,
+    timeout: Duration,
+}
+
+impl AnalysisBudget {
+    fn new(timeout: Duration) -> Self {
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        let start = owner
+            .cx()
+            .timer_driver()
+            .map_or_else(asupersync::time::wall_now, |timer| timer.now());
+        Self {
+            owner,
+            start,
+            timeout,
+        }
+    }
+
+    fn now(&self) -> asupersync::types::Time {
+        self.owner
+            .cx()
+            .timer_driver()
+            .map_or_else(asupersync::time::wall_now, |timer| timer.now())
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        self.owner
+            .checkpoint()
+            .map_err(|_| tool_err("LSP_CANCELLED", "analysis cancelled"))?;
+        if !self.owner.capabilities().io {
+            return Err(tool_err(
+                "LSP_IO_PERMISSION",
+                "analysis requires filesystem I/O",
+            ));
+        }
+        let elapsed = Duration::from_nanos(self.now().duration_since(self.start));
+        let remaining = self.timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            Err(tool_err("LSP_TIMEOUT", "analysis budget expired"))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
 fn text_output(text: String, details: Value) -> ToolOutput {
     ToolOutput {
         content: vec![ContentBlock::Text(TextContent::new(text))],
@@ -163,6 +212,44 @@ impl LspTool {
         Ok((uri, entry))
     }
 
+    async fn synced_for_analysis(
+        &self,
+        path: &Path,
+        budget: &AnalysisBudget,
+    ) -> Result<(String, Arc<ServerEntry>)> {
+        let remaining = budget.remaining()?;
+        let (uri, entry) = asupersync::time::timeout(
+            budget.now(),
+            remaining,
+            self.synced_with_timeout(path, remaining),
+        )
+        .await
+        .map_err(|_| tool_err("LSP_TIMEOUT", "analysis startup or synchronization timed out"))??;
+        let before = entry.client.synchronized_text(&uri).ok_or_else(|| {
+            tool_err("LSP_DIAGNOSTIC_STALE", "analysis source was not synchronized")
+        })?;
+        entry
+            .client
+            .ensure_open_documents_synced(budget.remaining()?)
+            .await?;
+        entry
+            .client
+            .refresh_diagnostic_context(&uri, budget.remaining()?)
+            .await?;
+        let source = entry.client.synchronized_text(&uri).ok_or_else(|| {
+            tool_err("LSP_DIAGNOSTIC_STALE", "analysis source was retired during refresh")
+        })?;
+        if source.as_ref() != before.as_ref() {
+            return Err(tool_err(
+                "LSP_DIAGNOSTIC_STALE",
+                "analysis source changed during peer refresh; repeat the request",
+            ));
+        }
+        entry.client.verify_diagnostic_source(path, &uri, &source)?;
+        budget.remaining()?;
+        Ok((uri, entry))
+    }
+
     async fn synced_for_spec_with_timeout(
         &self,
         path: &Path,
@@ -281,10 +368,10 @@ impl LspTool {
             });
             return Ok(text_output(payload.to_string(), payload));
         }
+        let budget = AnalysisBudget::new(self.request_timeout(input));
+        budget.remaining()?;
         let path = resolve_tool_path(file, &self.cwd);
-        let (uri, entry) = self
-            .synced_with_timeout(&path, self.request_timeout(input))
-            .await?;
+        let (uri, entry) = self.synced_for_analysis(&path, &budget).await?;
         let source = entry.client.synchronized_text(&uri).ok_or_else(|| {
             tool_err(
                 "LSP_DIAGNOSTIC_STALE",
@@ -297,10 +384,14 @@ impl LspTool {
             .map_or(client::DEFAULT_DIAGNOSTICS_WAIT, |secs| {
                 Duration::from_secs(secs).min(Duration::from_secs(60))
             });
-        let diags = entry.client.document_diagnostics(&uri, wait).await?;
+        let diags = entry
+            .client
+            .document_diagnostics(&uri, wait.min(budget.remaining()?))
+            .await?;
         entry
             .client
             .verify_diagnostic_source(&path, &uri, &source)?;
+        budget.remaining()?;
         let payload = json!({"action":"diagnostics","file":display_path(&path,&self.cwd),"server":entry.spec_name,"count":diags.len(),"diagnostics":diags});
         Ok(text_output(payload.to_string(), payload))
     }

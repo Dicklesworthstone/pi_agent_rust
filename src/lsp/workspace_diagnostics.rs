@@ -233,10 +233,12 @@ impl LspTool {
         root: &Path,
         relative: &str,
         before: u64,
-        wait: Duration,
+        timeout: Duration,
     ) -> Result<(Value, u64)> {
+        let budget = super::AnalysisBudget::new(timeout);
+        budget.remaining()?;
         let (path, _) = scoped_file(root, relative)?;
-        let (uri, entry) = self.synced(&path).await?;
+        let (uri, entry) = self.synced_for_analysis(&path, &budget).await?;
         let source = entry.client.synchronized_text(&uri).ok_or_else(|| {
             tool_err(
                 "LSP_DIAGNOSTIC_STALE",
@@ -249,13 +251,20 @@ impl LspTool {
                 "source changed during synchronization",
             ));
         }
-        let diagnostics = entry.client.document_diagnostics(&uri, wait).await?;
+        let diagnostics = entry
+            .client
+            .document_diagnostics(&uri, budget.remaining()?.min(Duration::from_secs(5)))
+            .await?;
+        entry
+            .client
+            .verify_diagnostic_source(&path, &uri, &source)?;
         if disk_hash(root, relative)? != before {
             return Err(tool_err(
                 "LSP_DIAGNOSTIC_STALE",
                 "source changed while obtaining diagnostics",
             ));
         }
+        budget.remaining()?;
         Ok((
             json!({"file":relative,"server":entry.spec_name,"status":"checked",
             "count":diagnostics.len(),"diagnostics":diagnostics}),
@@ -353,7 +362,7 @@ impl LspTool {
                                 &root,
                                 relative,
                                 hash,
-                                remaining.min(Duration::from_secs(5)),
+                                remaining,
                             ),
                         )
                         .await

@@ -631,12 +631,12 @@ impl LspTool {
             // Retire old action handles before requesting a new diagnostic
             // baseline. A failed refresh must not leave old quick fixes usable.
             lock(&self.actions.cache).clear();
+            let budget = super::AnalysisBudget::new(self.request_timeout(input));
+            budget.remaining()?;
             let path = resolve_tool_path(file, &self.cwd).canonicalize()?;
             let hash = file_hash(&path)?;
             let range = Self::code_action_range(input, &path)?;
-            let (uri, entry) = self
-                .synced_with_timeout(&path, self.request_timeout(input))
-                .await?;
+            let (uri, entry) = self.synced_for_analysis(&path, &budget).await?;
             let snapshot = Arc::new(refactor::RefactorSnapshot::capture(&entry, &path, hash)?);
             let pulls_diagnostics = entry
                 .client
@@ -650,7 +650,7 @@ impl LspTool {
                 // An explicit empty report is valid; a failed pull is not one.
                 entry
                     .client
-                    .refresh_document_diagnostics(&uri, self.request_timeout(input))
+                    .refresh_document_diagnostics(&uri, budget.remaining()?)
                     .await?;
                 snapshot.verify_request_source(&entry)?;
                 // Read the freshly accepted report without a second pull or
@@ -680,10 +680,11 @@ impl LspTool {
                         "textDocument":{"uri":uri},"range":range,
                         "context":context
                     }),
-                    self.request_timeout(input),
+                    budget.remaining()?,
                 )
                 .await?;
             snapshot.verify_request_source(&entry)?;
+            budget.remaining()?;
             let mut actions = if result.is_null() {
                 Vec::new()
             } else {

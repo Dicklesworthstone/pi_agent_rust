@@ -327,6 +327,29 @@ impl LspClient {
         }
     }
 
+    fn invalidate_diagnostic_context(&self, docs: &mut HashMap<String, OpenDoc>) {
+        if Self::lock(&self.capabilities)
+            .raw
+            .pointer("/diagnosticProvider/interFileDependencies")
+            == Some(&Value::Bool(false))
+        {
+            // The server explicitly declares these reports independent.
+            // Target revision changes still invalidate their own reports.
+            return;
+        }
+        for document in docs.values_mut() {
+            document.diagnostic_context_stale = true;
+            // Pulls already use this generation to reject an intervening
+            // update. A dependency change invalidates them just like a push,
+            // including repeated changes while the context is already stale.
+            document.push_generation = document.push_generation.saturating_add(1);
+        }
+        Self::lock(&self.diagnostics).clear();
+        self.quiescent.store(false, Ordering::SeqCst);
+        // Retain pull_reports: only a new server response can validate an
+        // exact previousResultId against the refreshed dependency context.
+    }
+
     fn close_document(&self, docs: &mut HashMap<String, OpenDoc>, uri: &str) -> Result<()> {
         if docs.get(uri).is_some_and(|doc| doc.opened) {
             self.document_notify(
@@ -335,8 +358,10 @@ impl LspClient {
                 json!({"textDocument":{"uri":uri}}),
             )?;
         }
-        docs.remove(uri);
         Self::lock(&self.diagnostics).remove(uri);
+        if docs.remove(uri).is_some() {
+            self.invalidate_diagnostic_context(docs);
+        }
         Ok(())
     }
 
@@ -414,6 +439,7 @@ impl LspClient {
                 text: Arc::from(text),
                 opened: policy.open_close,
                 push_generation: 0,
+                diagnostic_context_stale: false,
             },
             evicted,
             notifications: JsonRpcClient::prepare_notifications(notifications),
@@ -430,6 +456,7 @@ impl LspClient {
         budget: &RequestBudget,
         prepared: &mut Option<SyncPlan>,
         retained: Option<&mut HashMap<String, OpenDoc>>,
+        refresh_diagnostics: bool,
     ) -> Result<SyncAttempt> {
         budget.remaining()?;
         let canonical = path.canonicalize()?;
@@ -454,11 +481,18 @@ impl LspClient {
         }
         let text = read_document(&canonical)?;
         budget.remaining()?;
-        if docs
+        if let Some(document) = docs
             .get(&uri)
-            .is_some_and(|doc| doc.text.as_ref() == text && doc.language_id == language_id)
+            .filter(|doc| doc.text.as_ref() == text && doc.language_id == language_id)
         {
-            return Ok(SyncAttempt::Synced(uri));
+            if !refresh_diagnostics || !document.diagnostic_context_stale {
+                return Ok(SyncAttempt::Synced(uri));
+            }
+            if policy.change == 0 && !policy.open_close {
+                return Err(sync_error(
+                    "fresh push diagnostics require document change or open/close synchronization",
+                ));
+            }
         }
         if prepared
             .as_ref()
@@ -489,6 +523,11 @@ impl LspClient {
         if let Some(retained) = retained {
             retained.insert(uri.clone(), plan.document.clone());
         }
+        let context_changed = !plan.evicted.is_empty()
+            || docs.get(&uri).is_none_or(|prior| {
+                prior.text != plan.document.text
+                    || prior.language_id != plan.document.language_id
+            });
         {
             let mut diagnostics = Self::lock(&self.diagnostics);
             for evicted in plan.evicted {
@@ -496,9 +535,14 @@ impl LspClient {
                 diagnostics.remove(&evicted);
             }
             diagnostics.remove(&uri);
-            self.quiescent.store(false, Ordering::SeqCst);
-            docs.insert(uri.clone(), plan.document);
         }
+        if context_changed {
+            self.invalidate_diagnostic_context(&mut docs);
+        }
+        // Renewing an unchanged anchor's diagnostic provenance must not dirty
+        // its peers again, or alternating queries would never settle.
+        self.quiescent.store(false, Ordering::SeqCst);
+        docs.insert(uri.clone(), plan.document);
         drop(docs);
         budget.remaining()?;
         Ok(SyncAttempt::Synced(uri))
@@ -509,7 +553,7 @@ impl LspClient {
     /// server; callers that can wait should use `ensure_synced_with_timeout`.
     pub fn ensure_synced(&self, path: &Path, language_id: &str) -> Result<String> {
         let budget = RequestBudget::new(DEFAULT_REQUEST_TIMEOUT);
-        match self.try_ensure_synced(path, language_id, &budget, &mut None, None)? {
+        match self.try_ensure_synced(path, language_id, &budget, &mut None, None, false)? {
             SyncAttempt::Synced(uri) => Ok(uri),
             SyncAttempt::Busy(error) => Err(LspCallError::Transport(error).into()),
         }
@@ -530,14 +574,59 @@ impl LspClient {
         let _lane = budget.acquire(&self.request_lane).await?;
         let mut prepared = None;
         loop {
-            match self.try_ensure_synced(path, language_id, &budget, &mut prepared, None)? {
+            match self.try_ensure_synced(
+                path,
+                language_id,
+                &budget,
+                &mut prepared,
+                None,
+                false,
+            )? {
                 SyncAttempt::Synced(uri) => return Ok(uri),
                 SyncAttempt::Busy(_) => budget.pause(WAIT_TICK).await?,
             }
         }
     }
 
-    /// Refresh the retained working set before computing a fresh workspace
+    /// Push reports cannot identify a changed dependency using the unchanged
+    /// anchor's version. Renew that version once, within the normal admission
+    /// lane and budget, so delayed versioned pushes cannot restore old results.
+    /// Pull-capable servers instead validate their retained result ID with a
+    /// fresh diagnostic request. Unversioned pushes remain uncorrelated.
+    pub(in crate::lsp) async fn refresh_diagnostic_context(
+        &self,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let budget = RequestBudget::new(timeout);
+        budget.remaining()?;
+        if self.has_pull_diagnostics() {
+            return Ok(());
+        }
+        let _lane = budget.acquire(&self.request_lane).await?;
+        let path = super::uri_to_path(uri).ok_or_else(refactor_sync_conflict)?;
+        let language_id = Self::lock(&self.open_docs)
+            .get(uri)
+            .map(|document| document.language_id.clone())
+            .ok_or_else(refactor_sync_conflict)?;
+        let mut prepared = None;
+        loop {
+            match self.try_ensure_synced(
+                &path,
+                &language_id,
+                &budget,
+                &mut prepared,
+                None,
+                true,
+            )? {
+                SyncAttempt::Synced(current) if current == uri => return Ok(()),
+                SyncAttempt::Synced(_) => return Err(refactor_sync_conflict()),
+                SyncAttempt::Busy(_) => budget.pause(WAIT_TICK).await?,
+            }
+        }
+    }
+
+    /// Refresh the retained working set before a fresh analysis or workspace
     /// rename. One lane and deadline cover all documents and capacity waits;
     /// an already reviewed transaction must never call this method.
     pub(in crate::lsp) async fn ensure_open_documents_synced(
@@ -584,6 +673,7 @@ impl LspClient {
                     &budget,
                     &mut prepared,
                     Some(&mut retained),
+                    false,
                 )? {
                     SyncAttempt::Synced(current) if current == uri => break,
                     SyncAttempt::Synced(_) => return Err(refactor_sync_conflict()),
@@ -634,6 +724,12 @@ impl LspClient {
         // Same lock order as synchronization: a notification cannot pass the
         // version check, wait for a change, then publish stale diagnostics.
         let mut docs = Self::lock(&self.open_docs);
+        if docs
+            .get(&uri)
+            .is_some_and(|document| document.diagnostic_context_stale)
+        {
+            return;
+        }
         if let Some(version) = params.get("version") {
             let Some(version) = version
                 .as_u64()

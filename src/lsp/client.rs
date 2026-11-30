@@ -117,9 +117,13 @@ struct OpenDoc {
     language_id: String,
     text: std::sync::Arc<str>,
     opened: bool,
-    // Accepted pushes for this document incarnation. An exhausted counter
-    // never authorizes a pull, so saturation cannot make old output current.
+    // Accepted pushes or peer changes for this document incarnation. An
+    // exhausted counter never authorizes a pull, so saturation cannot make
+    // old output current.
     push_generation: u64,
+    // A peer changed after this document's last wire revision. Even a push
+    // matching our version may describe the previous dependency context.
+    diagnostic_context_stale: bool,
 }
 
 #[derive(Debug, Clone, Default)]

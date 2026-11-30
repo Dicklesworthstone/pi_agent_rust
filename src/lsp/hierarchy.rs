@@ -562,6 +562,10 @@ impl LspTool {
                 )
             })??;
             direction.capability(&entry.client.capabilities().raw)?;
+            entry
+                .client
+                .ensure_open_documents_synced(budget.remaining()?)
+                .await?;
             let text = entry.client.synchronized_text(&uri).ok_or_else(expired)?;
             let position = Self::resolve_position_in(&path, &text, input.line, symbol)?;
             let origin = Arc::new(Origin {

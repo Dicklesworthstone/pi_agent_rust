@@ -863,6 +863,91 @@ while True:
     }
 
     #[test]
+    fn peer_changes_retire_push_reports_until_the_anchor_has_fresh_provenance() {
+        for policy in [
+            json!(1),
+            json!(2),
+            json!({"openClose":true,"change":0}),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let rt = runtime();
+            let client = connect(temp.path(), json!({"textDocumentSync":policy}), &rt);
+            let dependency = temp.path().join("dependency.txt");
+            std::fs::write(&dependency, "before").unwrap();
+            let dependency = dependency.canonicalize().unwrap();
+            let dependency_uri = client.ensure_synced(&dependency, "plaintext").unwrap();
+            let path = source(temp.path(), "unchanged anchor");
+            let uri = client.ensure_synced(&path, "plaintext").unwrap();
+            let old_version = client.document_snapshots()[&path].version;
+            let publish = |version: u64, message: &str| {
+                rt.block_on(client.call(
+                    "test/publish",
+                    json!({"uri":uri,"version":version,"diagnostics":[{"message":message}]}),
+                    Duration::from_secs(5),
+                ))
+                .unwrap();
+                client.diagnostics_snapshot()
+            };
+            assert_eq!(publish(old_version, "old")[&uri][0]["message"], "old");
+
+            std::fs::write(&dependency, "after").unwrap();
+            rt.block_on(client.ensure_open_documents_synced(Duration::from_secs(5)))
+                .unwrap();
+            assert!(!client.diagnostics_snapshot().contains_key(&uri));
+            assert!(
+                !publish(old_version, "delayed old report").contains_key(&uri),
+                "the anchor version alone does not identify its dependency context"
+            );
+            let dependency_version = client.document_snapshots()[&dependency].version;
+            let dependency_generation =
+                LspClient::lock(&client.open_docs)[&dependency_uri].push_generation;
+            rt.block_on(client.refresh_diagnostic_context(&uri, Duration::from_secs(5)))
+                .unwrap();
+            let version = client.document_snapshots()[&path].version;
+            assert!(version > old_version);
+            assert_eq!(
+                client.document_snapshots()[&dependency].version,
+                dependency_version
+            );
+            assert_eq!(
+                LspClient::lock(&client.open_docs)[&dependency_uri].push_generation,
+                dependency_generation,
+                "renewing an unchanged anchor must not invalidate its peer again"
+            );
+            assert_eq!(publish(version, "fresh")[&uri][0]["message"], "fresh");
+            assert_eq!(
+                publish(old_version, "late stale overwrite")[&uri][0]["message"],
+                "fresh",
+                "an older push cannot replace the new context's report"
+            );
+
+            let count = frames(&client, &rt).len();
+            for _ in 0..2 {
+                rt.block_on(client.ensure_open_documents_synced(Duration::from_secs(5)))
+                    .unwrap();
+                rt.block_on(client.refresh_diagnostic_context(&uri, Duration::from_secs(5)))
+                    .unwrap();
+            }
+            assert_eq!(frames(&client, &rt).len(), count);
+            assert_eq!(client.document_snapshots()[&path].version, version);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "unchanged anchor");
+
+            client.invalidate(&dependency_uri);
+            assert!(!client.diagnostics_snapshot().contains_key(&uri));
+            assert!(!publish(version, "closed peer's report").contains_key(&uri));
+            rt.block_on(client.refresh_diagnostic_context(&uri, Duration::from_secs(5)))
+                .unwrap();
+            let final_version = client.document_snapshots()[&path].version;
+            assert!(final_version > version);
+            assert_eq!(
+                publish(final_version, "peer retired")[&uri][0]["message"],
+                "peer retired"
+            );
+            client.kill();
+        }
+    }
+
+    #[test]
     fn versioned_diagnostics_cannot_survive_document_changes_or_close() {
         let temp = tempfile::tempdir().unwrap();
         let rt = runtime();

@@ -13,6 +13,56 @@ use crate::tools::{Tool, ToolOutput};
 
 const SERVER: &str = include_str!("streamed_reads/server.py");
 
+const ANALYSES: [(&str, &str, &str); 8] = [
+    (
+        "diagnostics",
+        "textDocument/diagnostic",
+        "/diagnostics/0/message",
+    ),
+    (
+        "workspace_diagnostics",
+        "textDocument/diagnostic",
+        "/entries/0/diagnostics/0/message",
+    ),
+    (
+        "project_diagnostics",
+        "workspace/diagnostic",
+        "/reports/0/items/0/message",
+    ),
+    ("code_actions", "textDocument/codeAction", "/actions/0/title"),
+    (
+        "incoming_calls",
+        "textDocument/prepareCallHierarchy",
+        "/items/0/name",
+    ),
+    (
+        "outgoing_calls",
+        "textDocument/prepareCallHierarchy",
+        "/items/0/name",
+    ),
+    (
+        "supertypes",
+        "textDocument/prepareTypeHierarchy",
+        "/items/0/name",
+    ),
+    (
+        "subtypes",
+        "textDocument/prepareTypeHierarchy",
+        "/items/0/name",
+    ),
+];
+
+fn analysis_input(action: &str) -> Value {
+    let mut input = json!({"action":action,"file":"anchor.pistream","timeout":5});
+    if matches!(
+        action,
+        "incoming_calls" | "outgoing_calls" | "supertypes" | "subtypes"
+    ) {
+        input["symbol"] = json!("anchor");
+    }
+    input
+}
+
 fn payload(output: ToolOutput) -> Value {
     assert!(!output.is_error);
     let mut details = output.details.expect("structured tool result");
@@ -76,6 +126,16 @@ impl Peer {
             .extend(extra.as_object().unwrap().clone());
         self.runtime
             .block_on(self.tool.execute("streamed-read-test", input, None))
+    }
+
+    fn analyze(&self, action: &str, extra: &Value) -> Result<ToolOutput> {
+        let mut input = analysis_input(action);
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        self.runtime
+            .block_on(self.tool.execute("analysis-freshness-test", input, None))
     }
 
     fn frames(&self, method: &str) -> Vec<Value> {
@@ -464,5 +524,243 @@ fn cancelled_semantic_reads_do_not_refresh_peers_or_send_requests() {
             Some("new_name")
         );
         assert_eq!(peer.frames("textDocument/didChange").len(), 1);
+    }
+}
+
+#[test]
+fn fresh_diagnostics_actions_and_hierarchies_observe_changed_peer_overlays() {
+    for (action, method, field) in ANALYSES {
+        let Some(peer) = Peer::new("analysis-pull") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        let before = payload(peer.analyze(action, &json!({})).unwrap());
+        assert_eq!(
+            before.pointer(field).and_then(Value::as_str),
+            Some("old_name"),
+            "{action}"
+        );
+
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        for _ in 0..2 {
+            let after = payload(peer.analyze(action, &json!({})).unwrap());
+            assert_eq!(
+                after.pointer(field).and_then(Value::as_str),
+                Some("new_name"),
+                "{action}"
+            );
+        }
+        let changes = peer.frames("textDocument/didChange");
+        assert_eq!(changes.len(), 1, "{action}: unchanged sources are not resent");
+        assert_eq!(
+            changes[0]["params"]["textDocument"]["uri"],
+            try_path_to_uri(&dependency.canonicalize().unwrap()).unwrap()
+        );
+        assert_eq!(
+            changes[0]["params"]["contentChanges"],
+            json!([{"text":"new_name\n"}])
+        );
+        assert_eq!(peer.frames(method).len(), 3, "{action}");
+        assert_eq!(
+            peer.frames("textDocument/didOpen").len(),
+            if action == "project_diagnostics" { 1 } else { 2 },
+            "native project diagnostics must not open its anchor or reported resources"
+        );
+        assert!(peer.frames("textDocument/didClose").is_empty());
+        assert!(peer.frames("workspace/executeCommand").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(peer.root.path().join("anchor.pistream")).unwrap(),
+            "fn anchor() {}\n"
+        );
+        if matches!(
+            action,
+            "diagnostics" | "workspace_diagnostics" | "code_actions"
+        ) {
+            let pulls = peer.frames("textDocument/diagnostic");
+            assert_eq!(pulls.len(), 3);
+            assert!(pulls[0]["params"].get("previousResultId").is_none());
+            assert_eq!(pulls[1]["params"]["previousResultId"], "peer:old_name");
+            assert_eq!(pulls[2]["params"]["previousResultId"], "peer:new_name");
+        }
+    }
+}
+
+#[test]
+fn push_analysis_revises_the_anchor_once_and_rejects_delayed_old_context() {
+    for (action, field) in [
+        ("diagnostics", "/diagnostics/0/message"),
+        ("workspace_diagnostics", "/entries/0/diagnostics/0/message"),
+        ("code_actions", "/actions/0/title"),
+    ] {
+        let Some(peer) = Peer::new("analysis-push") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        let before = payload(peer.analyze(action, &json!({})).unwrap());
+        assert_eq!(
+            before.pointer(field).and_then(Value::as_str),
+            Some("old_name")
+        );
+
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        for _ in 0..2 {
+            let after = payload(peer.analyze(action, &json!({})).unwrap());
+            assert_eq!(
+                after.pointer(field).and_then(Value::as_str),
+                Some("new_name"),
+                "{action}"
+            );
+        }
+        // The peer sent the old anchor report both during dependency refresh
+        // and after its fresh push. Neither may win the visible cache.
+        let checked = payload(peer.analyze("diagnostics", &json!({})).unwrap());
+        assert_eq!(checked["diagnostics"][0]["message"], "new_name");
+        let changes = peer.frames("textDocument/didChange");
+        assert_eq!(
+            changes.len(),
+            2,
+            "{action}: only the changed peer and one anchor revision"
+        );
+        assert_eq!(
+            changes[0]["params"]["contentChanges"],
+            json!([{"text":"new_name\n"}])
+        );
+        assert_eq!(
+            changes[1]["params"]["contentChanges"],
+            json!([{"text":"fn anchor() {}\n"}])
+        );
+        assert!(peer.frames("textDocument/diagnostic").is_empty());
+        assert_eq!(peer.frames("textDocument/didOpen").len(), 2);
+        assert!(peer.frames("workspace/executeCommand").is_empty());
+    }
+}
+
+#[test]
+fn unreadable_peers_block_fresh_analysis_before_querying_and_can_recover() {
+    for (action, method, field) in ANALYSES {
+        let Some(peer) = Peer::new("analysis-pull") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        peer.analyze(action, &json!({})).unwrap();
+        let requests = peer.frames(method).len();
+        std::fs::write(&dependency, [0xff_u8]).unwrap();
+        match peer.analyze(action, &json!({})) {
+            Err(_) => assert_ne!(action, "workspace_diagnostics"),
+            Ok(output) => {
+                assert_eq!(action, "workspace_diagnostics");
+                assert!(output.is_error);
+                let details = output.details.expect("structured diagnostic failure");
+                assert_eq!(details["entries"][0]["status"], "error");
+                assert_eq!(details["complete"], false);
+            }
+        }
+        assert_eq!(peer.frames(method).len(), requests, "{action}");
+        assert!(peer.frames("textDocument/didChange").is_empty());
+
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        let result = payload(peer.analyze(action, &json!({})).unwrap());
+        assert_eq!(
+            result.pointer(field).and_then(Value::as_str),
+            Some("new_name"),
+            "{action}"
+        );
+        assert_eq!(peer.frames(method).len(), requests + 1);
+        assert_eq!(peer.frames("textDocument/didChange").len(), 1);
+    }
+}
+
+#[test]
+fn cancelled_fresh_analysis_does_not_refresh_peers_or_send_a_query() {
+    for (action, method, field) in ANALYSES {
+        let Some(peer) = Peer::new("analysis-pull") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        peer.analyze(action, &json!({})).unwrap();
+        let requests = peer.frames(method).len();
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        let owner = crate::agent_cx::AgentCx::for_request();
+        owner.cancel_with(
+            asupersync::types::CancelKind::User,
+            Some("cancel fresh analysis"),
+        );
+        let error = peer
+            .runtime
+            .block_on(owner.with_current(peer.tool.execute(
+                "cancelled-analysis",
+                analysis_input(action),
+                None,
+            )))
+            .unwrap_err();
+        assert!(error.to_string().contains("LSP_CANCELLED"), "{error}");
+        assert_eq!(peer.frames(method).len(), requests, "{action}");
+        assert!(peer.frames("textDocument/didChange").is_empty());
+
+        let result = payload(peer.analyze(action, &json!({})).unwrap());
+        assert_eq!(
+            result.pointer(field).and_then(Value::as_str),
+            Some("new_name"),
+            "{action}"
+        );
+        assert_eq!(peer.frames("textDocument/didChange").len(), 1);
+    }
+}
+
+#[test]
+fn retained_action_and_hierarchy_handles_do_not_refresh_away_source_drift() {
+    for (action, selector, field, method, marker) in [
+        (
+            "code_actions",
+            "actionId",
+            "/actions/0/actionId",
+            "textDocument/codeAction",
+            "LSP_EDIT_CONFLICT",
+        ),
+        (
+            "outgoing_calls",
+            "hierarchyId",
+            "/items/0/hierarchyId",
+            "textDocument/prepareCallHierarchy",
+            "LSP_HIERARCHY_EXPIRED",
+        ),
+    ] {
+        let Some(peer) = Peer::new("analysis-pull") else {
+            return;
+        };
+        let dependency = peer.root.path().join("dependency.pistream");
+        std::fs::write(&dependency, "old_name\n").unwrap();
+        peer.run("hover", &json!({"file":"dependency.pistream"}))
+            .unwrap();
+        let listing = payload(peer.analyze(action, &json!({})).unwrap());
+        let id = listing.pointer(field).unwrap().clone();
+        let requests = peer.frames(method).len();
+        let traversals = peer.frames("callHierarchy/outgoingCalls").len();
+        std::fs::write(&dependency, "new_name\n").unwrap();
+        let changed = "fn modified() {}\n";
+        let anchor = peer.root.path().join("anchor.pistream");
+        std::fs::write(&anchor, changed).unwrap();
+        let mut selection = json!({"file":null,"symbol":null});
+        selection[selector] = id;
+        let error = peer.analyze(action, &selection).unwrap_err();
+        assert!(error.to_string().contains(marker), "{action}: {error}");
+        assert_eq!(peer.frames(method).len(), requests);
+        assert_eq!(peer.frames("callHierarchy/outgoingCalls").len(), traversals);
+        assert!(peer.frames("textDocument/didChange").is_empty());
+        assert!(peer.frames("codeAction/resolve").is_empty());
+        assert!(peer.frames("workspace/executeCommand").is_empty());
+        assert_eq!(std::fs::read_to_string(anchor).unwrap(), changed);
     }
 }

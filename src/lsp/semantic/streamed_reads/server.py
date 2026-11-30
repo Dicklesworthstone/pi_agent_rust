@@ -14,6 +14,9 @@ frames_path = root / "streamed-read-frames.jsonl"
 calls = {}
 old_tokens = {}
 documents = {}
+versions = {}
+anchor_report = None
+analysis_mode = mode.startswith("analysis-")
 
 
 def send(value):
@@ -37,6 +40,47 @@ def progress(token, value):
 
 def span(start, end):
     return {"start": {"line": 0, "character": start}, "end": {"line": 0, "character": end}}
+
+
+def dependency_name():
+    dependency_uri = (root.resolve() / "dependency.pistream").as_uri()
+    return documents.get(dependency_uri, "not-open").strip()
+
+
+def diagnostic_items():
+    return [{"range": span(0, 1), "message": dependency_name(), "severity": 1}]
+
+
+def publish_after_update(uri):
+    global anchor_report
+    if mode != "analysis-push":
+        return
+    anchor_uri = (root.resolve() / "anchor.pistream").as_uri()
+    if uri != anchor_uri:
+        # A queued job for the old dependency context can keep the same
+        # anchor version. It must not refill the newly invalidated cache.
+        if anchor_report is not None:
+            send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                  "params": anchor_report})
+        return
+    if uri not in versions:
+        return
+    previous = anchor_report
+    anchor_report = {"uri": uri, "version": versions[uri],
+                     "diagnostics": diagnostic_items()}
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+          "params": anchor_report})
+    if previous is not None:
+        # Deliver the old report AFTER the fresh one too. A cache-only fix
+        # without a new target revision would allow this stale overwrite.
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": previous})
+
+
+def hierarchy_item(name, uri):
+    return {"name": name, "kind": 12, "uri": uri,
+            "range": span(0, 14), "selectionRange": span(3, 9),
+            "data": {"dependency": name, "opaque": [True, None, "$(not executed)"]}}
 
 
 def values(method):
@@ -83,14 +127,22 @@ while True:
     if method == "textDocument/didOpen":
         document = params["textDocument"]
         documents[document["uri"]] = document["text"]
+        versions[document["uri"]] = document["version"]
+        publish_after_update(document["uri"])
         continue
     if method == "textDocument/didChange":
         # This peer negotiates full synchronization. Never read changed files
         # itself: cross-file results below must depend on actual wire updates.
-        documents[params["textDocument"]["uri"]] = params["contentChanges"][0]["text"]
+        document = params["textDocument"]
+        documents[document["uri"]] = params["contentChanges"][0]["text"]
+        versions[document["uri"]] = document["version"]
+        publish_after_update(document["uri"])
         continue
     if method == "textDocument/didClose":
-        documents.pop(params["textDocument"]["uri"], None)
+        uri = params["textDocument"]["uri"]
+        documents.pop(uri, None)
+        versions.pop(uri, None)
+        publish_after_update(uri)
         continue
     if "id" not in message:
         continue
@@ -102,16 +154,68 @@ while True:
             "typeDefinitionProvider": True, "implementationProvider": True,
             "hoverProvider": True,
         }
-        if mode == "peer-sync":
+        if mode == "peer-sync" or analysis_mode:
             capabilities["completionProvider"] = {"resolveProvider": False}
+        if analysis_mode:
+            capabilities["codeActionProvider"] = True
+            capabilities["callHierarchyProvider"] = True
+            capabilities["typeHierarchyProvider"] = True
+            if mode == "analysis-pull":
+                capabilities["diagnosticProvider"] = {
+                    "identifier": "dependent-analysis", "interFileDependencies": True,
+                    "workspaceDiagnostics": True,
+                }
         reply(message, {"capabilities": capabilities})
         continue
     if method == "shutdown":
         reply(message, None)
         continue
-    if mode == "peer-sync":
-        dependency_uri = (root.resolve() / "dependency.pistream").as_uri()
-        dependency = documents.get(dependency_uri, "not-open").strip()
+    if mode == "peer-sync" or analysis_mode:
+        dependency = dependency_name()
+        if method == "textDocument/diagnostic":
+            result_id = "peer:" + dependency
+            if params.get("previousResultId") == result_id:
+                reply(message, {"kind": "unchanged", "resultId": result_id})
+            else:
+                reply(message, {"kind": "full", "resultId": result_id,
+                                "items": diagnostic_items()})
+            continue
+        if method == "workspace/diagnostic":
+            anchor_uri = (root.resolve() / "anchor.pistream").as_uri()
+            reply(message, {"items": [{
+                "uri": anchor_uri, "version": versions.get(anchor_uri),
+                "kind": "full", "resultId": "peer:" + dependency,
+                "items": diagnostic_items(),
+            }]})
+            continue
+        if method == "textDocument/codeAction":
+            context = params["context"]["diagnostics"]
+            if mode == "analysis-pull" and not context:
+                error(message, -32602, "pull quick fixes require their fresh diagnostic")
+            elif any(item["message"] != dependency for item in context):
+                error(message, -32602, "quick fix received obsolete diagnostic context")
+            else:
+                reply(message, [{"title": dependency, "kind": "quickfix", "edit": {
+                    "changes": {params["textDocument"]["uri"]: [{
+                        "range": span(3, 9), "newText": "fixed",
+                    }]},
+                }}])
+            continue
+        if method in ("textDocument/prepareCallHierarchy", "textDocument/prepareTypeHierarchy"):
+            reply(message, [hierarchy_item(dependency, params["textDocument"]["uri"])])
+            continue
+        if method in ("callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
+                      "typeHierarchy/supertypes", "typeHierarchy/subtypes"):
+            # Traversal must retain the exact prepare result, including data.
+            name = params["item"]["data"]["dependency"]
+            related = hierarchy_item(name, "untitled:" + name)
+            if method == "callHierarchy/incomingCalls":
+                reply(message, [{"from": related, "fromRanges": [span(3, 9)]}])
+            elif method == "callHierarchy/outgoingCalls":
+                reply(message, [{"to": related, "fromRanges": [span(3, 9)]}])
+            else:
+                reply(message, [related])
+            continue
         if method == "textDocument/hover":
             reply(message, {"contents": {"kind": "plaintext", "value": dependency}})
             continue
