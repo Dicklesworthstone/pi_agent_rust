@@ -1597,6 +1597,43 @@ impl AuthStorage {
         Self::load_with_lock_timeout(path, Duration::from_secs(30))
     }
 
+    /// Load auth.json strictly through the same guarded, bounded read without
+    /// silently backing up or replacing a malformed store with empty entries.
+    ///
+    /// Used by interactive credential refresh so a transiently unreadable or
+    /// malformed auth file keeps turn admission blocked until repaired.
+    pub fn load_strict(path: PathBuf) -> Result<Self> {
+        let Some(read) = read_auth_file_guarded(&path, Duration::from_secs(30), || Ok(()))
+            .map_err(AuthStorageLoadFailure::into_error)?
+        else {
+            return Ok(Self {
+                path,
+                entries: HashMap::new(),
+                command_working_directory: None,
+            });
+        };
+        let entries = match read.content.as_deref() {
+            None => HashMap::new(),
+            Some(content) => serde_json::from_str::<AuthFile>(content)
+                .map(|file| file.entries)
+                .map_err(|error| {
+                    // Report location metadata without echoing raw serde fragments
+                    // that might quote credential-bearing values.
+                    Error::auth(format!(
+                        "auth.json is malformed at line {}, column {} ({:?})",
+                        error.line(),
+                        error.column(),
+                        error.classify()
+                    ))
+                })?,
+        };
+        Ok(Self {
+            path,
+            entries,
+            command_working_directory: None,
+        })
+    }
+
     /// Parse auth.json strictly through the same guarded, bounded read.
     /// `load` recovers from a corrupt store by backing it up and starting
     /// empty, so diagnostics use this to report the store instead.
@@ -7372,26 +7409,9 @@ mod tests {
                 Err(err) => panic!("acquire cross-process callback drop test lock: {err}"),
             }
         };
-        let check_drop = |server: OAuthCallbackServer, port: u16| {
+        let verify_drop_release = |server: OAuthCallbackServer, port: u16| -> bool {
             let io = Arc::clone(&server.io);
             drop(server);
-            // Rebinding is immediate, even if the worker has not run yet.
-            let rebound = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-                .expect("dropped callback listener releases its port");
-            assert_oauth_callback_worker_retired(&io);
-            drop(rebound);
-        };
-        // `:0` picks from the OS ephemeral range (32768..60999), where one of
-        // the thousands of parallel `--lib` loopback clients can grab the port
-        // between `drop` and `bind`. Always verify immediate listener release
-        // and worker retirement on drop; retry only an external `AddrInUse`.
-        let mut rebound_random = false;
-        for attempt in 0..4 {
-            let (random_server, _) =
-                start_oauth_callback_server_random_port().expect("random callback server");
-            let random_port = random_server.port;
-            let io = Arc::clone(&random_server.io);
-            drop(random_server);
             assert!(
                 io.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7399,43 +7419,98 @@ mod tests {
                     .is_none(),
                 "drop must synchronously clear the callback listener"
             );
-            match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, random_port)) {
+            match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
                 Ok(rebound) => {
                     assert_oauth_callback_worker_retired(&io);
                     drop(rebound);
-                    rebound_random = true;
-                    break;
+                    true
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && attempt < 3 => {
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                     assert_oauth_callback_worker_retired(&io);
+                    false
                 }
                 Err(err) => panic!("dropped callback listener releases its port: {err}"),
+            }
+        };
+        // Parallel tests can grab a just-dropped port between `drop` and
+        // `bind` whenever `ip_local_port_range` overlaps the test range (for
+        // example `1024..65535` on Linux build hosts). Always assert
+        // synchronous listener release and worker retirement on drop; retry
+        // only an external `AddrInUse` on rebind.
+        let mut rebound_random = false;
+        for _ in 0..4 {
+            let (random_server, _) =
+                start_oauth_callback_server_random_port().expect("random callback server");
+            let random_port = random_server.port;
+            if verify_drop_release(random_server, random_port) {
+                rebound_random = true;
+                break;
             }
         }
         assert!(rebound_random, "rebound dropped random callback port");
 
-        // Choose a localhost port strictly below both `interactive::commands`'s
-        // 20000..30000 callback test range and the OS ephemeral range
-        // (32768..65535) so concurrent test threads cannot collide on it.
+        // Choose localhost ports below `interactive::commands`'s 20000..30000
+        // callback test range and retry with a fresh candidate if a parallel
+        // ephemeral client claims the port between drop and rebind.
         let pid_salt = u16::try_from(std::process::id().wrapping_mul(131) % 1_900).unwrap_or(0);
-        let fixed_port = (0..1_900_u16)
-            .map(|_| {
-                let raw =
-                    NEXT_AUTH_DROP_TEST_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                18_000 + (pid_salt.wrapping_add(raw) % 1_900)
-            })
-            .find(|&candidate| {
-                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate)).is_ok()
-            })
-            .expect("available non-ephemeral localhost port");
-        let fixed_uri = format!("http://localhost:{fixed_port}/auth/callback");
+        let pick_fixed_port = || {
+            (0..1_900_u16)
+                .map(|_| {
+                    let raw =
+                        NEXT_AUTH_DROP_TEST_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    18_000 + (pid_salt.wrapping_add(raw) % 1_900)
+                })
+                .find(|&candidate| {
+                    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate)).is_ok()
+                })
+                .expect("available localhost port")
+        };
         for _ in 0..3 {
-            let server =
-                start_oauth_callback_server(&fixed_uri).expect("replacement fixed-port callback");
-            assert_eq!(server.port, fixed_port);
-            check_drop(server, fixed_port);
+            let mut rebound_fixed = false;
+            for _ in 0..4 {
+                let fixed_port = pick_fixed_port();
+                let fixed_uri = format!("http://localhost:{fixed_port}/auth/callback");
+                let Ok(server) = start_oauth_callback_server(&fixed_uri) else {
+                    continue;
+                };
+                assert_eq!(server.port, fixed_port);
+                if verify_drop_release(server, fixed_port) {
+                    rebound_fixed = true;
+                    break;
+                }
+            }
+            assert!(rebound_fixed, "rebound dropped fixed callback port");
         }
         drop(cross_process_guard);
+    }
+
+    #[test]
+    fn load_strict_rejects_malformed_auth_without_backing_up_or_emptying() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        let raw = r#"{"secret-provider": "not-valid-json"#;
+        std::fs::write(&auth_path, raw).expect("write malformed auth");
+
+        let err = AuthStorage::load_strict(auth_path.clone())
+            .expect_err("malformed auth.json must fail strict load");
+        let message = err.to_string();
+        assert!(message.contains("malformed"), "{message}");
+        assert!(
+            !message.contains("secret-provider"),
+            "strict load error must not echo raw file fragments: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).expect("original file retained"),
+            raw
+        );
+        assert!(
+            !auth_path.with_extension("json.corrupt").exists(),
+            "strict load must not create a corrupt backup sidecar"
+        );
+
+        let missing = AuthStorage::load_strict(dir.path().join("missing-auth.json"))
+            .expect("missing auth.json loads as empty");
+        assert!(missing.provider_names().is_empty());
     }
 
     #[test]

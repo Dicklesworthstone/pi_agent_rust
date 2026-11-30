@@ -23634,7 +23634,7 @@ mod tests {
             if matches!(successor, "input" | "editor") {
                 type_str(&mut sim, "unfinished answer");
             }
-            let input = sim.model().input.text().to_string();
+            let input = sim.model().input.text().clone();
 
             for code in [KeyCode::Enter, KeyCode::Escape] {
                 sim.inject_event(Event::Key(KeyEvent {

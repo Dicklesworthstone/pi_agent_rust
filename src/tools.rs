@@ -18624,8 +18624,13 @@ pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
 }
 
 /// Spawn a command under [`guard_process_spawn`], release `OPENPTY_CLOEXEC_GATE`
-/// immediately after `spawn()`, and then collect stdout/stderr via
-/// `wait_with_output()`.
+/// immediately after `spawn()`, and then collect output via
+/// `wait_with_output()` while preserving any stdio configuration already set on
+/// `command` (for example `command.stdout(file)`).
+///
+/// Callers must configure `stdin`/`stdout`/`stderr` on `command` before calling
+/// (typically `Stdio::null()` / `Stdio::piped()` / `Stdio::piped()`, or a file
+/// redirection when capturing output to disk).
 ///
 /// Wrapping `Command::output()` directly inside `guard_process_spawn` holds
 /// `OPENPTY_CLOEXEC_GATE`'s shared read lock for the entire lifetime of the
@@ -18634,9 +18639,6 @@ pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
 pub(crate) fn guarded_command_output(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
-    command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
     let child = guard_process_spawn(|| command.spawn())?;
     child.wait_with_output()
 }
@@ -25057,8 +25059,11 @@ mod tests {
             let tmp = tempfile::tempdir().expect("temporary command directory");
             // The independent watchdog makes a regressed, starving receiver
             // fail by ordinary process exit instead of hanging the suite.
+            // Emit 64 KiB per stream per iteration (128 KiB/iter) so the loop
+            // crosses the 1 MiB DEFAULT_MAX_BYTES spill threshold in ~8
+            // iterations even under heavy host CPU load before the 2s timeout.
             let command = "(sleep 15; kill -KILL $$) & \
-                while :; do printf '%8192s' stdout; printf '%8192s' stderr >&2; done";
+                while :; do printf '%65536s\n' stdout; printf '%65536s\n' stderr >&2; done";
 
             for use_pty in [false, true] {
                 let result = if use_pty {
@@ -25067,7 +25072,7 @@ mod tests {
                         None,
                         None,
                         command,
-                        Some(1),
+                        Some(2),
                         None,
                         None,
                         None,
@@ -25075,7 +25080,7 @@ mod tests {
                     )
                     .await
                 } else {
-                    run_bash_command(tmp.path(), None, None, command, Some(1), None).await
+                    run_bash_command(tmp.path(), None, None, command, Some(2), None).await
                 }
                 .expect("flooding command must return its timeout result");
 
@@ -25518,7 +25523,9 @@ mod tests {
                 ])
                 .arg(&ready_for_child)
                 .arg(&release_for_child)
-                .stdin(std::process::Stdio::null());
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
                 guarded_command_output(&mut cmd)
             });
 
@@ -25545,6 +25552,32 @@ mod tests {
                 .expect("guarded_command_output succeeded");
             assert!(output.status.success(), "child exited non-zero: {output:?}");
             assert_eq!(output.stdout, b"done");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn guarded_command_output_preserves_caller_stdout_file_redirection() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let redirected_path = dir.path().join("stdout.bin");
+            let file = std::fs::File::create(&redirected_path).expect("create redirect file");
+
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf redirected; printf err >&2"])
+                .stdin(std::process::Stdio::null())
+                .stdout(file)
+                .stderr(std::process::Stdio::piped());
+
+            let output = guarded_command_output(&mut cmd).expect("guarded_command_output");
+            assert!(output.status.success(), "child exited non-zero: {output:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "caller-redirected stdout must go to the file, not a replacement pipe"
+            );
+            assert_eq!(output.stderr, b"err");
+            assert_eq!(
+                std::fs::read(&redirected_path).expect("read redirected file"),
+                b"redirected"
+            );
         }
     }
 

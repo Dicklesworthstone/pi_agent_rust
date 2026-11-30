@@ -24,10 +24,9 @@ pub(super) struct CheckoutMode {
 }
 
 fn configured_bool(repo: &Path, key: &str) -> Result<bool> {
-    let output = command(repo)
-        .args(["config", "--bool", "--get", key])
-        .output()
-        .map_err(|_| invalid())?;
+    let mut query = command(repo);
+    query.args(["config", "--bool", "--get", key]);
+    let output = crate::tools::guarded_command_output(&mut query).map_err(|_| invalid())?;
     if output.status.code() == Some(1) {
         return Ok(false);
     }

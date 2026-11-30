@@ -951,9 +951,14 @@ fn dispatcher_discovers_selects_and_restores_provider_qualified_byo_models() {
             assert_discovery_state(&resumed["result"], &byo, &choices);
             assert_eq!(
                 transcript.len(),
-                before + 1,
-                "resume does not replay history"
+                before + 2,
+                "resume publishes available commands, not replayed history"
             );
+            assert_eq!(
+                transcript[before]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
+            assert_eq!(transcript[before + 1]["id"], 3);
             let switched = discovery_request(
                 &input,
                 &outgoing,

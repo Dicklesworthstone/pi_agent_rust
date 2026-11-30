@@ -1483,13 +1483,16 @@ impl PiApp {
         let Ok(mut agent) = self.agent.try_lock() else {
             return CredentialSyncOutcome::Busy;
         };
-        // Reload after acquiring the owner: an older deferred logout must not
-        // publish credentials from before a more recent login or removal.
-        let auth =
-            crate::auth::AuthStorage::load(request.auth_path.clone()).and_then(|mut auth| {
+        // Reload strictly after acquiring the owner: an older deferred logout
+        // must not publish credentials from before a more recent login or
+        // removal, and a malformed auth file must fail closed instead of being
+        // silently replaced with an empty credential store.
+        let auth = crate::auth::AuthStorage::load_strict(request.auth_path.clone()).and_then(
+            |mut auth| {
                 auth.set_command_working_directory(&self.cwd)?;
                 Ok(auth)
-            });
+            },
+        );
         let auth = match auth {
             Ok(auth) => auth,
             Err(error) => {
@@ -2557,6 +2560,9 @@ impl PiApp {
             return None;
         }
         self.retire_login();
+        if cmd == SlashCommand::Thinking {
+            return self.handle_slash_thinking(args);
+        }
         // Clear input
         self.input.reset();
 
@@ -4801,6 +4807,8 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     }
 
     pub(super) fn handle_slash_thinking(&mut self, args: &str) -> Option<Cmd> {
+        let clear_command_input = SlashCommand::parse(self.input.value().trim())
+            .is_some_and(|(parsed, _)| parsed == SlashCommand::Thinking);
         let value = args.trim();
         if value.is_empty() {
             let current = self
@@ -4809,6 +4817,9 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
                 .ok()
                 .and_then(|guard| guard.header.thinking_level.clone())
                 .unwrap_or_else(|| ThinkingLevel::Off.to_string());
+            if clear_command_input {
+                self.input.reset();
+            }
             self.status_message = Some(format!("Thinking level: {current}"));
             return None;
         }
@@ -4821,8 +4832,15 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             }
         };
 
-        if let Err(error) = self.request_manual_thinking_selection(level) {
-            self.status_message = Some(error);
+        match self.request_manual_thinking_selection(level) {
+            Ok(()) => {
+                if clear_command_input {
+                    self.input.reset();
+                }
+            }
+            Err(error) => {
+                self.status_message = Some(error);
+            }
         }
         None
     }
@@ -7963,22 +7981,21 @@ mod tests {
             let bytes = std::fs::read(&before.0).unwrap();
             app.input.set_value("retained draft");
             app.pending_inputs.push_back(PendingInput::Continue);
-            if quarantine {
-                app.agent
-                    .try_lock()
-                    .unwrap()
-                    .handle
-                    .session()
-                    .provider_admission_gate()
-                    .block("unresolved persistence failure".to_string());
-                assert!(
-                    app.handle_slash_logout_with_auth_path("", &auth_path)
-                        .is_none()
-                );
-            } else {
-                let cancelled = Cx::for_testing();
-                cancelled.set_cancel_requested(true);
-                let _ambient = Cx::set_current(Some(cancelled));
+            {
+                let _ambient = if quarantine {
+                    app.agent
+                        .try_lock()
+                        .unwrap()
+                        .handle
+                        .session()
+                        .provider_admission_gate()
+                        .block("unresolved persistence failure".to_string());
+                    None
+                } else {
+                    let cancelled = Cx::for_testing();
+                    cancelled.set_cancel_requested(true);
+                    Some(Cx::set_current(Some(cancelled)))
+                };
                 assert!(
                     app.handle_slash_logout_with_auth_path("", &auth_path)
                         .is_none()
@@ -8998,22 +9015,21 @@ mod tests {
             app.input.set_value("unsubmitted draft");
             app.pending_inputs
                 .push_back(PendingInput::Text("retained input".to_string()));
-            if quarantine {
-                app.agent
-                    .try_lock()
-                    .unwrap()
-                    .handle
-                    .session()
-                    .provider_admission_gate()
-                    .block("prior persistence remains uncertain".to_string());
-                assert!(
-                    app.handle_slash_command(SlashCommand::Thinking, "high")
-                        .is_none()
-                );
-            } else {
-                let cancelled = Cx::for_testing();
-                cancelled.set_cancel_requested(true);
-                let _ambient = Cx::set_current(Some(cancelled));
+            {
+                let _ambient = if quarantine {
+                    app.agent
+                        .try_lock()
+                        .unwrap()
+                        .handle
+                        .session()
+                        .provider_admission_gate()
+                        .block("prior persistence remains uncertain".to_string());
+                    None
+                } else {
+                    let cancelled = Cx::for_testing();
+                    cancelled.set_cancel_requested(true);
+                    Some(Cx::set_current(Some(cancelled)))
+                };
                 assert!(
                     app.handle_slash_command(SlashCommand::Thinking, "high")
                         .is_none()

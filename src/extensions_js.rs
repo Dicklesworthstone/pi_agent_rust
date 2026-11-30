@@ -42307,6 +42307,20 @@ return checks;
         });
     }
 
+    #[allow(clippy::future_not_send)]
+    async fn advance_clock_and_drain(
+        runtime: &PiJsRuntime<Arc<DeterministicClock>>,
+        clock: &DeterministicClock,
+        ms: u64,
+    ) {
+        clock.advance(ms);
+        let mut ticks = 0usize;
+        while runtime.tick().await.expect("drain due timer").ran_macrotask {
+            ticks += 1;
+            assert!(ticks < 64, "bounded due-timer drain");
+        }
+    }
+
     #[test]
     fn pijs_chokidar_tracks_recursive_stable_host_writes() {
         futures::executor::block_on(async {
@@ -42355,22 +42369,18 @@ return checks;
             assert_eq!(initial["events"], json!([]));
 
             std::fs::write(&existing, "// AI! first chunk").expect("start chunked edit");
-            clock.advance(50);
-            runtime.tick().await.expect("observe first chunk");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             std::fs::write(&existing, "// AI! finished growing source")
                 .expect("finish growing edit");
-            clock.advance(50);
-            runtime.tick().await.expect("observe second chunk");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             for _ in 0..9 {
-                clock.advance(50);
-                runtime.tick().await.expect("wait for stable file");
+                advance_clock_and_drain(&runtime, &clock, 50).await;
             }
             assert_eq!(
                 get_global_json(&runtime, "commentWatch").await["events"],
                 json!([])
             );
-            clock.advance(50);
-            runtime.tick().await.expect("publish stable change");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             let stable = get_global_json(&runtime, "commentWatch").await;
             assert_eq!(stable["events"], json!([["change", existing_path]]));
             assert_eq!(
@@ -42387,8 +42397,7 @@ return checks;
             std::fs::write(ignored.join("hidden.ts"), "changed ignored source")
                 .expect("change ignored source");
             for _ in 0..11 {
-                clock.advance(50);
-                runtime.tick().await.expect("discover and settle new file");
+                advance_clock_and_drain(&runtime, &clock, 50).await;
             }
             let added = get_global_json(&runtime, "commentWatch").await;
             assert_eq!(
@@ -42403,8 +42412,7 @@ return checks;
             std::fs::rename(&existing, temp_dir.path().join("moved.ts"))
                 .expect("remove source from watched tree");
             for _ in 0..3 {
-                clock.advance(50);
-                runtime.tick().await.expect("observe removal");
+                advance_clock_and_drain(&runtime, &clock, 50).await;
             }
             assert_eq!(
                 get_global_json(&runtime, "commentWatch").await["events"][3],
@@ -42416,8 +42424,7 @@ return checks;
                 .await
                 .expect("close recursive watcher");
             std::fs::write(&added_file, "after close").expect("write after close");
-            clock.advance(500);
-            runtime.tick().await.expect("closed watcher stays silent");
+            advance_clock_and_drain(&runtime, &clock, 500).await;
             assert_eq!(
                 get_global_json(&runtime, "commentWatch").await["events"]
                     .as_array()
@@ -42479,11 +42486,7 @@ return checks;
             let result_file = watched.join("result.json");
             let result_path = result_file.to_string_lossy().replace('\\', "/");
             std::fs::write(&result_file, "{}").expect("publish result");
-            clock.advance(50);
-            runtime
-                .tick()
-                .await
-                .expect("remaining subscriptions observe change");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             let result = get_global_json(&runtime, "overlapWatch").await;
             assert_eq!(result["first"], json!([]));
             assert_eq!(result["second"], json!([["add", result_path]]));
@@ -42641,8 +42644,7 @@ return checks;
                 .await
                 .expect("register owner-scoped recursive watcher");
             std::fs::write(ext_a.join("result.ts"), "owner result").expect("owner source");
-            clock.advance(50);
-            runtime.tick().await.expect("owner callback");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             let before = get_global_json(&runtime, "chokidarScope").await;
             assert_eq!(before["denials"], json!(vec!["EACCES"; 8]));
             assert_eq!(before["owners"], json!(["ext.a"]));
@@ -42730,8 +42732,7 @@ return checks;
                 .await
                 .expect("watch removable root");
             std::fs::rename(&root, temp_dir.path().join("retired")).expect("move root away");
-            clock.advance(50);
-            runtime.tick().await.expect("observe removed root");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             assert_eq!(
                 get_global_json(&runtime, "rootWatch").await["events"],
                 json!([["unlink", original_path], ["unlinkDir", root_path]])
@@ -42742,8 +42743,7 @@ return checks;
             let recreated = root.join("new.ts");
             let recreated_path = recreated.to_string_lossy().replace('\\', "/");
             std::fs::write(&recreated, "new").expect("new source");
-            clock.advance(50);
-            runtime.tick().await.expect("rediscover recreated root");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
             let result = get_global_json(&runtime, "rootWatch").await;
             assert_eq!(
                 result["events"],
@@ -42760,11 +42760,7 @@ return checks;
                 .await
                 .expect("close root watcher");
             std::fs::write(&recreated, "after close").expect("write after close");
-            clock.advance(500);
-            runtime
-                .tick()
-                .await
-                .expect("no root resurrection after close");
+            advance_clock_and_drain(&runtime, &clock, 500).await;
             assert_eq!(get_global_json(&runtime, "rootWatch").await, result);
             let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
             assert_eq!(closed["vfsWatchers"], json!(0));
