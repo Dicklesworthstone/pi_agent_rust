@@ -51,7 +51,7 @@ use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::model::{AssistantMessageEvent, ContentBlock};
+use crate::model::ContentBlock;
 use crate::models::{ModelEntry, ModelRegistry};
 #[cfg(test)]
 use crate::provider::StreamOptions;
@@ -4091,9 +4091,10 @@ async fn finish_prompt_result(
 }
 
 /// ACP has no error stop reason. Emit one notice after the complete session
-/// outcome, including its save: stream terminals are deliberately not rendered
-/// by `build_acp_event_handler`, so `Error`/`MessageEnd`/`AgentEnd` events cannot
-/// duplicate this notice. MCP operator responses use their own completed path.
+/// outcome, including its save: `build_acp_event_handler` projects terminal
+/// content without rendering private error fields or completion metadata, so
+/// terminal events cannot duplicate this notice. MCP operator responses use
+/// their own completed path.
 async fn report_prompt_error(out_tx: &AcpOutput, session_id: &str, error: &Error) -> &'static str {
     if matches!(error, Error::Aborted) {
         return ACP_STOP_REASON_CANCELLED;
@@ -4208,7 +4209,12 @@ fn build_acp_event_handler(
     out_tx: AcpOutput,
     session_id: String,
 ) -> impl Fn(AgentEvent) + Send + Sync + 'static {
+    let assistant_content = StdMutex::new(content::AssistantUpdates::default());
     move |event: AgentEvent| {
+        let assistant_updates = assistant_content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .project(&event);
         let accepted_update = match &event {
             AgentEvent::ToolExecutionEnd {
                 tool_name,
@@ -4225,27 +4231,8 @@ fn build_acp_event_handler(
             _ => None,
         };
         let update = match &event {
-            AgentEvent::MessageUpdate {
-                assistant_message_event,
-                ..
-            } => match assistant_message_event {
-                AssistantMessageEvent::TextDelta { delta, .. } => Some(json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": delta },
-                })),
-                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(json!({
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": { "type": "text", "text": delta },
-                })),
-                // Everything else (TextEnd, ToolCallEnd, etc.) is intentionally
-                // skipped: TextEnd carries text already delivered via TextDelta and
-                // would double the message; the tool_call announcement is sent
-                // from ToolExecutionStart so status transitions line up
-                // (pending -> in_progress -> completed); ToolCallEnd is
-                // model-stream metadata that would duplicate the announcement.
-                _ => None,
-            },
-
+            // Assistant content is projected from authoritative snapshots above.
+            // Tool announcements still belong to execution, not model metadata.
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
@@ -4307,7 +4294,11 @@ fn build_acp_event_handler(
         // or task plan.
         // A ToolExecutionUpdate may contain the same metadata, but cannot yet
         // commit assistant prose or task state, or end the ongoing agent turn.
-        for update in update.into_iter().chain(accepted_update) {
+        for update in assistant_updates
+            .into_iter()
+            .chain(update)
+            .chain(accepted_update)
+        {
             let _ = out_tx.send(json_rpc_notification(
                 "session/update",
                 json!({

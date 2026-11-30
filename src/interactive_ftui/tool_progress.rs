@@ -150,6 +150,17 @@ struct State {
     // reused ID. The value counts starts deliberately sent through the legacy
     // lifecycle path; it does not grant permission to receive progress.
     seen: HashMap<String, usize>,
+    assistant_content: crate::model::AssistantContentCursor,
+    assistant_content_failed: bool,
+    assistant_content_terminal: bool,
+}
+
+impl State {
+    fn reset_assistant_content(&mut self) {
+        self.assistant_content.reset();
+        self.assistant_content_failed = false;
+        self.assistant_content_terminal = false;
+    }
 }
 
 struct Shared {
@@ -163,12 +174,71 @@ impl Shared {
         (self.send)(PiMsg::FtuiToolProgress(event));
     }
 
+    fn message(&self, message: PiMsg) {
+        self.emit(Event::Message {
+            scope: Arc::clone(&self.scope),
+            message: Box::new(message),
+        });
+    }
+
     fn mapped(&self, event: &AgentEvent) {
         for message in super::agent_event_to_pi_msgs(event) {
-            self.emit(Event::Message {
-                scope: Arc::clone(&self.scope),
-                message: Box::new(message),
-            });
+            self.message(message);
+        }
+    }
+
+    fn project_assistant_content(
+        &self,
+        state: &mut State,
+        message: &crate::model::AssistantMessage,
+        terminal: bool,
+    ) {
+        // Synthetic cap markers are published by the prompt owner only after
+        // persistence succeeds; a preview must not announce an unsaved cap.
+        if state.assistant_content_failed
+            || state.assistant_content_terminal
+            || crate::agent::time_cap_marker(message).is_some()
+        {
+            return;
+        }
+        let projected = if terminal {
+            state.assistant_content.project_terminal(message)
+        } else {
+            state.assistant_content.project(message)
+        };
+        match projected {
+            Ok(deltas) => {
+                for delta in deltas {
+                    let message = match delta {
+                        crate::model::AssistantContentDelta::Text(text) => {
+                            PiMsg::TextDelta(text.to_owned())
+                        }
+                        crate::model::AssistantContentDelta::Thinking(text) => {
+                            PiMsg::ThinkingDelta(text.to_owned())
+                        }
+                        crate::model::AssistantContentDelta::Media(block) => {
+                            let text = match block {
+                                crate::model::ContentBlock::Image(image) => {
+                                    crate::terminal_images::tui_attachment_badge(
+                                        &image.data,
+                                        &image.mime_type,
+                                    )
+                                }
+                                crate::model::ContentBlock::Media(media) => media.placeholder(),
+                                _ => continue,
+                            };
+                            PiMsg::TextDelta(format!("\n{text}\n"))
+                        }
+                    };
+                    self.message(message);
+                }
+            }
+            Err(error) => {
+                state.assistant_content_failed = true;
+                self.message(PiMsg::SystemNote(format!(
+                    "Assistant output could not be displayed completely: {error}"
+                )));
+            }
         }
     }
 
@@ -179,6 +249,7 @@ impl Shared {
         }
         state.active.clear();
         state.seen.clear();
+        state.reset_assistant_content();
     }
 
     fn start(&self, state: &mut State, event: &AgentEvent, id: &str, name: &str) {
@@ -236,6 +307,42 @@ impl Shared {
             return;
         }
         match event {
+            AgentEvent::MessageStart {
+                message: crate::model::Message::Assistant(message),
+            } => {
+                state.reset_assistant_content();
+                self.mapped(event);
+                self.project_assistant_content(&mut state, message, false);
+            }
+            AgentEvent::MessageUpdate {
+                assistant_message_event,
+                ..
+            } => {
+                let terminal = matches!(
+                    assistant_message_event,
+                    crate::model::AssistantMessageEvent::Done { .. }
+                        | crate::model::AssistantMessageEvent::Error { .. }
+                );
+                self.project_assistant_content(
+                    &mut state,
+                    assistant_message_event.message(),
+                    terminal,
+                );
+                state.assistant_content_terminal |= terminal;
+            }
+            AgentEvent::MessageEnd {
+                message: crate::model::Message::Assistant(message),
+            } => {
+                self.project_assistant_content(&mut state, message, true);
+                state.assistant_content_terminal = true;
+                self.mapped(event);
+            }
+            AgentEvent::AgentStart { .. }
+            | AgentEvent::AutoRetryStart { .. }
+            | AgentEvent::FailoverStart { .. } => {
+                state.reset_assistant_content();
+                self.mapped(event);
+            }
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
@@ -445,6 +552,115 @@ mod tests {
             result: output(text),
             is_error: false,
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn assistant_snapshots_reach_the_scoped_bridge_without_loss_or_replay() {
+        use crate::model::{
+            AssistantMessage, AssistantMessageEvent, Message, StopReason, ThinkingContent,
+        };
+
+        let (bridge, receiver, scope) = fixture();
+        let take_output = || {
+            let mut text = String::new();
+            let mut thinking = String::new();
+            while let Ok(event) = receiver.try_recv() {
+                let PiMsg::FtuiToolProgress(Event::Message {
+                    scope: emitted_scope,
+                    message,
+                }) = event
+                else {
+                    panic!("unexpected assistant presentation event: {event:?}");
+                };
+                assert!(Arc::ptr_eq(&scope, &emitted_scope));
+                match *message {
+                    PiMsg::TextDelta(delta) => text.push_str(&delta),
+                    PiMsg::ThinkingDelta(delta) => thinking.push_str(&delta),
+                    PiMsg::AssistantMessageStart => {}
+                    other => panic!("unexpected assistant output: {other:?}"),
+                }
+            }
+            (text, thinking)
+        };
+        let seeded = Arc::new(AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("seed "))],
+            ..Default::default()
+        });
+        bridge.observe(&AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&seeded)),
+        });
+        bridge.observe(&AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::clone(&seeded)),
+            assistant_message_event: AssistantMessageEvent::Start { partial: seeded },
+        });
+        let partial = Arc::new(AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent::new("seed ")),
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: "hidden reasoning".to_string(),
+                    thinking_signature: Some("opaque".to_string()),
+                }),
+                ContentBlock::Text(TextContent::new("unseen prefix tail")),
+            ],
+            ..Default::default()
+        });
+        bridge.observe(&AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::clone(&partial)),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 2,
+                delta: "tail".to_string(),
+                partial: Arc::clone(&partial),
+            },
+        });
+        assert_eq!(
+            take_output(),
+            ("seed unseen prefix tail".to_string(), "hidden reasoning".to_string())
+        );
+        assert_eq!(Arc::strong_count(&partial), 1);
+
+        let mut finished = (*partial).clone();
+        finished.content[2] = ContentBlock::Text(TextContent::new("unseen prefix tail!"));
+        let finished = Message::assistant(finished);
+        for _ in 0..2 {
+            bridge.observe(&AgentEvent::MessageEnd {
+                message: finished.clone(),
+            });
+        }
+        assert_eq!(take_output(), ("!".to_string(), String::new()));
+
+        // A new message gets its own cursor even when its text repeats the
+        // previous answer. Failed terminal content is visible exactly once.
+        bridge.observe(&AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::default()),
+        });
+        let failed = Arc::new(AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("seed "))],
+            stop_reason: StopReason::Error,
+            ..Default::default()
+        });
+        bridge.observe(&AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::clone(&failed)),
+            assistant_message_event: AssistantMessageEvent::Error {
+                reason: StopReason::Error,
+                error: Arc::clone(&failed),
+            },
+        });
+        bridge.observe(&AgentEvent::MessageEnd {
+            message: Message::Assistant(failed),
+        });
+        assert_eq!(take_output(), ("seed ".to_string(), String::new()));
+
+        bridge.observe(&AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::default()),
+        });
+        bridge.observe(&AgentEvent::MessageEnd {
+            message: Message::assistant(AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new("terminal only"))],
+                ..Default::default()
+            }),
+        });
+        assert_eq!(take_output(), ("terminal only".to_string(), String::new()));
     }
 
     #[test]

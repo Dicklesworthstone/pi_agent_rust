@@ -81,6 +81,9 @@ struct UiStreamDeltaBatcher {
     turn_error_surfaced: bool,
     retry_attempts: Option<(u32, u32)>,
     delivery_failed: bool,
+    assistant_content: crate::model::AssistantContentCursor,
+    assistant_content_failed: bool,
+    assistant_content_terminal: bool,
 }
 
 impl UiStreamDeltaBatcher {
@@ -107,7 +110,60 @@ impl UiStreamDeltaBatcher {
             turn_error_surfaced: false,
             retry_attempts: None,
             delivery_failed: false,
+            assistant_content: crate::model::AssistantContentCursor::default(),
+            assistant_content_failed: false,
+            assistant_content_terminal: false,
             last_tool_update_flush: now,
+        }
+    }
+
+    fn reset_assistant_content(&mut self) {
+        self.assistant_content.reset();
+        self.assistant_content_failed = false;
+        self.assistant_content_terminal = false;
+    }
+
+    fn project_assistant_content(
+        &mut self,
+        message: &crate::model::AssistantMessage,
+        terminal: bool,
+    ) {
+        // Time-cap markers become visible only after their terminal save.
+        // AgentEnd below owns that publication, including the failed-save case.
+        if self.assistant_content_failed
+            || self.assistant_content_terminal
+            || crate::agent::time_cap_marker(message).is_some()
+        {
+            return;
+        }
+        let projected = if terminal {
+            self.assistant_content.project_terminal(message)
+        } else {
+            self.assistant_content.project(message)
+        };
+        match projected {
+            Ok(deltas) => {
+                for delta in deltas {
+                    match delta {
+                        crate::model::AssistantContentDelta::Text(text) => {
+                            self.push_delta(StreamDeltaKind::Text, text);
+                        }
+                        crate::model::AssistantContentDelta::Thinking(text) => {
+                            self.push_delta(StreamDeltaKind::Thinking, text);
+                        }
+                        crate::model::AssistantContentDelta::Media(block) => {
+                            let text = content_blocks_to_text(std::slice::from_ref(block));
+                            self.push_delta(StreamDeltaKind::Text, &format!("\n{text}\n"));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.assistant_content_failed = true;
+                self.send_immediate(PiMsg::SystemNote(format!(
+                    "Assistant output could not be displayed completely: {error}"
+                )));
+            }
         }
     }
 
@@ -284,12 +340,20 @@ fn build_agent_done_pi_msg(messages: &[ModelMessage], retry_attempts: Option<(u3
 fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBatcher) {
     match event {
         AgentEvent::MessageStart {
-            message: ModelMessage::Assistant(_),
-        } => batcher.send_immediate(PiMsg::AssistantMessageStart),
+            message: ModelMessage::Assistant(message),
+        } => {
+            batcher.reset_assistant_content();
+            batcher.send_immediate(PiMsg::AssistantMessageStart);
+            batcher.project_assistant_content(message, false);
+        }
         AgentEvent::MessageEnd {
             message: ModelMessage::Assistant(message),
-        } if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) => {
-            batcher.send_immediate(PiMsg::AssistantMessageStart);
+        } => {
+            batcher.project_assistant_content(message, true);
+            batcher.assistant_content_terminal = true;
+            if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+                batcher.send_immediate(PiMsg::AssistantMessageStart);
+            }
         }
         AgentEvent::AutoRetryStart {
             attempt,
@@ -297,6 +361,7 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
             delay_ms,
             ..
         } => {
+            batcher.reset_assistant_content();
             batcher.retry_attempts = Some((*attempt, *max_attempts));
             batcher.send_immediate(PiMsg::ProviderRecovery {
                 message: format!(
@@ -312,13 +377,16 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
             to_provider,
             to_model,
             ..
-        } => batcher.send_immediate(PiMsg::ProviderRecovery {
-            message: format!(
-                "Provider fallback: {from_provider}/{from_model} → {to_provider}/{to_model}"
-            ),
-            model: Some((to_provider.clone(), to_model.clone())),
-            discard_incomplete: true,
-        }),
+        } => {
+            batcher.reset_assistant_content();
+            batcher.send_immediate(PiMsg::ProviderRecovery {
+                message: format!(
+                    "Provider fallback: {from_provider}/{from_model} → {to_provider}/{to_model}"
+                ),
+                model: Some((to_provider.clone(), to_model.clone())),
+                discard_incomplete: true,
+            });
+        }
         AgentEvent::FailoverEnd {
             provider,
             model,
@@ -373,16 +441,16 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
         AgentEvent::MessageUpdate {
             assistant_message_event,
             ..
-        } => match assistant_message_event {
-            AssistantMessageEvent::TextDelta { delta, .. } => {
-                batcher.push_delta(StreamDeltaKind::Text, delta);
-            }
-            AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                batcher.push_delta(StreamDeltaKind::Thinking, delta);
-            }
-            _ => {}
-        },
+        } => {
+            let terminal = matches!(
+                assistant_message_event,
+                AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+            );
+            batcher.project_assistant_content(assistant_message_event.message(), terminal);
+            batcher.assistant_content_terminal |= terminal;
+        }
         AgentEvent::AgentStart { .. } => {
+            batcher.reset_assistant_content();
             batcher.send_immediate(PiMsg::AgentStart);
         }
         AgentEvent::ToolExecutionStart {
@@ -511,6 +579,8 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
                 };
             }
             batcher.send_immediate(done);
+            batcher.assistant_content.reset();
+            batcher.assistant_content_terminal = true;
         }
         _ => {}
     }
@@ -7482,6 +7552,134 @@ mod stream_delta_batcher_tests {
                     message,
                 }),
             ])))
+        }
+    }
+
+    #[test]
+    fn classic_projects_seeded_and_sparse_snapshots_before_terminal_completion() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut batcher = UiStreamDeltaBatcher::new(tx);
+        let seeded = Arc::new(AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("seed "))],
+            ..Default::default()
+        });
+        dispatch_agent_event_to_ui(
+            &AgentEvent::MessageStart {
+                message: ModelMessage::Assistant(Arc::clone(&seeded)),
+            },
+            &mut batcher,
+        );
+        dispatch_agent_event_to_ui(
+            &AgentEvent::MessageUpdate {
+                message: ModelMessage::Assistant(Arc::clone(&seeded)),
+                assistant_message_event: AssistantMessageEvent::Start { partial: seeded },
+            },
+            &mut batcher,
+        );
+        let partial = Arc::new(AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent::new("seed ")),
+                ContentBlock::Thinking(crate::model::ThinkingContent {
+                    thinking: "reason 🦀".to_string(),
+                    thinking_signature: Some("opaque-signature".to_string()),
+                }),
+                ContentBlock::Text(TextContent::new("unindexed prefix tail")),
+            ],
+            ..Default::default()
+        });
+        dispatch_agent_event_to_ui(
+            &AgentEvent::MessageUpdate {
+                message: ModelMessage::Assistant(Arc::clone(&partial)),
+                assistant_message_event: AssistantMessageEvent::TextDelta {
+                    content_index: 2,
+                    delta: "tail".to_string(),
+                    partial: Arc::clone(&partial),
+                },
+            },
+            &mut batcher,
+        );
+        batcher.flush(true);
+        let mut text = String::new();
+        let mut thinking = String::new();
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                PiMsg::TextDelta(delta) => text.push_str(&delta),
+                PiMsg::ThinkingDelta(delta) => thinking.push_str(&delta),
+                PiMsg::AssistantMessageStart => {}
+                other => panic!("unexpected preview event: {other:?}"),
+            }
+        }
+        // No terminal exists yet: a terminal-only repair cannot pass this.
+        assert_eq!(text, "seed unindexed prefix tail");
+        assert_eq!(thinking, "reason 🦀");
+        assert_eq!(Arc::strong_count(&partial), 1);
+
+        let mut finished = (*partial).clone();
+        finished.content[2] = ContentBlock::Text(TextContent::new("unindexed prefix tail!"));
+        let finished = ModelMessage::assistant(finished);
+        for _ in 0..2 {
+            dispatch_agent_event_to_ui(
+                &AgentEvent::MessageEnd {
+                    message: finished.clone(),
+                },
+                &mut batcher,
+            );
+        }
+        batcher.flush(true);
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                PiMsg::TextDelta(delta) => text.push_str(&delta),
+                PiMsg::AssistantMessageStart => {}
+                other => panic!("unexpected terminal event: {other:?}"),
+            }
+        }
+        assert_eq!(text, "seed unindexed prefix tail!");
+    }
+
+    #[test]
+    fn classic_terminal_only_and_failed_responses_keep_content_once_per_message() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut batcher = UiStreamDeltaBatcher::new(tx);
+        for stop_reason in [StopReason::Stop, StopReason::Error, StopReason::Aborted] {
+            dispatch_agent_event_to_ui(
+                &AgentEvent::MessageStart {
+                    message: ModelMessage::Assistant(Arc::default()),
+                },
+                &mut batcher,
+            );
+            let message = Arc::new(AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new("same response"))],
+                stop_reason,
+                ..Default::default()
+            });
+            if stop_reason != StopReason::Stop {
+                dispatch_agent_event_to_ui(
+                    &AgentEvent::MessageUpdate {
+                        message: ModelMessage::Assistant(Arc::clone(&message)),
+                        assistant_message_event: AssistantMessageEvent::Error {
+                            reason: stop_reason,
+                            error: Arc::clone(&message),
+                        },
+                    },
+                    &mut batcher,
+                );
+            }
+            dispatch_agent_event_to_ui(
+                &AgentEvent::MessageEnd {
+                    message: ModelMessage::Assistant(message),
+                },
+                &mut batcher,
+            );
+            batcher.flush(true);
+            let mut text = String::new();
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    PiMsg::TextDelta(delta) => text.push_str(&delta),
+                    PiMsg::AssistantMessageStart => {}
+                    other => panic!("unexpected terminal event: {other:?}"),
+                }
+            }
+            assert_eq!(text, "same response");
         }
     }
 

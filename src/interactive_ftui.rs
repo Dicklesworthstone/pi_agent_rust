@@ -25816,7 +25816,12 @@ mod tests {
     }
 
     fn recovery_text_delta(text: &str) -> crate::agent::AgentEvent {
-        let assistant = Arc::new(crate::model::AssistantMessage::default());
+        let assistant = Arc::new(crate::model::AssistantMessage {
+            content: vec![crate::model::ContentBlock::Text(
+                crate::model::TextContent::new(text),
+            )],
+            ..Default::default()
+        });
         crate::agent::AgentEvent::MessageUpdate {
             message: crate::model::Message::Assistant(Arc::clone(&assistant)),
             assistant_message_event: crate::model::AssistantMessageEvent::TextDelta {
@@ -25827,9 +25832,12 @@ mod tests {
         }
     }
 
-    fn recovery_message_end(stop_reason: StopReason) -> crate::agent::AgentEvent {
+    fn recovery_message_end(stop_reason: StopReason, text: &str) -> crate::agent::AgentEvent {
         crate::agent::AgentEvent::MessageEnd {
             message: crate::model::Message::Assistant(Arc::new(crate::model::AssistantMessage {
+                content: vec![crate::model::ContentBlock::Text(
+                    crate::model::TextContent::new(text),
+                )],
                 stop_reason,
                 ..Default::default()
             })),
@@ -25842,12 +25850,12 @@ mod tests {
 
         let (bridge, receiver, mut sim) = progress_ui_fixture(Some("retry-session"));
         bridge.observe(&recovery_text_delta("completed response"));
-        bridge.observe(&recovery_message_end(StopReason::Stop));
+        bridge.observe(&recovery_message_end(StopReason::Stop, "completed response"));
         bridge.observe(&E::MessageStart {
             message: crate::model::Message::Assistant(Arc::default()),
         });
         bridge.observe(&recovery_text_delta("failed fragment"));
-        bridge.observe(&recovery_message_end(StopReason::Error));
+        bridge.observe(&recovery_message_end(StopReason::Error, "failed fragment"));
         drain_progress_ui(&receiver, &mut sim);
         assert_eq!(sim.model().streaming, "failed fragment");
         sim.send(PiFtuiMsg::Agent(PiMsg::ThinkingDelta(
@@ -25871,7 +25879,7 @@ mod tests {
         );
 
         bridge.observe(&recovery_text_delta("successful retry"));
-        bridge.observe(&recovery_message_end(StopReason::Stop));
+        bridge.observe(&recovery_message_end(StopReason::Stop, "successful retry"));
         drain_progress_ui(&receiver, &mut sim);
         let answers: Vec<_> = sim
             .model()
@@ -25899,7 +25907,10 @@ mod tests {
             },
         )));
         bridge.observe(&recovery_text_delta("failed primary fragment"));
-        bridge.observe(&recovery_message_end(StopReason::Error));
+        bridge.observe(&recovery_message_end(
+            StopReason::Error,
+            "failed primary fragment",
+        ));
         bridge.observe(&E::FailoverStart {
             from_provider: "primary".to_string(),
             from_model: "model-a".to_string(),

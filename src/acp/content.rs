@@ -7,8 +7,12 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use crate::agent::AgentEvent;
 use crate::config::Config;
-use crate::model::{ContentBlock, ImageContent, MediaContent, TextContent};
+use crate::model::{
+    AssistantContentCursor, AssistantContentDelta, AssistantMessageEvent, ContentBlock,
+    ImageContent, MediaContent, Message, TextContent,
+};
 use crate::todo::{TODO_LIST_SCHEMA, TodoList, TodoStatus};
 
 const MAX_PROMPT_BLOCKS: usize = 1024;
@@ -16,6 +20,90 @@ const MAX_PROMPT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BINARY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_BASE64_BYTES: usize = MAX_BINARY_BYTES.div_ceil(3) * 4;
 const MAX_MEDIA_BLOCKS: usize = 32;
+
+/// Per-response display state. The callback owns synchronization; returned
+/// JSON is independent of the cursor before it reaches the output transport.
+#[derive(Debug, Default)]
+pub(super) struct AssistantUpdates {
+    cursor: AssistantContentCursor,
+    diagnosed: bool,
+}
+
+impl AssistantUpdates {
+    pub(super) fn project(&mut self, event: &AgentEvent) -> Vec<Value> {
+        let (message, terminal) = match event {
+            AgentEvent::MessageStart {
+                message: Message::Assistant(message),
+            } => {
+                self.cursor.reset();
+                self.diagnosed = false;
+                (message.as_ref(), false)
+            }
+            AgentEvent::MessageUpdate {
+                assistant_message_event,
+                ..
+            } => (
+                assistant_message_event.message(),
+                matches!(
+                    assistant_message_event,
+                    AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+                ),
+            ),
+            AgentEvent::MessageEnd {
+                message: Message::Assistant(message),
+            } => (message.as_ref(), true),
+            _ => return Vec::new(),
+        };
+        // The successful time-cap marker is synthetic. Its dedicated completed
+        // prompt path publishes it only after persistence has succeeded.
+        if crate::agent::time_cap_marker(message).is_some() {
+            return Vec::new();
+        }
+        let projected = if terminal {
+            self.cursor.project_terminal(message)
+        } else {
+            self.cursor.project(message)
+        };
+        let additions = match projected {
+            Ok(additions) => additions,
+            Err(reason) => {
+                if self.diagnosed {
+                    return Vec::new();
+                }
+                self.diagnosed = true;
+                // ACP v1 cannot replace content already appended to a message.
+                // Diagnose once without aborting execution or fabricating a
+                // provider error; durable history retains the authoritative reply.
+                return vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": format!("\n\n[Stream display error: {reason}]\n"),
+                    },
+                })];
+            }
+        };
+        let mut updates = Vec::new();
+        for addition in additions {
+            let (kind, content) = match addition {
+                AssistantContentDelta::Text(text) => {
+                    ("agent_message_chunk", json!({ "type": "text", "text": text }))
+                }
+                AssistantContentDelta::Thinking(text) => {
+                    ("agent_thought_chunk", json!({ "type": "text", "text": text }))
+                }
+                AssistantContentDelta::Media(block) => {
+                    let Some(content) = display_content(block) else {
+                        continue;
+                    };
+                    ("agent_message_chunk", content)
+                }
+            };
+            updates.push(json!({ "sessionUpdate": kind, "content": content }));
+        }
+        updates
+    }
+}
 
 pub(super) fn prompt_capabilities() -> Value {
     json!({ "audio": true, "embeddedContext": true, "image": true })
@@ -416,26 +504,30 @@ fn append_resource(
 pub(super) fn tool_result_content(blocks: &[ContentBlock]) -> Vec<Value> {
     blocks
         .iter()
-        .filter_map(|block| {
-            let content = match block {
-                ContentBlock::Text(text) => json!({ "type": "text", "text": text.text }),
-                ContentBlock::Image(image) => json!({
-                    "type": "image", "data": image.data, "mimeType": image.mime_type,
-                }),
-                ContentBlock::Media(media) => match media.input_type() {
-                    Some(crate::provider::InputType::Audio) => json!({
-                        "type": "audio", "data": media.data, "mimeType": media.mime_type,
-                    }),
-                    Some(crate::provider::InputType::Video) => embedded_video(media),
-                    _ => json!({ "type": "text", "text": media.placeholder() }),
-                },
-                ContentBlock::Thinking(_)
-                | ContentBlock::RedactedThinking(_)
-                | ContentBlock::ToolCall(_) => return None,
-            };
-            Some(json!({ "type": "content", "content": content }))
-        })
+        .filter_map(display_content)
+        .map(|content| json!({ "type": "content", "content": content }))
         .collect()
+}
+
+/// Shared assistant, tool and history media policy. No URI is opened and no
+/// private signature or hidden reasoning is converted into display content.
+fn display_content(block: &ContentBlock) -> Option<Value> {
+    Some(match block {
+        ContentBlock::Text(text) => json!({ "type": "text", "text": text.text }),
+        ContentBlock::Image(image) => json!({
+            "type": "image", "data": image.data, "mimeType": image.mime_type,
+        }),
+        ContentBlock::Media(media) => match media.input_type() {
+            Some(crate::provider::InputType::Audio) => json!({
+                "type": "audio", "data": media.data, "mimeType": media.mime_type,
+            }),
+            Some(crate::provider::InputType::Video) => embedded_video(media),
+            _ => json!({ "type": "text", "text": media.placeholder() }),
+        },
+        ContentBlock::Thinking(_)
+        | ContentBlock::RedactedThinking(_)
+        | ContentBlock::ToolCall(_) => return None,
+    })
 }
 
 /// ACP v1 has no video variant. Carry the bytes as an embedded binary resource
@@ -465,8 +557,555 @@ fn embedded_video(media: &crate::model::MediaContent) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{
+        AssistantMessage, RedactedThinkingContent, StopReason, StreamUpdate, ThinkingContent,
+        ToolCall,
+    };
+    use std::sync::Arc;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+
+    fn stream_fixture() -> (
+        impl Fn(AgentEvent) + Send + Sync + 'static,
+        super::super::AcpOutput,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+        let output = super::super::AcpOutput::new(sender);
+        (
+            super::super::build_acp_event_handler(output.clone(), "display-session".into()),
+            output,
+            receiver,
+        )
+    }
+
+    fn display_message(content: Vec<ContentBlock>) -> Arc<AssistantMessage> {
+        Arc::new(AssistantMessage {
+            content,
+            api: "fixture".into(),
+            provider: "fixture".into(),
+            model: "fixture".into(),
+            ..AssistantMessage::default()
+        })
+    }
+
+    fn deliver_assistant_event(
+        handler: &impl Fn(AgentEvent),
+        assistant_message_event: AssistantMessageEvent,
+    ) {
+        handler(AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::new(assistant_message_event.message().clone())),
+            assistant_message_event,
+        });
+    }
+
+    fn received_updates(receiver: &std::sync::mpsc::Receiver<String>) -> Vec<Value> {
+        receiver
+            .try_iter()
+            .map(|line| {
+                let mut notification: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(notification["method"], "session/update");
+                assert_eq!(notification["params"]["sessionId"], "display-session");
+                notification["params"]["update"].take()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_assistant_snapshots_preserve_seeded_sparse_and_empty_delta_content() {
+        let (handler, output, receiver) = stream_fixture();
+        let seed = display_message(vec![
+            ContentBlock::Thinking(ThinkingContent {
+                thinking: "plan α".into(),
+                thinking_signature: Some("private-thinking-signature".into()),
+            }),
+            ContentBlock::Text(TextContent {
+                text: "prefix ".into(),
+                text_signature: Some("private-text-signature".into()),
+            }),
+            ContentBlock::RedactedThinking(RedactedThinkingContent {
+                data: "private-redacted-reasoning".into(),
+            }),
+        ]);
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&seed)),
+        });
+        deliver_assistant_event(
+            &handler,
+            AssistantMessageEvent::Start {
+                partial: Arc::clone(&seed),
+            },
+        );
+        let mut sparse = (*seed).clone();
+        sparse.content[0] = ContentBlock::Thinking(ThinkingContent {
+            thinking: "plan α next".into(),
+            thinking_signature: None,
+        });
+        sparse.content[1] = ContentBlock::Text(TextContent::new("prefix unseen tail"));
+        sparse.content.extend([
+            ContentBlock::Image(ImageContent {
+                data: PNG.into(),
+                mime_type: "image/png".into(),
+            }),
+            ContentBlock::Text(TextContent::new("later")),
+            ContentBlock::Media(MediaContent {
+                data: "YXVkaW8=".into(),
+                mime_type: "audio/wav".into(),
+                name: Some("voice.wav".into()),
+            }),
+            ContentBlock::ToolCall(ToolCall {
+                id: "private-call-id".into(),
+                name: "read".into(),
+                arguments: json!({"path": "private-path"}),
+                thought_signature: Some("private-tool-signature".into()),
+            }),
+        ]);
+        let sparse = Arc::new(sparse);
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextDelta {
+                content_index: 1,
+                delta: "tail".into(),
+            }
+            .into_assistant_event(Arc::clone(&sparse)),
+        );
+        let mut empty_delta = (*sparse).clone();
+        empty_delta.content[0] = ContentBlock::Thinking(ThinkingContent {
+            thinking: "plan α next final".into(),
+            thinking_signature: None,
+        });
+        empty_delta.content[4] = ContentBlock::Text(TextContent::new("later +empty"));
+        empty_delta.content.push(ContentBlock::Media(MediaContent {
+            data: "dmlkZW8=".into(),
+            mime_type: "video/mp4".into(),
+            name: Some("clip.mp4".into()),
+        }));
+        let empty_delta = Arc::new(empty_delta);
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextDelta {
+                content_index: 4,
+                delta: String::new(),
+            }
+            .into_assistant_event(Arc::clone(&empty_delta)),
+        );
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextEnd {
+                content_index: 4,
+                content: "later +empty".into(),
+            }
+            .into_assistant_event(Arc::clone(&empty_delta)),
+        );
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(empty_delta),
+        });
+
+        let updates = received_updates(&receiver);
+        assert_eq!(updates.len(), 10, "every visible addition is delivered once");
+        assert_eq!(updates[0]["sessionUpdate"], "agent_thought_chunk");
+        assert_eq!(updates[0]["content"]["text"], "plan α");
+        assert_eq!(updates[1]["content"]["text"], "prefix ");
+        assert_eq!(updates[2]["sessionUpdate"], "agent_thought_chunk");
+        assert_eq!(updates[2]["content"]["text"], " next");
+        assert_eq!(updates[3]["content"]["text"], "unseen tail");
+        assert_eq!(
+            updates[4]["content"],
+            json!({"type": "image", "data": PNG, "mimeType": "image/png"})
+        );
+        assert_eq!(updates[5]["content"]["text"], "later");
+        assert_eq!(
+            updates[6]["content"],
+            json!({"type": "audio", "data": "YXVkaW8=", "mimeType": "audio/wav"})
+        );
+        assert_eq!(updates[7]["sessionUpdate"], "agent_thought_chunk");
+        assert_eq!(updates[7]["content"]["text"], " final");
+        assert_eq!(updates[8]["content"]["text"], " +empty");
+        assert_eq!(updates[9]["content"]["type"], "resource");
+        let video = &updates[9]["content"]["resource"];
+        assert_eq!(video["mimeType"], "video/mp4");
+        assert_eq!(video["blob"], "dmlkZW8=");
+        assert!(
+            video["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("urn:pi:acp:video:sha256:")
+        );
+        assert!(
+            updates.iter().all(|update| {
+                matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("agent_message_chunk" | "agent_thought_chunk")
+                )
+            }),
+            "model tool metadata must not duplicate execution announcements"
+        );
+        assert!(!json!(updates).to_string().contains("private-"));
+        assert!(output.failure_reason().is_none());
+    }
+
+    #[test]
+    fn live_native_deltas_terminal_suffixes_and_response_reset_do_not_duplicate_content() {
+        let (handler, output, receiver) = stream_fixture();
+        let empty = display_message(Vec::new());
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&empty)),
+        });
+        deliver_assistant_event(
+            &handler,
+            AssistantMessageEvent::Start { partial: empty },
+        );
+        let first = display_message(vec![ContentBlock::Text(TextContent::new("first"))]);
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextDelta {
+                content_index: 0,
+                delta: "first".into(),
+            }
+            .into_assistant_event(first),
+        );
+        let second = display_message(vec![ContentBlock::Text(TextContent::new("first🦀"))]);
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextDelta {
+                content_index: 0,
+                delta: "🦀".into(),
+            }
+            .into_assistant_event(second),
+        );
+        let thinking = display_message(vec![
+            ContentBlock::Text(TextContent::new("first🦀")),
+            ContentBlock::Thinking(ThinkingContent {
+                thinking: "reason".into(),
+                thinking_signature: None,
+            }),
+        ]);
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::ThinkingDelta {
+                content_index: 1,
+                delta: "reason".into(),
+            }
+            .into_assistant_event(Arc::clone(&thinking)),
+        );
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextEnd {
+                content_index: 0,
+                content: "first🦀".into(),
+            }
+            .into_assistant_event(Arc::clone(&thinking)),
+        );
+        let mut final_message = (*thinking).clone();
+        final_message.content[0] = ContentBlock::Text(TextContent::new("first🦀!"));
+        let final_message = Arc::new(final_message);
+        deliver_assistant_event(
+            &handler,
+            AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message: Arc::clone(&final_message),
+            },
+        );
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(final_message),
+        });
+        // The next response may begin with the same bytes as the previous one.
+        let next = display_message(vec![ContentBlock::Text(TextContent::new("first"))]);
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&next)),
+        });
+        deliver_assistant_event(
+            &handler,
+            AssistantMessageEvent::Start {
+                partial: Arc::clone(&next),
+            },
+        );
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(next),
+        });
+
+        let updates = received_updates(&receiver);
+        let chunks: Vec<_> = updates
+            .iter()
+            .map(|update| {
+                (
+                    update["sessionUpdate"].as_str().unwrap(),
+                    update["content"]["text"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            vec![
+                ("agent_message_chunk", "first"),
+                ("agent_message_chunk", "🦀"),
+                ("agent_thought_chunk", "reason"),
+                ("agent_message_chunk", "!"),
+                ("agent_message_chunk", "first"),
+            ]
+        );
+        assert!(output.failure_reason().is_none());
+    }
+
+    #[test]
+    fn live_terminal_only_responses_deliver_content_without_private_error_metadata() {
+        for delivery in ["native", "done", "error", "end-only"] {
+            let (handler, output, receiver) = stream_fixture();
+            let mut message = (*display_message(vec![
+                ContentBlock::Text(TextContent::new("terminal-only reply")),
+                ContentBlock::Image(ImageContent {
+                    data: PNG.into(),
+                    mime_type: "image/png".into(),
+                }),
+            ]))
+            .clone();
+            if delivery == "error" {
+                message.stop_reason = StopReason::Error;
+                message.error_message = Some("PRIVATE-PROVIDER-ERROR".into());
+            }
+            let message = Arc::new(message);
+            match delivery {
+                "native" => handler(AgentEvent::MessageStart {
+                    message: Message::Assistant(Arc::clone(&message)),
+                }),
+                "done" => deliver_assistant_event(
+                    &handler,
+                    AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: Arc::clone(&message),
+                    },
+                ),
+                "error" => deliver_assistant_event(
+                    &handler,
+                    AssistantMessageEvent::Error {
+                        reason: StopReason::Error,
+                        error: Arc::clone(&message),
+                    },
+                ),
+                "end-only" => {}
+                _ => unreachable!(),
+            }
+            handler(AgentEvent::MessageEnd {
+                message: Message::Assistant(Arc::clone(&message)),
+            });
+            handler(AgentEvent::MessageEnd {
+                message: Message::Assistant(message),
+            });
+            let updates = received_updates(&receiver);
+            assert_eq!(updates.len(), 2, "{delivery}");
+            assert_eq!(updates[0]["content"]["text"], "terminal-only reply");
+            assert_eq!(updates[1]["content"]["data"], PNG);
+            assert!(!json!(updates).to_string().contains("PRIVATE"));
+            assert!(output.failure_reason().is_none(), "{delivery}");
+        }
+    }
+
+    #[test]
+    fn live_time_cap_marker_waits_for_the_successful_durable_prompt_outcome() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for saved in [false, true] {
+            let (handler, output, receiver) = stream_fixture();
+            let marker_text =
+                "[time cap reached] time cap reached after 1s (--max-time); stopping at the turn boundary";
+            let marker = Arc::new(AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new(marker_text))],
+                ..AssistantMessage::default()
+            });
+            handler(AgentEvent::MessageStart {
+                message: Message::Assistant(Arc::clone(&marker)),
+            });
+            handler(AgentEvent::MessageEnd {
+                message: Message::Assistant(Arc::clone(&marker)),
+            });
+            assert!(
+                received_updates(&receiver).is_empty(),
+                "pre-save lifecycle events must not publish the success marker"
+            );
+            let outcome = if saved {
+                Ok((*marker).clone())
+            } else {
+                Err(crate::error::Error::session("PRIVATE-STORAGE-DETAIL"))
+            };
+            runtime.block_on(super::super::finish_prompt_result(
+                &output,
+                "display-session",
+                outcome,
+            ));
+            let updates = received_updates(&receiver);
+            assert_eq!(updates.len(), 1, "saved={saved}");
+            let text = updates[0]["content"]["text"].as_str().unwrap();
+            if saved {
+                assert_eq!(text, marker_text);
+            } else {
+                assert!(text.contains("Error:"), "{text}");
+                assert!(!text.contains("[time cap reached]"), "{text}");
+                assert!(!text.contains("PRIVATE"), "{text}");
+            }
+            assert!(output.failure_reason().is_none());
+        }
+    }
+
+    #[test]
+    fn live_error_prefix_and_completed_prompt_error_notice_each_appear_once() {
+        let (handler, output, receiver) = stream_fixture();
+        let message = Arc::new(AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("safe partial response"))],
+            provider: "test-provider".into(),
+            stop_reason: StopReason::Error,
+            error_message: Some("503 service unavailable PRIVATE-CREDENTIAL PRIVATE-PROMPT".into()),
+            ..AssistantMessage::default()
+        });
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&message)),
+        });
+        deliver_assistant_event(
+            &handler,
+            AssistantMessageEvent::Error {
+                reason: StopReason::Error,
+                error: Arc::clone(&message),
+            },
+        );
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(Arc::clone(&message)),
+        });
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(super::super::finish_prompt_result(
+            &output,
+            "display-session",
+            Ok((*message).clone()),
+        ));
+        let updates = received_updates(&receiver);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["content"]["text"], "safe partial response");
+        let error = updates[1]["content"]["text"].as_str().unwrap();
+        assert!(error.contains("Error:") && error.contains("503"), "{error}");
+        assert!(!json!(updates).to_string().contains("PRIVATE"));
+        assert!(output.failure_reason().is_none());
+    }
+
+    #[test]
+    fn live_content_revision_is_diagnosed_once_without_ending_the_core_lifecycle() {
+        let (handler, output, receiver) = stream_fixture();
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(display_message(vec![ContentBlock::Text(
+                TextContent::new("original"),
+            )])),
+        });
+        let changed = display_message(vec![ContentBlock::Text(TextContent::new("replacement"))]);
+        for _ in 0..2 {
+            deliver_assistant_event(
+                &handler,
+                StreamUpdate::TextDelta {
+                    content_index: 0,
+                    delta: "not-an-append".into(),
+                }
+                .into_assistant_event(Arc::clone(&changed)),
+            );
+        }
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(changed),
+        });
+        handler(AgentEvent::ToolExecutionStart {
+            tool_call_id: "next-tool".into(),
+            tool_name: "read".into(),
+            args: json!({"path": "a.rs"}),
+        });
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(display_message(vec![ContentBlock::Text(
+                TextContent::new("next response"),
+            )])),
+        });
+        let updates = received_updates(&receiver);
+        assert_eq!(updates.len(), 4);
+        assert_eq!(updates[0]["content"]["text"], "original");
+        assert!(
+            updates[1]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Stream display error:")
+        );
+        assert_eq!(updates[2]["sessionUpdate"], "tool_call");
+        assert_eq!(updates[2]["status"], "pending");
+        assert_eq!(updates[3]["content"]["text"], "next response");
+        assert!(!json!(updates).to_string().contains("not-an-append"));
+        assert!(output.failure_reason().is_none());
+    }
+
+    #[test]
+    fn live_native_dialect_repair_does_not_duplicate_xml_or_block_tool_execution_frames() {
+        let (handler, output, receiver) = stream_fixture();
+        let preview = r#"Before <tool_call name="read">{"path":"a.rs"}</tool_call> after"#;
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(display_message(Vec::new())),
+        });
+        deliver_assistant_event(
+            &handler,
+            StreamUpdate::TextDelta {
+                content_index: 0,
+                delta: preview.into(),
+            }
+            .into_assistant_event(display_message(vec![ContentBlock::Text(TextContent::new(
+                preview,
+            ))])),
+        );
+        let repaired = display_message(vec![
+            ContentBlock::Text(TextContent::new("Before  after")),
+            ContentBlock::ToolCall(ToolCall {
+                id: "ordinary-id-with-no-magic-prefix".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.rs"}),
+                thought_signature: None,
+            }),
+        ]);
+        assert_eq!(repaired.stop_reason, StopReason::Stop);
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(repaired),
+        });
+        handler(AgentEvent::ToolExecutionStart {
+            tool_call_id: "ordinary-id-with-no-magic-prefix".into(),
+            tool_name: "read".into(),
+            args: json!({"path": "a.rs"}),
+        });
+        let updates = received_updates(&receiver);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["content"]["text"], preview);
+        assert_eq!(updates[1]["sessionUpdate"], "tool_call");
+        assert_eq!(updates[1]["status"], "pending");
+        assert!(!json!(updates).to_string().contains("Stream display error"));
+        assert!(output.failure_reason().is_none());
+    }
+
+    #[test]
+    fn cumulative_assistant_delivery_preserves_output_backpressure_failure() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let output = super::super::AcpOutput::new(sender);
+        let handler =
+            super::super::build_acp_event_handler(output.clone(), "display-session".into());
+        let message = display_message(vec![
+            ContentBlock::Text(TextContent::new("one")),
+            ContentBlock::Thinking(ThinkingContent {
+                thinking: "two".into(),
+                thinking_signature: None,
+            }),
+        ]);
+        handler(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&message)),
+        });
+        assert!(
+            output.failure_reason().is_some(),
+            "a lost projected chunk must fail delivery, never report success"
+        );
+        assert_eq!(received_updates(&receiver).len(), 1);
+        handler(AgentEvent::MessageEnd {
+            message: Message::Assistant(message),
+        });
+        assert!(received_updates(&receiver).is_empty());
+    }
 
     fn extract_prompt_content(blocks: &[Value]) -> Result<Vec<ContentBlock>, String> {
         super::extract_prompt_content(blocks, &Config::default())
