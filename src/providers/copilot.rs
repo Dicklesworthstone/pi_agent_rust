@@ -14,6 +14,7 @@
 
 use crate::error::{Error, Result};
 use crate::http::client::Client;
+use crate::model::{ContentBlock, Message, UserContent};
 use crate::models::CompatConfig;
 use crate::provider::{Context, Provider, StreamEvent, StreamOptions};
 use asupersync::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -513,7 +514,11 @@ impl CopilotProvider {
                 && message.starts_with("OpenAI API error (HTTP 401):"))
     }
 
-    fn session_options(session: &CachedToken, options: &StreamOptions) -> StreamOptions {
+    fn session_options(
+        session: &CachedToken,
+        context: &Context<'_>,
+        options: &StreamOptions,
+    ) -> StreamOptions {
         // Preserve request hooks and generation settings, but never let a
         // generic GitHub credential override the exchanged session bearer.
         let mut options = options.clone();
@@ -538,6 +543,40 @@ impl CopilotProvider {
             "Copilot-Integration-Id".to_string(),
             "vscode-chat".to_string(),
         );
+
+        // Copilot classifies a continuation by its last message, and expects the
+        // vision header even when the image is in an earlier turn or a tool result.
+        let initiator = match context.messages.last() {
+            None | Some(Message::User(_)) => "user",
+            Some(_) => "agent",
+        };
+        let has_images = context.messages.iter().any(|message| {
+            let blocks = match message {
+                Message::User(user) => match &user.content {
+                    UserContent::Blocks(blocks) => blocks,
+                    UserContent::Text(_) => return false,
+                },
+                Message::ToolResult(result) => &result.content,
+                _ => return false,
+            };
+            blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image(_)))
+        });
+        let mut default_header = |name: &str, value: &str| {
+            if !options
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(name))
+            {
+                options.headers.insert(name.to_string(), value.to_string());
+            }
+        };
+        default_header("X-Initiator", initiator);
+        default_header("Openai-Intent", "conversation-edits");
+        if has_images {
+            default_header("Copilot-Vision-Request", "true");
+        }
         options
     }
 
@@ -554,7 +593,7 @@ impl CopilotProvider {
         {
             headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
         }
-        let options = Self::session_options(session, options);
+        let options = Self::session_options(session, context, options);
         if self.use_responses {
             return super::openai_responses::OpenAIResponsesProvider::new(&self.model)
                 .with_provider_name(&self.provider_name)
@@ -1128,8 +1167,11 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        let options =
-            CopilotProvider::session_options(&cached_session("session-secret"), &original);
+        let options = CopilotProvider::session_options(
+            &cached_session("session-secret"),
+            &Context::default(),
+            &original,
+        );
         let auth: Vec<_> = options
             .headers
             .iter()
@@ -1145,6 +1187,51 @@ mod tests {
         );
         assert_eq!(original.api_key.as_deref(), Some("github-secret"));
         assert_eq!(original.headers.len(), 3);
+    }
+
+    #[test]
+    fn copilot_headers_track_the_last_speaker_and_images_in_history() {
+        let user = |content| {
+            Message::User(crate::model::UserMessage {
+                content,
+                timestamp: 0,
+            })
+        };
+        let image = ContentBlock::Image(crate::model::ImageContent {
+            mime_type: "image/png".to_string(),
+            data: "aGk=".to_string(),
+        });
+        let image_user = user(UserContent::Blocks(vec![image.clone()]));
+        let text_user = user(UserContent::Text("follow up".into()));
+        let assistant = Message::assistant(crate::model::AssistantMessage::default());
+        let tool_result = Message::tool_result(crate::model::ToolResultMessage {
+            tool_call_id: "r".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![image],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        });
+        let session = cached_session("session");
+        for (messages, initiator, vision) in [
+            (vec![], "user", false),
+            (vec![text_user.clone(), assistant.clone()], "agent", false),
+            (vec![image_user, assistant.clone(), text_user], "user", true),
+            (vec![assistant, tool_result], "agent", true),
+        ] {
+            let context = Context::owned(None, messages, vec![]);
+            let options =
+                CopilotProvider::session_options(&session, &context, &StreamOptions::default());
+            assert_eq!(options.headers["X-Initiator"], initiator);
+            assert_eq!(options.headers["Openai-Intent"], "conversation-edits");
+            assert_eq!(
+                options
+                    .headers
+                    .get("Copilot-Vision-Request")
+                    .map(String::as_str),
+                vision.then_some("true")
+            );
+        }
     }
 
     fn recovery_request_body() -> serde_json::Value {
