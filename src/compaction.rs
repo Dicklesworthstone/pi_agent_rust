@@ -2970,35 +2970,25 @@ pub(crate) fn prepare_handoff_compaction(
     prepare_compaction_impl(path_entries, settings, true, true, None)
 }
 
-fn overflow_compaction_user_index<E: Borrow<SessionEntry>>(path_entries: &[E]) -> Option<usize> {
-    for (index, entry) in path_entries.iter().enumerate().rev() {
-        match entry.borrow() {
-            SessionEntry::Compaction(_) => return None,
-            SessionEntry::Message(message)
-                if matches!(&message.message, SessionMessage::User { .. }) =>
-            {
-                return Some(index);
-            }
-            _ => {}
-        }
-    }
-    None
+fn latest_authored_user<E: Borrow<SessionEntry>>(entries: &[E]) -> Option<usize> {
+    entries.iter().rposition(|entry| {
+        matches!(entry.borrow(), SessionEntry::Message(msg)
+            if matches!(msg.message, SessionMessage::User { .. }))
+    })
 }
 
-/// Where the retained tail of the compaction at `compaction_index` starts:
-/// its first kept entry, which precedes the compaction record.
-fn retained_tail_start(path_entries: &[SessionEntry], compaction_index: usize) -> Option<usize> {
-    let SessionEntry::Compaction(compaction) = path_entries.get(compaction_index)? else {
-        return None;
-    };
-    path_entries
-        .get(..compaction_index)?
-        .iter()
-        .position(|entry| {
-            entry
-                .base_id()
-                .is_some_and(|id| id == &compaction.first_kept_entry_id)
-        })
+/// The latest summary excludes its retained tail. Those entries precede the
+/// compaction record on disk but remain part of the live conversation.
+fn compaction_boundary<E: Borrow<SessionEntry>>(entries: &[E]) -> (Option<usize>, usize) {
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if let SessionEntry::Compaction(summary) = entry.borrow() {
+            let start = entries[..index]
+                .iter()
+                .position(|entry| entry.borrow().base_id() == Some(&summary.first_kept_entry_id));
+            return (Some(index), start.unwrap_or(index + 1));
+        }
+    }
+    (None, 0)
 }
 
 /// Validate extension overrides at the durable boundary as well as native
@@ -3008,14 +2998,16 @@ pub(crate) fn overflow_compaction_preserves_current_turn<E: Borrow<SessionEntry>
     path_entries: &[E],
     first_kept_entry_id: &str,
 ) -> bool {
-    let Some(user_index) = overflow_compaction_user_index(path_entries) else {
+    let (_, start) = compaction_boundary(path_entries);
+    let active = &path_entries[start..];
+    let Some(user_index) = latest_authored_user(active) else {
         return false;
     };
-    path_entries[..=user_index]
+    active[..=user_index]
         .iter()
         .rev()
         .map(Borrow::borrow)
-        .take_while(|entry| !matches!(entry, SessionEntry::Compaction(_)))
+        .filter(|entry| !matches!(entry, SessionEntry::Compaction(_)))
         .any(|entry| entry.base_id().is_some_and(|id| id == first_kept_entry_id))
 }
 
@@ -3039,20 +3031,7 @@ fn prepare_compaction_impl(
         return None;
     }
 
-    let mut prev_compaction_index: Option<usize> = None;
-    for (idx, entry) in path_entries.iter().enumerate().rev() {
-        if matches!(entry, SessionEntry::Compaction(_)) {
-            prev_compaction_index = Some(idx);
-            break;
-        }
-    }
-
-    // The previous summary excludes its retained tail, whose entries precede
-    // the compaction record. That tail is live context, so this compaction
-    // must summarize or keep it, as OMP's prepareCompaction does.
-    let boundary_start = prev_compaction_index.map_or(0, |prev| {
-        retained_tail_start(path_entries, prev).unwrap_or(prev + 1)
-    });
+    let (prev_compaction_index, boundary_start) = compaction_boundary(path_entries);
     let boundary_end = path_entries.len();
 
     let usage_start = prev_compaction_index.map_or(0, |prev| prev.min(boundary_start));
@@ -3094,9 +3073,8 @@ fn prepare_compaction_impl(
         // moving the authored request (and native attachments) into a text-only
         // prefix summary. Overflow may compact older history only. An actual
         // User entry is required; BashExecution/BranchSummary pseudo-turns do
-        // not supersede the authored request. If that user predates the latest
-        // compaction, do not resurrect archived context to find another cut.
-        let user_index = overflow_compaction_user_index(path_entries)?;
+        // not supersede the authored request. Search only live history.
+        let user_index = boundary_start + latest_authored_user(&path_entries[boundary_start..])?;
         if cut_point.first_kept_entry_index > user_index {
             cut_point = CutPointResult {
                 first_kept_entry_index: user_index,
@@ -6641,6 +6619,55 @@ mod tests {
         assert!(!overflow_compaction_preserves_current_turn(
             &archived_user,
             "current-user",
+        ));
+    }
+
+    #[test]
+    fn repeated_compaction_can_cut_inside_the_previous_retained_tail() {
+        let mut entries = vec![
+            user_entry("archived", "Only the previous summary represents this."),
+            user_entry("kept", "Earlier request still in live context."),
+            user_entry("retained-user", &distinct_words(400)),
+            compact_entry("previous", "Prior summary", 100),
+            tool_call_entry("call", "read", "result.txt"),
+            tool_result_entry("result", "done"),
+        ];
+        let settings = ResolvedCompactionSettings {
+            keep_recent_tokens: 1,
+            ..Default::default()
+        };
+        let recovery = prepare_overflow_compaction(&entries, settings.clone())
+            .expect("earlier retained history can be summarized during the same tool turn");
+        assert_eq!(recovery.first_kept_entry_id, "retained-user");
+        assert_eq!(recovery.previous_summary.as_deref(), Some("Prior summary"));
+        assert_eq!(recovery.messages_to_summarize.len(), 1);
+        assert!(overflow_compaction_preserves_current_turn(
+            &entries,
+            &recovery.first_kept_entry_id,
+        ));
+        assert!(!overflow_compaction_preserves_current_turn(
+            &entries, "archived"
+        ));
+        assert!(!overflow_compaction_preserves_current_turn(
+            &entries, "result"
+        ));
+
+        entries.push(user_entry("new-request", "continue"));
+        let handoff = prepare_handoff_compaction(
+            &entries,
+            ResolvedCompactionSettings {
+                keep_recent_tokens: 100,
+                ..settings
+            },
+        )
+        .expect("the budget retains an older complete turn");
+        assert_eq!(handoff.first_kept_entry_id, "retained-user");
+        assert!(overflow_compaction_preserves_current_turn(
+            &entries,
+            &handoff.first_kept_entry_id,
+        ));
+        assert!(!overflow_compaction_preserves_current_turn(
+            &entries, "previous"
         ));
     }
 
