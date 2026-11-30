@@ -3169,6 +3169,7 @@ struct ManualModelSelection {
     origin: crate::extensions::SessionActionOrigin,
     previous: ModelEntry,
     selected: ModelEntry,
+    thinking_only: Option<ThinkingLevel>,
     source: String,
     status_prefix: Option<String>,
 }

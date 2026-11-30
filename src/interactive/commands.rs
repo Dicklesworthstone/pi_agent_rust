@@ -1603,6 +1603,22 @@ impl PiApp {
         next: &ModelEntry,
         source: &str,
     ) -> Result<(), String> {
+        self.request_manual_selection(Some(next), None, source)
+    }
+
+    pub(super) fn request_manual_thinking_selection(
+        &mut self,
+        level: ThinkingLevel,
+    ) -> Result<(), String> {
+        self.request_manual_selection(None, Some(level), "thinking")
+    }
+
+    fn request_manual_selection(
+        &mut self,
+        next: Option<&ModelEntry>,
+        thinking_only: Option<ThinkingLevel>,
+        source: &str,
+    ) -> Result<(), String> {
         if self.agent_state != AgentState::Idle || self.model_selection.is_some() {
             return Err("Cannot switch models while another request is active".to_string());
         }
@@ -1617,10 +1633,18 @@ impl PiApp {
             .session()
             .ensure_provider_reentry_allowed()
             .map_err(|error| error.to_string())?;
-        agent
+        let previous = agent
             .handle
             .session()
-            .ensure_manual_model_credentials(next)?;
+            .current_model_entry()
+            .unwrap_or_else(|| self.model_entry.clone());
+        let next = next.cloned().unwrap_or_else(|| previous.clone());
+        if thinking_only.is_none() {
+            agent
+                .handle
+                .session()
+                .ensure_manual_model_credentials(&next)?;
+        }
         let owner_session_id = self
             .session
             .try_lock()
@@ -1635,12 +1659,9 @@ impl PiApp {
             id: uuid::Uuid::new_v4().to_string(),
             owner_session_id,
             origin: self.session_action_admission.capture_origin(),
-            previous: agent
-                .handle
-                .session()
-                .current_model_entry()
-                .unwrap_or_else(|| self.model_entry.clone()),
+            previous,
             selected: next.clone(),
+            thinking_only,
             source: source.to_string(),
             status_prefix: None,
         };
@@ -1653,15 +1674,24 @@ impl PiApp {
         if let Err(error) = self
             .runtime_handle
             .try_spawn_with_cx(move |_task_cx| async move {
-                let error = agent
-                    .handle
-                    .set_model_from_origin(&provider, &model, &origin)
-                    .await
-                    .err()
-                    .map(|error| error.to_string());
+                let result = if let Some(level) = thinking_only {
+                    agent
+                        .handle
+                        .session_mut()
+                        .set_thinking_level_from_origin(level, &origin)
+                        .await
+                } else {
+                    agent
+                        .handle
+                        .set_model_from_origin(&provider, &model, &origin)
+                        .await
+                };
+                let error = result.err().map(|error| error.to_string());
                 if error.is_none() {
-                    // An explicit choice also retires plan-mode restoration.
-                    agent.plan_state().take_previous_model();
+                    // Retire restoration only after the durable choice commits.
+                    if thinking_only.is_none() {
+                        agent.plan_state().take_previous_model();
+                    }
                     agent.plans.forget_model_restore();
                 }
                 drop(agent);
@@ -1676,9 +1706,9 @@ impl PiApp {
             self.model_selection = None;
             return Err(format!("Could not start model selection: {error}"));
         }
-        self.status_message = Some(format!(
-            "Switching model to {}...",
-            next.model.display_label()
+        self.status_message = Some(thinking_only.map_or_else(
+            || format!("Switching model to {}...", next.model.display_label()),
+            |level| format!("Setting thinking level to {level}..."),
         ));
         Ok(())
     }
@@ -4661,31 +4691,9 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             }
         };
 
-        let effective_level = self.model_entry.clamp_thinking_level(level);
-        let Ok(mut agent_guard) = self.agent.try_lock() else {
-            self.status_message = Some("Agent busy; try again".to_string());
-            return None;
-        };
-        let Ok(mut session_guard) = self.session.try_lock() else {
-            self.status_message = Some("Session busy; try again".to_string());
-            return None;
-        };
-        let previous_level = session_thinking_level(&session_guard);
-        session_guard.header.thinking_level = Some(effective_level.to_string());
-        let changed = previous_level != Some(effective_level);
-        if changed {
-            session_guard.append_thinking_level_change(effective_level.to_string());
+        if let Err(error) = self.request_manual_thinking_selection(level) {
+            self.status_message = Some(error);
         }
-        agent_guard.stream_options_mut().thinking_level = Some(effective_level);
-        agent_guard.clear_retry_keyword_effort();
-        agent_guard.plans.forget_model_restore();
-        drop(session_guard);
-        drop(agent_guard);
-        if changed {
-            self.spawn_save_session();
-        }
-
-        self.status_message = Some(format!("Thinking level: {effective_level}"));
         None
     }
 
@@ -7566,6 +7574,549 @@ mod tests {
             assert!(matches!(event, PiMsg::ModelSelectionFinished { .. }));
             event
         })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn classic_thinking_command_commits_without_credentials_or_retiring_fallback() {
+        use crate::model::ThinkingLevel;
+
+        let (_directory, mut app, mut events, target) = manual_selection_fixture();
+        let mut current = app.model_entry.clone();
+        current.api_key = None;
+        current.auth_header = true;
+        app.model_entry = current.clone();
+        *app.model_entry_shared.lock().unwrap() = current.clone();
+        {
+            let mut agent = app.agent.try_lock().unwrap();
+            agent.handle.session_mut().set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![
+                    current.clone(),
+                    target.clone(),
+                ]),
+            );
+            agent.stream_options_mut().api_key = None;
+            assert!(
+                agent
+                    .handle
+                    .session()
+                    .ensure_manual_model_credentials(&current)
+                    .is_err(),
+                "the fixture must reject a model selection without credentials"
+            );
+        }
+        {
+            let mut session = app.session.try_lock().unwrap();
+            session.append_model_change_with_role_and_failover(
+                "dummy".to_string(),
+                "dummy-model".to_string(),
+                Some("failover".to_string()),
+                Some(crate::session::ModelChangeFailover {
+                    primary_provider: target.model.provider.clone(),
+                    primary_model_id: target.model.id.clone(),
+                    primary_thinking_level: Some("off".to_string()),
+                    fallback_provider: "dummy".to_string(),
+                    fallback_model_id: "dummy-model".to_string(),
+                    chain_position: Some(1),
+                    cooldown_deadline: Some(chrono::Utc::now().to_rfc3339()),
+                    cooldown_secs: Some(0),
+                    lifecycle_id: Some("classic-thinking-choice".to_string()),
+                }),
+            );
+        }
+        runtime().block_on(async {
+            let mut agent = app.agent.try_lock().unwrap();
+            agent.handle.session_mut().persist_session().await.unwrap();
+            assert!(
+                agent
+                    .handle
+                    .arm_prewalk(crate::prewalk::PrewalkTarget {
+                        provider: target.model.provider.clone(),
+                        model: target.model.id.clone(),
+                        thinking: Some(ThinkingLevel::High),
+                    })
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        });
+        let provider = app.agent.try_lock().unwrap().provider();
+        let (path, provenance) = {
+            let session = app.session.try_lock().unwrap();
+            (
+                session.path.clone().unwrap(),
+                serde_json::to_value(session.active_failover_provenance_for_current_path())
+                    .unwrap(),
+            )
+        };
+        let mut committed_entries = None;
+        let mut committed_bytes = None;
+        for _ in 0..2 {
+            assert!(
+                app.handle_slash_command(SlashCommand::Thinking, "high")
+                    .is_none()
+            );
+            assert!(
+                app.model_selection.is_some(),
+                "reasoning must use the durable selection owner"
+            );
+            assert!(
+                runtime()
+                    .block_on(app.settle_model_selection_for_test(&mut events))
+                    .is_none()
+            );
+            let reopened = runtime()
+                .block_on(Session::open(&path.display().to_string()))
+                .unwrap();
+            assert_eq!(
+                reopened.effective_thinking_level_for_current_path().as_deref(),
+                Some("high")
+            );
+            assert_eq!(
+                serde_json::to_value(reopened.active_failover_provenance_for_current_path())
+                    .unwrap(),
+                provenance
+            );
+            assert_eq!(
+                reopened
+                    .entries_for_current_path()
+                    .into_iter()
+                    .filter(|entry| matches!(entry, SessionEntry::ModelChange(_)))
+                    .count(),
+                1,
+                "changing effort must not append a manual model choice"
+            );
+            assert_eq!(
+                reopened
+                    .entries_for_current_path()
+                    .into_iter()
+                    .filter(|entry| matches!(entry, SessionEntry::ThinkingLevelChange(_)))
+                    .count(),
+                1,
+                "repeating the effective level must not duplicate history"
+            );
+            let entries = serde_json::to_value(&reopened.entries).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            if let Some(previous) = &committed_entries {
+                assert_eq!(&entries, previous);
+            }
+            if let Some(previous) = &committed_bytes {
+                assert_eq!(&bytes, previous);
+            }
+            committed_entries = Some(entries);
+            committed_bytes = Some(bytes);
+            let agent = app.agent.try_lock().unwrap();
+            assert_eq!(agent.handle.thinking_level(), Some(ThinkingLevel::High));
+            assert!(agent.handle.prewalk_target().is_none());
+            assert!(Arc::ptr_eq(&provider, &agent.provider()));
+            assert_eq!(app.model, "dummy/dummy-model");
+            assert_eq!(app.status_message.as_deref(), Some("Thinking level: high"));
+        }
+    }
+
+    #[test]
+    fn classic_thinking_save_failure_preserves_state_and_reports_the_real_error() {
+        use crate::model::ThinkingLevel;
+
+        for seed_thinking in [false, true] {
+            let (directory, mut app, mut events, target) = manual_selection_fixture();
+            if !seed_thinking {
+                app.session.try_lock().unwrap().header.thinking_level = None;
+            }
+            runtime().block_on(async {
+                let mut agent = app.agent.try_lock().unwrap();
+                agent.stream_options_mut().thinking_level =
+                    seed_thinking.then_some(ThinkingLevel::Off);
+                agent.handle.session_mut().persist_session().await.unwrap();
+                agent
+                    .handle
+                    .arm_prewalk(crate::prewalk::PrewalkTarget {
+                        provider: target.model.provider.clone(),
+                        model: target.model.id.clone(),
+                        thinking: Some(ThinkingLevel::High),
+                    })
+                    .await
+                    .unwrap();
+            });
+            let (provider, before_thinking, before_prewalk) = {
+                let agent = app.agent.try_lock().unwrap();
+                (
+                    agent.provider(),
+                    agent.handle.thinking_level(),
+                    agent.handle.prewalk_target().cloned(),
+                )
+            };
+            assert!(before_prewalk.is_some());
+            let before = {
+                let session = app.session.try_lock().unwrap();
+                (
+                    session.path.clone().unwrap(),
+                    serde_json::to_value(&session.header).unwrap(),
+                    serde_json::to_value(&session.entries).unwrap(),
+                )
+            };
+            let original_bytes = std::fs::read(&before.0).unwrap();
+            let blocked = directory.path().join("blocked-thinking-selection.jsonl");
+            std::fs::create_dir(&blocked).unwrap();
+            app.session.try_lock().unwrap().path = Some(blocked);
+            app.input.set_value("retained draft");
+            app.pending_inputs
+                .push_back(PendingInput::Text("queued work".to_string()));
+            assert!(
+                app.handle_slash_command(SlashCommand::Thinking, "high")
+                    .is_none()
+            );
+            let event = manual_selection_completion(&mut events);
+            let failure = match &event {
+                PiMsg::ModelSelectionFinished {
+                    error: Some(error),
+                    ..
+                } => error.clone(),
+                other => panic!("expected a failed thinking save: {other:?}"),
+            };
+            assert!(app.handle_pi_message(event).is_none());
+            let status = app.status_message.as_deref().unwrap();
+            assert!(status.starts_with("Thinking change failed:"), "{status}");
+            assert!(status.contains(&failure), "{status}");
+            assert!(!status.contains("superseded"), "{status}");
+            assert!(app.model_selection.is_none());
+            assert_eq!(app.agent_state, AgentState::Idle);
+            assert!(app.pending_inputs_paused_by_model_selection);
+            assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(app.input.value(), "retained draft");
+            let agent = app.agent.try_lock().unwrap();
+            assert_eq!(agent.handle.thinking_level(), before_thinking);
+            assert_eq!(agent.handle.prewalk_target(), before_prewalk.as_ref());
+            assert!(Arc::ptr_eq(&provider, &agent.provider()));
+            assert!(
+                agent
+                    .handle
+                    .session()
+                    .ensure_provider_reentry_allowed()
+                    .as_ref()
+                    .is_err_and(crate::error::Error::is_session_persistence)
+            );
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+            assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+            assert_eq!(std::fs::read(&before.0).unwrap(), original_bytes);
+        }
+    }
+
+    #[test]
+    fn classic_thinking_save_owns_the_draft_and_queue_until_commit() {
+        for keep_time_cap_pause in [false, true] {
+            let (_directory, mut app, mut events, _target) = manual_selection_fixture();
+            let native = vec![
+                crate::model::ContentBlock::Text(crate::model::TextContent::new("native input")),
+                crate::model::ContentBlock::Image(crate::model::ImageContent {
+                    data: "aGVsbG8=".to_string(),
+                    mime_type: "image/png".to_string(),
+                }),
+            ];
+            app.pending_inputs.extend([
+                PendingInput::Text("typed input".to_string()),
+                PendingInput::GeneratedText("generated input".to_string()),
+                PendingInput::Content(native.clone()),
+                PendingInput::Continue,
+            ]);
+            let path = app.session.try_lock().unwrap().path.clone().unwrap();
+            let original_bytes = std::fs::read(&path).unwrap();
+            let gate = app.session_action_admission.clone();
+            let held = runtime().block_on(gate.acquire(&Cx::for_testing())).unwrap();
+            assert!(
+                app.handle_slash_command(SlashCommand::Thinking, "high")
+                    .is_none()
+            );
+            assert!(app.model_selection.is_some());
+            let queued = format!("{:?}", app.pending_inputs);
+            assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+            assert_eq!(format!("{:?}", app.pending_inputs), queued);
+            assert_eq!(
+                app.session
+                    .try_lock()
+                    .unwrap()
+                    .effective_thinking_level_for_current_path()
+                    .as_deref(),
+                Some("off")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+            app.input.set_value("draft retained");
+            assert!(app.submit_message("draft retained").is_none());
+            app.queue_input(crate::interactive::QueuedMessageKind::FollowUp);
+            assert_eq!(app.input.value(), "draft retained");
+            assert_eq!(format!("{:?}", app.pending_inputs), queued);
+            assert!(
+                app.submit_content_with_display_and_keyword_source(
+                    native.clone(),
+                    "native input",
+                    Some("captured source".to_string()),
+                )
+                .is_none()
+            );
+            assert!(matches!(
+                app.pending_inputs.back(),
+                Some(PendingInput::ContentWithKeywordSource {
+                    content,
+                    keyword_scan_source,
+                }) if serde_json::to_value(content).unwrap()
+                    == serde_json::to_value(&native).unwrap()
+                    && keyword_scan_source == "captured source"
+            ));
+            let queued = format!("{:?}", app.pending_inputs);
+            app.pending_inputs_paused_by_time_cap = keep_time_cap_pause;
+            drop(held);
+            let event = manual_selection_completion(&mut events);
+            assert!(matches!(
+                &event,
+                PiMsg::ModelSelectionFinished { error: None, .. }
+            ));
+            let next = app.handle_pi_message(event);
+            assert_eq!(next.is_some(), !keep_time_cap_pause);
+            assert!(!app.pending_inputs_paused_by_model_selection);
+            assert_eq!(app.pending_inputs_paused_by_time_cap, keep_time_cap_pause);
+            assert_eq!(format!("{:?}", app.pending_inputs), queued);
+            assert_eq!(app.input.value(), "draft retained");
+            assert_eq!(app.agent_state, AgentState::Idle);
+            assert_eq!(app.model, "dummy/dummy-model");
+            assert_eq!(app.status_message.as_deref(), Some("Thinking level: high"));
+            let reopened = runtime()
+                .block_on(Session::open(&path.display().to_string()))
+                .unwrap();
+            assert_eq!(
+                reopened.effective_thinking_level_for_current_path().as_deref(),
+                Some("high")
+            );
+        }
+    }
+
+    #[test]
+    fn classic_thinking_refuses_cancelled_and_quarantined_admission_without_mutation() {
+        use crate::model::ThinkingLevel;
+
+        for quarantine in [false, true] {
+            let (_directory, mut app, mut events, target) = manual_selection_fixture();
+            runtime().block_on(async {
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .arm_prewalk(crate::prewalk::PrewalkTarget {
+                        provider: target.model.provider.clone(),
+                        model: target.model.id.clone(),
+                        thinking: Some(ThinkingLevel::High),
+                    })
+                    .await
+                    .unwrap();
+            });
+            let (before_thinking, before_prewalk) = {
+                let agent = app.agent.try_lock().unwrap();
+                (
+                    agent.handle.thinking_level(),
+                    agent.handle.prewalk_target().cloned(),
+                )
+            };
+            let before = {
+                let session = app.session.try_lock().unwrap();
+                (
+                    session.path.clone().unwrap(),
+                    serde_json::to_value(&session.header).unwrap(),
+                    serde_json::to_value(&session.entries).unwrap(),
+                )
+            };
+            let original_bytes = std::fs::read(&before.0).unwrap();
+            app.input.set_value("unsubmitted draft");
+            app.pending_inputs
+                .push_back(PendingInput::Text("retained input".to_string()));
+            if quarantine {
+                app.provider_admission
+                    .block("prior persistence remains uncertain".to_string());
+                assert!(
+                    app.handle_slash_command(SlashCommand::Thinking, "high")
+                        .is_none()
+                );
+            } else {
+                let cancelled = Cx::for_testing();
+                cancelled.set_cancel_requested(true);
+                let _ambient = Cx::set_current(Some(cancelled));
+                assert!(
+                    app.handle_slash_command(SlashCommand::Thinking, "high")
+                        .is_none()
+                );
+            }
+            assert!(app.model_selection.is_none());
+            assert!(events.try_recv().is_err());
+            assert!(
+                app.status_message.as_deref().unwrap().contains(if quarantine {
+                    "quarantined"
+                } else {
+                    "Cancelled"
+                })
+            );
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(app.input.value(), "unsubmitted draft");
+            assert_eq!(app.agent_state, AgentState::Idle);
+            let agent = app.agent.try_lock().unwrap();
+            assert_eq!(agent.handle.thinking_level(), before_thinking);
+            assert_eq!(agent.handle.prewalk_target(), before_prewalk.as_ref());
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+            assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+            assert_eq!(std::fs::read(&before.0).unwrap(), original_bytes);
+        }
+    }
+
+    #[test]
+    fn classic_thinking_origin_rejection_cannot_overwrite_a_newer_foreground_owner() {
+        let (_directory, mut app, mut events, _target) = manual_selection_fixture();
+        let before_thinking = app.agent.try_lock().unwrap().handle.thinking_level();
+        let gate = app.session_action_admission.clone();
+        let held = runtime().block_on(gate.acquire(&Cx::for_testing())).unwrap();
+        let before = {
+            let session = app.session.try_lock().unwrap();
+            (
+                session.path.clone().unwrap(),
+                serde_json::to_value(&session.header).unwrap(),
+                serde_json::to_value(&session.entries).unwrap(),
+            )
+        };
+        let original_bytes = std::fs::read(&before.0).unwrap();
+        assert!(
+            app.handle_slash_command(SlashCommand::Thinking, "high")
+                .is_none()
+        );
+        assert!(app.model_selection.is_some());
+        gate.advance_generation();
+        app.model = "replacement/retained".to_string();
+        app.status_message = Some("new session owns the display".to_string());
+        app.input.set_value("new owner's draft");
+        app.pending_inputs
+            .push_back(PendingInput::Text("new owner's input".to_string()));
+        app.pending_inputs_paused_by_model_selection = true;
+        let (abort, signal) = crate::agent::AbortHandle::new();
+        app.abort_handle = Some(abort);
+        app.agent_state = AgentState::Processing;
+        app.extension_streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        let event = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &event,
+            PiMsg::ModelSelectionFinished { error: Some(_), .. }
+        ));
+        let agent_owner = Arc::clone(&app.agent);
+        let newer_owner = agent_owner.try_lock().unwrap();
+        assert!(app.handle_pi_message(event).is_none());
+        drop(newer_owner);
+        assert!(app.model_selection.is_none());
+        assert_eq!(app.model, "replacement/retained");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("new session owns the display")
+        );
+        assert_eq!(app.input.value(), "new owner's draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert!(app.pending_inputs_paused_by_model_selection);
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.abort_handle.is_some());
+        assert!(!signal.is_aborted());
+        assert!(
+            app.extension_streaming
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            app.agent.try_lock().unwrap().handle.thinking_level(),
+            before_thinking
+        );
+        let session = app.session.try_lock().unwrap();
+        assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+        assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+        assert_eq!(std::fs::read(&before.0).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn classic_thinking_completion_cannot_override_newer_extension_effort() {
+        use crate::model::ThinkingLevel;
+
+        let (_directory, mut app, mut events, _target) = manual_selection_fixture();
+        assert!(
+            app.handle_slash_command(SlashCommand::Thinking, "high")
+                .is_none()
+        );
+        let event = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &event,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
+        let (model_catalog, provider_admission) = {
+            let agent = app.agent.try_lock().unwrap();
+            (
+                agent.handle.session().extension_model_catalog(),
+                agent.handle.session().provider_admission_gate(),
+            )
+        };
+        let extension = crate::interactive::ext_session::InteractiveExtensionSession {
+            session: Arc::clone(&app.session),
+            model_entry: Arc::clone(&app.model_entry_shared),
+            model_catalog,
+            is_streaming: Arc::clone(&app.extension_streaming),
+            is_compacting: Arc::clone(&app.extension_compacting),
+            config: app.config.clone(),
+            save_enabled: true,
+            provider_admission,
+            session_action_admission: app.session_action_admission.clone(),
+        };
+        runtime()
+            .block_on(crate::extensions::ExtensionSession::set_thinking_level(
+                &extension,
+                "low".to_string(),
+                Some(app.session_action_admission.capture_origin()),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.agent.try_lock().unwrap().handle.thinking_level(),
+            Some(ThinkingLevel::High),
+            "the extension commits intent before the native runtime refreshes"
+        );
+        let path = app.session.try_lock().unwrap().path.clone().unwrap();
+        let reopened = runtime()
+            .block_on(Session::open(&path.display().to_string()))
+            .unwrap();
+        assert_eq!(
+            reopened.effective_thinking_level_for_current_path().as_deref(),
+            Some("low")
+        );
+        app.pending_inputs
+            .push_back(PendingInput::Text("queued input".to_string()));
+        app.input.set_value("new foreground draft");
+        let displayed = app.model.clone();
+        let messages = app.messages.len();
+        let (abort, signal) = crate::agent::AbortHandle::new();
+        app.abort_handle = Some(abort);
+        app.agent_state = AgentState::Processing;
+        app.extension_streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(app.handle_pi_message(event).is_none());
+        assert!(app.model_selection.is_none());
+        assert_eq!(app.model, displayed);
+        assert_eq!(app.messages.len(), messages);
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert_eq!(app.input.value(), "new foreground draft");
+        assert!(app.pending_inputs_paused_by_model_selection);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("superseded")
+        );
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.abort_handle.is_some());
+        assert!(!signal.is_aborted());
+        assert!(
+            app.extension_streaming
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     #[test]

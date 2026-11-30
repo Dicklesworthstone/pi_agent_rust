@@ -1833,13 +1833,20 @@ impl PiApp {
                                 &model,
                             )
                         });
+                    let thinking = agent.handle.thinking_level().unwrap_or_default();
+                    let durable_matches_native = durable_matches_native
+                        && (request.thinking_only.is_none()
+                            || error.is_some()
+                            || session.effective_thinking_level_for_current_path()
+                                == Some(thinking.to_string()));
                     Ok(Some((
                         native_model,
                         agent.handle.session().current_model_entry(),
+                        thinking,
                         durable_matches_native,
                     )))
                 })();
-                let ((provider, model), entry, durable_matches_native) = match selection {
+                let ((provider, model), entry, thinking, durable_matches_native) = match selection {
                     Ok(Some(selection)) => selection,
                     Ok(None) => {
                         self.model_selection = None;
@@ -1881,13 +1888,23 @@ impl PiApp {
                 }
                 let requested_is_current = provider
                     .eq_ignore_ascii_case(&request.selected.model.provider)
-                    && model.eq_ignore_ascii_case(&request.selected.model.id);
+                    && model.eq_ignore_ascii_case(&request.selected.model.id)
+                    && request.thinking_only.is_none_or(|requested| {
+                        entry
+                            .as_ref()
+                            .unwrap_or(&request.selected)
+                            .clamp_thinking_level(requested)
+                            == thinking
+                    });
                 if let Some(entry) = entry {
                     self.model_entry = entry.clone();
                     if let Ok(mut shared) = self.model_entry_shared.lock() {
                         *shared = entry.clone();
                     }
-                    if error.is_none() && requested_is_current {
+                    if error.is_none()
+                        && requested_is_current
+                        && request.thinking_only.is_none()
+                    {
                         if !self
                             .available_models
                             .iter()
@@ -1904,6 +1921,14 @@ impl PiApp {
                 }
                 let message = error.map_or_else(
                     || {
+                        if request.thinking_only.is_some() {
+                            if requested_is_current {
+                                return format!("Thinking level: {thinking}");
+                            }
+                            return format!(
+                                "Thinking selection finished; current thinking level: {thinking}"
+                            );
+                        }
                         if requested_is_current {
                             let selected = format!(
                                 "Switched model: {}",
@@ -1918,7 +1943,13 @@ impl PiApp {
                             format!("Model selection finished; current model: {}", self.model)
                         }
                     },
-                    |error| format!("Model switch failed: {error}"),
+                    |error| {
+                        if request.thinking_only.is_some() {
+                            format!("Thinking change failed: {error}")
+                        } else {
+                            format!("Model switch failed: {error}")
+                        }
+                    },
                 );
                 self.status_message = Some(message.clone());
                 self.messages

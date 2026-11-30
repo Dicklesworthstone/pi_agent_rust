@@ -580,54 +580,40 @@ impl PiApp {
     }
 
     pub(super) fn cycle_thinking_level(&mut self) {
-        let levels = self.model_entry.available_thinking_levels();
-        if levels.len() <= 1 {
-            self.status_message = Some("Current model does not support thinking".to_string());
-            return;
-        }
-
-        let Ok(mut agent_guard) = self.agent.try_lock() else {
-            self.status_message = Some("Agent busy; try again".to_string());
-            return;
+        let next = {
+            let Ok(agent_guard) = self.agent.try_lock() else {
+                self.status_message = Some("Agent busy; try again".to_string());
+                return;
+            };
+            let Ok(session_guard) = self.session.try_lock() else {
+                self.status_message = Some("Session busy; try again".to_string());
+                return;
+            };
+            let entry = agent_guard
+                .handle
+                .session()
+                .current_model_entry()
+                .unwrap_or_else(|| self.model_entry.clone());
+            let levels = entry.available_thinking_levels();
+            if levels.len() <= 1 {
+                self.status_message = Some("Current model does not support thinking".to_string());
+                return;
+            }
+            let current = session_guard
+                .effective_thinking_level_for_current_path()
+                .as_deref()
+                .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok())
+                .or_else(|| agent_guard.stream_options().thinking_level)
+                .unwrap_or_default();
+            let current_index = levels
+                .iter()
+                .position(|level| *level == current)
+                .unwrap_or(0);
+            levels[(current_index + 1) % levels.len()]
         };
-        let Ok(mut session_guard) = self.session.try_lock() else {
-            self.status_message = Some("Session busy; try again".to_string());
-            return;
-        };
-
-        let current = session_guard
-            .effective_thinking_level_for_current_path()
-            .as_deref()
-            .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok())
-            .or_else(|| agent_guard.stream_options().thinking_level)
-            .unwrap_or_default();
-
-        let current_index = levels
-            .iter()
-            .position(|level| *level == current)
-            .unwrap_or(0);
-        let next = levels[(current_index + 1) % levels.len()];
-
-        let previous_level = session_guard
-            .effective_thinking_level_for_current_path()
-            .as_deref()
-            .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok());
-        session_guard.header.thinking_level = Some(next.to_string());
-        let changed = previous_level != Some(next);
-        if changed {
-            session_guard.append_thinking_level_change(next.to_string());
+        if let Err(error) = self.request_manual_thinking_selection(next) {
+            self.status_message = Some(error);
         }
-
-        agent_guard.stream_options_mut().thinking_level = Some(next);
-        agent_guard.plans.forget_model_restore();
-        drop(session_guard);
-        drop(agent_guard);
-
-        if changed {
-            self.spawn_save_session();
-        }
-
-        self.status_message = Some(format!("Thinking level: {next}"));
     }
 
     pub(super) fn quit_cmd(&mut self) -> Cmd {
@@ -1963,10 +1949,23 @@ mod tests {
         let mut current = model_entry("ollama", "llama3.2", None, HashMap::new());
         current.auth_header = false;
         current.model.reasoning = false;
-        let mut app = build_test_app(current.clone(), vec![current]);
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let (mut app, mut events) = build_test_app_with_event_rx(current.clone(), vec![current]);
+        app.agent.try_lock().unwrap().set_provider(provider);
+        app.session.try_lock().unwrap().set_model_header(
+            Some(app.model_entry.model.provider.clone()),
+            Some(app.model_entry.model.id.clone()),
+            None,
+        );
 
-        let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
-        let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
+        for _ in 0..2 {
+            let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
+            assert!(
+                runtime()
+                    .block_on(app.settle_model_selection_for_test(&mut events))
+                    .is_none()
+            );
+        }
 
         let agent_guard = app.agent.try_lock().expect("agent lock");
         assert_eq!(
@@ -1991,11 +1990,23 @@ mod tests {
     #[test]
     fn cycle_thinking_level_action_updates_runtime_and_session_state() {
         let current = model_entry("openai", "gpt-5.2", Some("old-key"), HashMap::new());
-        let mut app = build_test_app(current.clone(), vec![current]);
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let (mut app, mut events) = build_test_app_with_event_rx(current.clone(), vec![current]);
+        app.agent.try_lock().unwrap().set_provider(provider);
+        app.session.try_lock().unwrap().set_model_header(
+            Some(app.model_entry.model.provider.clone()),
+            Some(app.model_entry.model.id.clone()),
+            None,
+        );
 
         app.handle_action(
             AppAction::CycleThinkingLevel,
             &KeyMsg::from_type(KeyType::ShiftTab),
+        );
+        assert!(
+            runtime()
+                .block_on(app.settle_model_selection_for_test(&mut events))
+                .is_none()
         );
 
         let agent_guard = app.agent.try_lock().expect("agent lock");

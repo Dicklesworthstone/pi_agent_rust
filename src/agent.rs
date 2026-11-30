@@ -24417,12 +24417,22 @@ impl AgentSession {
     /// callable directly on an [`AgentSession`] (e.g. from the ACP transport,
     /// which holds an `AgentSession` rather than an SDK handle).
     pub async fn set_thinking_level(&mut self, level: crate::model::ThinkingLevel) -> Result<()> {
+        let origin = self.session_action_admission.capture_origin();
+        self.set_thinking_level_from_origin(level, &origin).await
+    }
+
+    /// Keep an admitted reasoning change bound to the Session that requested it.
+    pub(crate) async fn set_thinking_level_from_origin(
+        &mut self,
+        level: crate::model::ThinkingLevel,
+        origin: &SessionActionOrigin,
+    ) -> Result<()> {
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission.clone();
-        let _session_action = session_actions.acquire(cx.cx()).await?;
+        let _session_action = session_actions.acquire_origin(origin).await?;
         let save_enabled = self.save_enabled;
         let session_store = Arc::clone(&self.session);
         let mut session = OwnedMutexGuard::lock(session_store, cx.cx())
