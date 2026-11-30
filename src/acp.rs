@@ -2384,8 +2384,32 @@ fn handle_initialize() -> Value {
 
 fn acp_model_registry(options: &AcpOptions) -> ModelRegistry {
     let mut registry = options.model_registry.clone();
-    registry.merge_missing_entries(options.available_models.clone());
+    // A supplied catalog may add host models, but must not resurrect rows
+    // removed from an extension's authoritative provider snapshot.
+    let host_entries = options
+        .available_models
+        .iter()
+        .filter(|entry| !registry.extension_provider_was_registered(&entry.model.provider))
+        .cloned()
+        .collect();
+    registry.merge_missing_entries(host_entries);
     registry
+}
+
+fn admitted_acp_model_choices(
+    options: &AcpOptions,
+    registry: &ModelRegistry,
+    cwd: &std::path::Path,
+) -> Vec<ModelEntry> {
+    crate::app::model_choices_for_workspace(
+        registry
+            .refresh_model_choices(&options.available_models, false)
+            .into_iter()
+            .cloned()
+            .collect(),
+        &options.config,
+        cwd,
+    )
 }
 
 /// ACP's admitted catalog retains its order for automatic selection. Explicit
@@ -2395,23 +2419,20 @@ fn acp_automatic_fallback(
     registry: &ModelRegistry,
     cwd: &std::path::Path,
 ) -> crate::app::AutomaticModelFallback {
-    let available_models = crate::app::model_choices_for_workspace(
-        options.available_models.clone(),
-        &options.config,
-        cwd,
-    );
+    let available_models = admitted_acp_model_choices(options, registry, cwd);
     let preferred = options
         .config
         .default_provider
         .as_deref()
         .and_then(|provider| {
-            let exact_provider_exists = registry.models().iter().any(|entry| {
-                entry
-                    .model
-                    .provider
-                    .trim()
-                    .eq_ignore_ascii_case(provider.trim())
-            });
+            let exact_provider_exists = registry.extension_provider_was_registered(provider)
+                || registry.models().iter().any(|entry| {
+                    entry
+                        .model
+                        .provider
+                        .trim()
+                        .eq_ignore_ascii_case(provider.trim())
+                });
             available_models.iter().find(|entry| {
                 if exact_provider_exists {
                     entry
@@ -2424,9 +2445,7 @@ fn acp_automatic_fallback(
                 }
             })
         });
-    let model_entry = preferred
-        .or_else(|| available_models.first())
-        .and_then(|entry| registry.find(&entry.model.provider, &entry.model.id));
+    let model_entry = preferred.or_else(|| available_models.first()).cloned();
     let warning = if preferred.is_none() {
         options
             .config
@@ -2475,17 +2494,16 @@ fn resolve_acp_selection(
     let mut registry = acp_model_registry(options);
     let mut scoped_models = Vec::new();
     if let Some((provider, model)) = session.effective_model_for_current_path() {
-        let entry = crate::models::resolve_model_entry(registry.models(), &provider, &model)
-            .ok_or_else(|| {
-                Error::provider(
-                    "acp",
-                    format!(
-                        "Saved session model is not registered: {provider}/{model}. \
-                         Restore that provider's model registration or choose a registered \
-                         model in a new session; use pi --list-models to inspect the catalog."
-                    ),
-                )
-            })?;
+        let entry = registry.resolve(&provider, &model).ok_or_else(|| {
+            Error::provider(
+                "acp",
+                format!(
+                    "Saved session model is not registered: {provider}/{model}. \
+                     Restore that provider's model registration or choose a registered \
+                     model in a new session; use pi --list-models to inspect the catalog."
+                ),
+            )
+        })?;
         cli.provider = Some(provider);
         cli.model = Some(model);
         // A launch option configures new conversations, never the loaded branch.
@@ -2764,11 +2782,7 @@ fn build_acp_session_with_budget(
     let mut registry = acp_model_registry(options);
     registry.merge_missing_entries(vec![model_entry.clone()]);
     crate::app::update_session_for_selection(&mut session, &selection, &registry);
-    let mut available_models = crate::app::model_choices_for_workspace(
-        options.available_models.clone(),
-        &options.config,
-        &cwd,
-    );
+    let mut available_models = admitted_acp_model_choices(options, &registry, &cwd);
     if cli.api_key.is_some() {
         // The host admits the full registry when --api-key is supplied, but
         // runtime overrides belong only to the selected provider. Do not offer
@@ -7997,6 +8011,75 @@ mod tests {
     }
 
     #[test]
+    fn acp_automatic_selection_skips_retired_and_empty_extension_catalogs() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for active in [false, true] {
+            for preferred in [None, Some("open-router")] {
+                let mut options = selection_options(
+                    Config {
+                        default_provider: preferred.map(str::to_string),
+                        ..Config::default()
+                    },
+                    vec![
+                        ready_selection_model("openrouter", "shared"),
+                        ready_selection_model("anthropic", "unadmitted"),
+                    ],
+                    runtime.handle(),
+                );
+                let stale = ready_selection_model("open-router", "shared");
+                options
+                    .model_registry
+                    .merge_extension_entries(vec![stale.clone()])
+                    .expect("register extension model");
+                options.available_models = vec![
+                    stale.clone(),
+                    ready_selection_model("openrouter", "shared"),
+                ];
+                let bindings = if active {
+                    vec![crate::models::ExtensionProviderBinding {
+                        provider: "open-router".to_string(),
+                        oauth_config: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                options
+                    .model_registry
+                    .merge_extension_registry(&bindings, Vec::new())
+                    .expect("replace extension snapshot");
+
+                let selected = select_new_acp_model(&options).expect("later admitted model");
+                assert_eq!(selected.model_entry.model.provider, "openrouter");
+                assert_eq!(selected.model_entry.model.id, "shared");
+                if preferred.is_some() {
+                    let warning = selected.fallback_message.expect("provider fallback warning");
+                    assert!(warning.contains("default_provider 'open-router'"));
+                    assert!(warning.contains("openrouter/shared"));
+                    assert!(warning.contains("--provider/--model"));
+                } else {
+                    assert!(selected.fallback_message.is_none());
+                }
+                let registry = acp_model_registry(&options);
+                let choices = admitted_acp_model_choices(
+                    &options,
+                    &registry,
+                    std::path::Path::new("/tmp/acp-selection"),
+                );
+                assert_eq!(choices.len(), 1, "stale models must not enter the picker");
+                assert_eq!(choices[0].model.provider, "openrouter");
+
+                options.available_models = vec![stale];
+                assert!(
+                    select_new_acp_model(&options)
+                        .expect_err("stale admission cannot expose an unadmitted registry model")
+                        .to_string()
+                        .contains("No models available")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn acp_empty_admitted_catalog_still_allows_configured_models_and_roles() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         let mut options = selection_options(
@@ -8237,6 +8320,94 @@ mod tests {
             assert_eq!(session.effective_model_for_current_path(), previous);
             assert!(cli.provider.is_none());
             assert!(cli.model.is_none());
+        }
+    }
+
+    #[test]
+    fn acp_saved_extension_model_requires_a_live_registered_destination() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for provider in ["openai", "open-router"] {
+            for active in [false, true] {
+                let mut options = selection_options(
+                    Config::default(),
+                    vec![ready_selection_model("openrouter", "shared")],
+                    runtime.handle(),
+                );
+                let extension = ready_selection_model(provider, "shared");
+                options
+                    .model_registry
+                    .merge_extension_entries(vec![extension.clone()])
+                    .expect("register extension model");
+                options.available_models.insert(0, extension.clone());
+                let mut session = Session::in_memory();
+                session.append_model_change(provider.to_string(), "shared".to_string());
+                let mut cli = options.launch.selection_cli().expect("launch CLI");
+                let selected = resolve_acp_selection(
+                    &session,
+                    std::path::Path::new("/tmp/acp-selection"),
+                    &options,
+                    &mut cli,
+                )
+                .expect("live extension destination");
+                assert_eq!(selected.model_entry.model.provider, provider);
+                assert_eq!(selected.model_entry.model.base_url, extension.model.base_url);
+
+                let bindings = if active {
+                    vec![crate::models::ExtensionProviderBinding {
+                        provider: provider.to_string(),
+                        oauth_config: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                options
+                    .model_registry
+                    .merge_extension_registry(&bindings, Vec::new())
+                    .expect("replace extension snapshot");
+                let previous = session.effective_model_for_current_path();
+                let mut cli = options.launch.selection_cli().expect("launch CLI");
+                let error = resolve_acp_selection(
+                    &session,
+                    std::path::Path::new("/tmp/acp-selection"),
+                    &options,
+                    &mut cli,
+                )
+                .expect_err("saved extension cannot revert to a native route")
+                .to_string();
+                assert!(error.contains("Saved session model is not registered"));
+                assert!(error.contains(&format!("{provider}/shared")));
+                assert_eq!(session.effective_model_for_current_path(), previous);
+                assert!(cli.provider.is_none());
+                assert!(cli.model.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn acp_saved_native_aliases_and_unlisted_models_remain_supported() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let options = selection_options(
+            Config::default(),
+            vec![ready_selection_model("openrouter", "shared")],
+            runtime.handle(),
+        );
+        for (provider, model, expected_provider) in [
+            ("open-router", "shared", "openrouter"),
+            ("openai", "unlisted-native-model", "openai"),
+        ] {
+            let mut session = Session::in_memory();
+            session.append_model_change(provider.to_string(), model.to_string());
+            let mut cli = options.launch.selection_cli().expect("launch CLI");
+            let selected = resolve_acp_selection(
+                &session,
+                std::path::Path::new("/tmp/acp-selection"),
+                &options,
+                &mut cli,
+            )
+            .expect("saved native destination");
+            assert_eq!(selected.model_entry.model.provider, expected_provider);
+            assert_eq!(selected.model_entry.model.id, model);
+            assert!(selected.fallback_message.is_none());
         }
     }
 

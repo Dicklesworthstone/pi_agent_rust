@@ -648,17 +648,18 @@ fn find_scoped_default<'a>(
     scoped: &'a [ScopedModel],
 ) -> Option<&'a ScopedModel> {
     let exact_provider_exists = provider.is_some_and(|provider| {
-        registry
-            .models()
-            .iter()
-            .chain(scoped.iter().map(|entry| &entry.model))
-            .any(|entry| {
-                entry
-                    .model
-                    .provider
-                    .trim()
-                    .eq_ignore_ascii_case(provider.trim())
-            })
+        registry.extension_provider_was_registered(provider)
+            || registry
+                .models()
+                .iter()
+                .chain(scoped.iter().map(|entry| &entry.model))
+                .any(|entry| {
+                    entry
+                        .model
+                        .provider
+                        .trim()
+                        .eq_ignore_ascii_case(provider.trim())
+                })
     });
     scoped.iter().find(|entry| {
         provider.is_none_or(|provider| {
@@ -720,7 +721,7 @@ fn configured_model_spec<'a>(
         let qualified_exists = find_registered_default(Some(prefix), id, registry, scoped)
             .is_some()
             || find_scoped_default(Some(prefix), id, registry, scoped).is_some();
-        if !qualified_exists {
+        if !qualified_exists && !registry.extension_provider_was_registered(prefix) {
             let bare_exists = find_registered_default(provider, spec, registry, scoped).is_some()
                 || find_scoped_default(provider, spec, registry, scoped).is_some();
             if bare_exists {
@@ -960,7 +961,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
     let mut automatic_setup = false;
 
     if let (Some(provider), Some(model_id)) = (cli.provider.as_deref(), cli.model.as_deref()) {
-        let found = crate::models::resolve_model_entry(registry.models(), provider, model_id);
+        let found = registry.resolve(provider, model_id);
         if found.is_none() {
             bail!(
                 "Model {provider}/{model_id} not found. Run pi --list-models and check the \
@@ -974,13 +975,14 @@ pub(crate) fn select_model_and_thinking_with_fallback(
         // Choose the provider before considering credentials. An extension can
         // declare an ID that is also a built-in alias, and a ready model from
         // that other declared provider must not replace an explicit selection.
-        let exact_provider_exists = registry.models().iter().any(|entry| {
-            entry
-                .model
-                .provider
-                .trim()
-                .eq_ignore_ascii_case(provider.trim())
-        });
+        let exact_provider_exists = registry.extension_provider_was_registered(provider)
+            || registry.models().iter().any(|entry| {
+                entry
+                    .model
+                    .provider
+                    .trim()
+                    .eq_ignore_ascii_case(provider.trim())
+            });
         let candidates: Vec<ModelEntry> = registry
             .models()
             .iter()
@@ -1018,9 +1020,8 @@ pub(crate) fn select_model_and_thinking_with_fallback(
                     .map(|_| id)
             });
             let default_model = configured_default.or_else(|| provider_default_model_id(provider));
-            selected_model = default_model.and_then(|model_id| {
-                crate::models::resolve_model_entry(registry.models(), provider, model_id)
-            });
+            selected_model =
+                default_model.and_then(|model_id| registry.resolve(provider, model_id));
             configured_default_used = configured_default.is_some() && selected_model.is_some();
             if selected_model.is_none() {
                 bail!("No models available for provider {provider}");
@@ -1086,8 +1087,14 @@ pub(crate) fn select_model_and_thinking_with_fallback(
         }
     } else if let Some(model_id) = cli.model.as_deref() {
         if let Some((provider, scoped_model_id)) = split_provider_model_spec(model_id) {
-            selected_model =
-                crate::models::resolve_model_entry(registry.models(), provider, scoped_model_id);
+            selected_model = registry.resolve(provider, scoped_model_id);
+            if selected_model.is_none() && registry.extension_provider_was_registered(provider) {
+                bail!(
+                    "Model {model_id} not found. Restore the extension provider's model \
+                     registration or select another provider explicitly. Run pi --list-models \
+                     to inspect registered provider/model pairs."
+                );
+            }
         }
 
         if selected_model.is_none() {
@@ -1444,7 +1451,7 @@ fn resolve_role_spec(
         return None;
     }
     let entry = if let Some((provider, model_id)) = split_provider_model_spec(model_part) {
-        crate::models::resolve_model_entry(registry.models(), provider, model_id)
+        registry.resolve(provider, model_id)
     } else {
         registry.find_by_id(model_part)
     };
@@ -1835,7 +1842,10 @@ pub fn update_session_for_selection(
         {
             return true;
         }
-        if !provider_ids_match(previous_provider, selected_provider) {
+        if !provider_ids_match(previous_provider, selected_provider)
+            || registry.extension_provider_was_registered(previous_provider)
+            || registry.extension_provider_was_registered(selected_provider)
+        {
             return false;
         }
         let is_declared = |provider: &str| {
@@ -2454,10 +2464,11 @@ fn try_match_model(
         // Resolve the destination before filtering credentials. Removing an
         // unready declared provider first can turn its name into a native
         // alias and silently select another provider or fabricate its route.
-        if let Some(entry) =
-            crate::models::resolve_model_entry(registry.models(), provider, model_id)
-        {
+        if let Some(entry) = registry.resolve(provider, model_id) {
             return Some(entry);
+        }
+        if registry.extension_provider_was_registered(provider) {
+            return None;
         }
     }
 
@@ -2634,6 +2645,38 @@ mod tests {
 
     fn registry_with_entries(entries: Vec<ModelEntry>) -> ModelRegistry {
         ModelRegistry::from_entries_for_tests(entries)
+    }
+
+    fn registry_with_unavailable_extension(
+        declared: &str,
+        native: &str,
+        retired: bool,
+    ) -> ModelRegistry {
+        let mut registry = registry_with_entries(vec![
+            test_model_entry("shared", native, true),
+            test_model_entry("native-only", native, true),
+            test_model_entry(&format!("{declared}/shared"), "unrelated", true),
+        ]);
+        let entries = if retired {
+            vec![test_model_entry("shared", declared, true)]
+        } else {
+            Vec::new()
+        };
+        registry
+            .merge_extension_registry(
+                &[crate::models::ExtensionProviderBinding {
+                    provider: declared.to_string(),
+                    oauth_config: None,
+                }],
+                entries,
+            )
+            .expect("register an independent extension provider namespace");
+        if retired {
+            registry
+                .merge_extension_registry(&[], Vec::new())
+                .expect("remove the extension provider's models");
+        }
+        registry
     }
 
     #[test]
@@ -3595,6 +3638,124 @@ mod tests {
                         .expect("missing saved destination warning")
                         .contains(&format!("{declared}/unlisted"))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_selectors_do_not_revive_empty_or_retired_extension_namespaces() {
+        for (declared, native) in [("open-router", "openrouter"), ("gemini", "google")] {
+            for retired in [false, true] {
+                let registry = registry_with_unavailable_extension(declared, native, retired);
+                let qualified = format!("{declared}/shared");
+                let configured = Config {
+                    default_provider: Some(declared.to_string()),
+                    default_model: Some(qualified.clone()),
+                    ..Config::default()
+                };
+                for config in [&Config::default(), &configured] {
+                    for args in [
+                        vec!["pi", "--provider", declared],
+                        vec!["pi", "--provider", declared, "--model", "shared"],
+                        vec!["pi", "--model", qualified.as_str()],
+                    ] {
+                        for api_key in [None, Some("explicit-key-must-not-be-rerouted")] {
+                            let mut cli = cli::Cli::parse_from(args.clone());
+                            cli.api_key = api_key.map(str::to_string);
+                            let error = select_model_and_thinking(
+                                &cli,
+                                config,
+                                &Session::in_memory(),
+                                &registry,
+                                &[],
+                                Path::new("/tmp"),
+                            )
+                            .expect_err(
+                                "an unavailable explicit extension must not use its native alias",
+                            )
+                            .to_string();
+                            assert!(error.contains(declared), "{args:?}: {error}");
+                        }
+                    }
+                }
+
+                // The independent native destination is still selectable.
+                let cli = cli::Cli::parse_from(["pi", "--provider", native, "--model", "shared"]);
+                let selected = select_model_and_thinking(
+                    &cli,
+                    &Config::default(),
+                    &Session::in_memory(),
+                    &registry,
+                    &[],
+                    Path::new("/tmp"),
+                )
+                .expect("removing an extension must not disable the native provider");
+                assert_eq!(selected.model_entry.model.provider, native);
+                assert_eq!(selected.model_entry.model.id, "shared");
+            }
+        }
+    }
+
+    #[test]
+    fn scopes_roles_and_defaults_respect_unavailable_extension_namespaces() {
+        for (declared, native) in [("open-router", "openrouter"), ("gemini", "google")] {
+            for retired in [false, true] {
+                let mut registry = registry_with_unavailable_extension(declared, native, retired);
+                let spec = format!("{declared}/shared:high");
+                for allow_missing_keys in [false, true] {
+                    assert!(
+                        resolve_model_scope(&[spec.clone()], &registry, allow_missing_keys)
+                            .is_empty()
+                    );
+                }
+                assert!(resolve_role_spec(&spec, &registry).is_none());
+                let cli = cli::Cli::parse_from(["pi", "--smol", spec.as_str()]);
+                let role = resolve_role_model(ModelRole::Smol, &cli, &Config::default(), &registry)
+                    .expect("a missing role spec retains its documented fallback warning");
+                assert!(
+                    role.warning
+                        .expect("missing extension must be explained")
+                        .contains(&spec)
+                );
+                assert!(titling_model_entry(&cli, &Config::default(), &registry).is_none());
+
+                let native_scope = [ScopedModel {
+                    model: registry
+                        .find(native, "shared")
+                        .expect("native model remains"),
+                    thinking_level: Some(model::ThinkingLevel::Low),
+                }];
+                let config = Config {
+                    default_provider: Some(declared.to_string()),
+                    default_model: Some("shared".to_string()),
+                    ..Config::default()
+                };
+                assert!(resolve_configured_model(&config, &registry, &native_scope).is_err());
+                let qualified_config = Config {
+                    default_provider: Some("unrelated".to_string()),
+                    default_model: Some(format!("{declared}/shared")),
+                    ..Config::default()
+                };
+                assert!(resolve_configured_model(&qualified_config, &registry, &[]).is_err());
+
+                // Re-registering the exact provider restores it with its own
+                // endpoint and credentials, never the neighboring native row.
+                let mut restored = test_model_entry("shared", declared, true);
+                restored.model.base_url = "https://restored.example.test/v1".to_string();
+                restored.api_key = Some("restored-extension-key".to_string());
+                registry
+                    .merge_extension_entries(vec![restored])
+                    .expect("restore the extension provider");
+                let scoped = resolve_model_scope(&[spec.clone()], &registry, false);
+                assert_eq!(scoped.len(), 1);
+                assert_eq!(scoped[0].model.model.provider, declared);
+                assert_eq!(scoped[0].thinking_level, Some(model::ThinkingLevel::High));
+                let (role, thinking) =
+                    resolve_role_spec(&spec, &registry).expect("restored role resolves");
+                assert_eq!(role.model.provider, declared);
+                assert_eq!(role.model.base_url, "https://restored.example.test/v1");
+                assert_eq!(role.api_key.as_deref(), Some("restored-extension-key"));
+                assert_eq!(thinking, Some(model::ThinkingLevel::High));
             }
         }
     }
@@ -5262,6 +5423,61 @@ mod tests {
             );
             assert_eq!(session.header.provider.as_deref(), Some("gemini"));
             assert_eq!(session.header.model_id.as_deref(), Some("gemini-2.5-pro"));
+        }
+    }
+
+    #[test]
+    fn selecting_native_provider_after_extension_removal_records_new_identity() {
+        for (declared, native) in [("open-router", "openrouter"), ("gemini", "google")] {
+            for registered_native in [false, true] {
+                let registry = if registered_native {
+                    registry_with_unavailable_extension(declared, native, true)
+                } else {
+                    let mut registry = registry_with_entries(Vec::new());
+                    registry
+                        .merge_extension_entries(vec![test_model_entry("shared", declared, true)])
+                        .expect("register the extension without a native catalog");
+                    registry
+                        .merge_extension_registry(&[], Vec::new())
+                        .expect("retire the only catalog entry");
+                    registry
+                };
+                for with_history in [false, true] {
+                    let mut session = Session::in_memory();
+                    session.set_model_header(
+                        Some(declared.to_string()),
+                        Some("shared".to_string()),
+                        Some("high".to_string()),
+                    );
+                    if with_history {
+                        session.append_model_change(declared.to_string(), "shared".to_string());
+                    }
+                    let selected = ModelSelection {
+                        model_entry: registry.resolve(native, "shared").expect("native route"),
+                        thinking_level: model::ThinkingLevel::High,
+                        scoped_models: Vec::new(),
+                        fallback_message: None,
+                    };
+                    update_session_for_selection(&mut session, &selected, &registry);
+                    assert_eq!(session.header.provider.as_deref(), Some(native));
+                    assert_eq!(
+                        session.effective_model_for_current_path(),
+                        Some((native.to_string(), "shared".to_string())),
+                        "the new native selection must replace the retired extension identity"
+                    );
+                    let continued = select_model_and_thinking(
+                        &cli::Cli::parse_from(["pi", "--continue"]),
+                        &Config::default(),
+                        &session,
+                        &registry,
+                        &[],
+                        Path::new("/tmp"),
+                    )
+                    .expect("the newly selected native destination should resume");
+                    assert_eq!(continued.model_entry.model.provider, native);
+                    assert!(continued.fallback_message.is_none());
+                }
+            }
         }
     }
 
