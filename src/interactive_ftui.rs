@@ -2746,8 +2746,9 @@ fn refresh_extension_commands(
     let _ = agent_tx.send(PiMsg::AutocompleteCatalog(catalog.clone()));
 }
 
-/// Model pickers share the live selection catalog. Rebuild display rows only
-/// when its Arc changes, and retain the workspace's provider visibility policy.
+/// Model pickers share the live selection catalog, including native credentials
+/// changed by login/logout. Rebuild display rows only when its Arc changes,
+/// and retain the workspace's provider visibility policy.
 fn refresh_live_models(
     handle: &crate::sdk::AgentSessionHandle,
     admitted: &mut Vec<String>,
@@ -2756,9 +2757,6 @@ fn refresh_live_models(
     cwd: &std::path::Path,
     agent_tx: &Sender<PiMsg>,
 ) {
-    if handle.extension_manager().is_none() && previous.is_none() {
-        return;
-    }
     let registry = match handle.session().model_registry_snapshot() {
         Ok(Some(registry)) => registry,
         Ok(None) => return,
@@ -33298,6 +33296,142 @@ mod tests {
             "maxTokens": 1024, "input": ["text"], "reasoning": true
         })]);
         directory
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_model_picker_refreshes_after_login_and_session_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let auth_path = directory.path().join("auth.json");
+        let entry = |provider: &str, name: &str, needs_key: bool| crate::models::ModelEntry {
+            model: crate::provider::Model {
+                id: "chat".to_string(),
+                name: name.to_string(),
+                api: "openai-completions".to_string(),
+                provider: provider.to_string(),
+                base_url: "https://catalog.invalid/v1".to_string(),
+                reasoning: false,
+                input: vec![crate::provider::InputType::Text],
+                cost: crate::provider::ModelCost::default(),
+                context_window: 32_000,
+                max_tokens: 1024,
+                headers: std::collections::HashMap::new(),
+            },
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            auth_header: needs_key,
+            compat: None,
+            oauth_config: None,
+        };
+        let ready = entry("native-catalog-ready", "Ready model", false);
+        let pinned = entry("native-catalog-pinned", "Explicit launch model", true);
+        let login = entry("native-catalog-login", "Newly connected model", true);
+        let hidden = entry("native-catalog-hidden", "Disabled model", true);
+        let mut handle = native_prompt_handle(Arc::new(NativePromptProbe::default()));
+        assert!(handle.extension_manager().is_none());
+        handle
+            .session_mut()
+            .set_auth_storage(crate::auth::AuthStorage::empty_at(auth_path.clone()));
+        handle.session_mut().set_model_registry(
+            crate::models::ModelRegistry::from_entries_for_tests(vec![
+                login.clone(),
+                hidden,
+                ready,
+                pinned,
+            ]),
+        );
+        let config = crate::config::Config {
+            disabled_providers: Some(vec!["native-catalog-hidden".to_string()]),
+            ..Default::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let (_ui_sender, ui_receiver) = mpsc::channel();
+        let mut ui = PiFtuiModel::new(ui_receiver);
+        let mut admitted = vec![
+            "native-catalog-pinned/chat".to_string(),
+            "native-catalog-ready/chat".to_string(),
+        ];
+        let mut previous = None;
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        let _ = ui.handle_agent(receiver.try_recv().expect("native catalog is published"));
+        assert_eq!(ui.available_models, admitted);
+        assert_eq!(admitted[0], "native-catalog-pinned/chat");
+        assert_eq!(admitted.len(), 2, "unready models are not newly admitted");
+
+        let mut auth = crate::auth::AuthStorage::empty_at(auth_path);
+        for provider in ["native-catalog-login", "native-catalog-hidden"] {
+            auth.set(
+                provider,
+                crate::auth::AuthCredential::ApiKey {
+                    key: "catalog-fixture-key".to_string(),
+                },
+            );
+        }
+        // This is the same live adoption used after the login flow completes.
+        handle.adopt_auth_storage(auth);
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        let _ = ui.handle_agent(receiver.try_recv().expect("login refresh reaches the picker"));
+        assert_eq!(
+            ui.available_models,
+            vec![
+                "native-catalog-pinned/chat",
+                "native-catalog-ready/chat",
+                "native-catalog-login/chat",
+            ]
+        );
+        assert_eq!(
+            ui.model_names["native-catalog-login/chat"],
+            "Newly connected model"
+        );
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "unchanged snapshots stay cached"
+        );
+
+        // A native replacement must remove retired rows and refresh names,
+        // even when neither the outgoing nor incoming session has extensions.
+        let mut replacement = login;
+        replacement.api_key = Some("replacement-key".to_string());
+        replacement.model.name = "Replacement display name".to_string();
+        handle.session_mut().set_model_registry(
+            crate::models::ModelRegistry::from_entries_for_tests(vec![replacement]),
+        );
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        let _ = ui.handle_agent(receiver.try_recv().expect("replacement removes retired rows"));
+        assert_eq!(ui.available_models, vec!["native-catalog-login/chat"]);
+        assert_eq!(
+            ui.model_names["native-catalog-login/chat"],
+            "Replacement display name"
+        );
     }
 
     #[test]
