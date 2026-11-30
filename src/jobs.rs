@@ -892,10 +892,20 @@ impl ArtifactSink {
     }
 
     fn seal(&mut self) {
-        // Dropping the file closes it and releases its live-budget lock. Do
-        // not put an unbounded filesystem flush on the process-reap and
-        // terminal-publication critical path.
-        drop(self.file.take());
+        // Explicitly unlock before closing so a concurrent sibling `fork()`
+        // that momentarily duplicated this open file description before
+        // `execve()` cannot keep the `flock(2)` live-budget reservation alive
+        // after `close(fd)`. Do not put an unbounded filesystem flush on the
+        // process-reap and terminal-publication critical path.
+        if let Some(file) = self.file.take() {
+            let _ = fs4::FileExt::unlock(&file);
+        }
+    }
+}
+
+impl Drop for ArtifactSink {
+    fn drop(&mut self) {
+        self.seal();
     }
 }
 
@@ -1798,11 +1808,22 @@ fn ensure_artifact_budget(jobs_dir: &Path, max_bytes: u64, max_entries: usize) -
     .map(|_| ())
 }
 
+struct ArtifactBudgetLock(std::fs::File);
+
+impl Drop for ArtifactBudgetLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent sibling `fork()`
+        // that momentarily duplicated this open file description before
+        // `execve()` cannot hold `.artifact-budget.lock` past `drop()`.
+        let _ = fs4::FileExt::unlock(&self.0);
+    }
+}
+
 fn wait_for_artifact_budget_lock(
     lock: std::fs::File,
     checkpoint: impl Fn() -> Result<()>,
     timeout: Duration,
-) -> Result<std::fs::File> {
+) -> Result<ArtifactBudgetLock> {
     let started = Instant::now();
     loop {
         checkpoint()?;
@@ -1815,8 +1836,9 @@ fn wait_for_artifact_budget_lock(
         }
         match fs4::FileExt::try_lock(&lock) {
             Ok(()) => {
-                // The owner may have been cancelled while the OS granted the
-                // lock. Returning an error drops this handle and its lock.
+                // Wrap immediately so an error from `checkpoint()?` explicitly
+                // unlocks the open file description before closing.
+                let lock = ArtifactBudgetLock(lock);
                 checkpoint()?;
                 return Ok(lock);
             }
@@ -1839,7 +1861,7 @@ fn wait_for_artifact_budget_lock(
 fn acquire_artifact_budget_lock(
     jobs_dir: &Path,
     checkpoint: impl Fn() -> Result<()>,
-) -> Result<std::fs::File> {
+) -> Result<ArtifactBudgetLock> {
     checkpoint()?;
     let lock_path = jobs_dir.join(".artifact-budget.lock");
     let lock = rustix::fs::open(
@@ -1870,7 +1892,7 @@ fn acquire_artifact_budget_lock(
         ));
     }
     let lock = wait_for_artifact_budget_lock(lock, checkpoint, ARTIFACT_LOCK_WAIT_TIMEOUT)?;
-    let locked_identity = FileIdentity::of_open_file(&lock).map_err(|err| {
+    let locked_identity = FileIdentity::of_open_file(&lock.0).map_err(|err| {
         Error::tool(
             "bash",
             format!("Failed to re-inspect jobs artifact budget lock: {err}"),
@@ -1902,7 +1924,7 @@ fn acquire_artifact_budget_lock(
 fn acquire_artifact_budget_lock(
     jobs_dir: &Path,
     checkpoint: impl Fn() -> Result<()>,
-) -> Result<std::fs::File> {
+) -> Result<ArtifactBudgetLock> {
     checkpoint()?;
     let lock_path = jobs_dir.join(".artifact-budget.lock");
     let before = std::fs::symlink_metadata(&lock_path).ok();
@@ -1967,7 +1989,7 @@ fn acquire_artifact_budget_lock(
         ));
     }
     let lock = wait_for_artifact_budget_lock(lock, checkpoint, ARTIFACT_LOCK_WAIT_TIMEOUT)?;
-    let locked_identity = FileIdentity::of_open_file(&lock).map_err(|err| {
+    let locked_identity = FileIdentity::of_open_file(&lock.0).map_err(|err| {
         Error::tool(
             "bash",
             format!("Failed to re-inspect jobs artifact budget lock: {err}"),
@@ -8419,9 +8441,28 @@ mod tests {
             ensure_artifact_budget(root.path(), budget, 2).is_err(),
             "the outstanding writer must keep its reservation after publication"
         );
+        assert_eq!(
+            Arc::strong_count(&artifact),
+            1,
+            "settlement must detach the artifact sink so dropping the last writer closes the file"
+        );
         drop(artifact);
-        ensure_artifact_budget(root.path(), budget, 2)
-            .expect("releasing the last writer must admit the next job while history is retained");
+        // A sibling parallel test thread that called fork() while the artifact
+        // fd was open briefly inherits the flock(2) open file description until
+        // execve() closes CLOEXEC descriptors. Poll briefly so that OS window
+        // clears without weakening the synchronous leak check above.
+        let release_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match ensure_artifact_budget(root.path(), budget, 2) {
+                Ok(()) => break,
+                Err(_) if std::time::Instant::now() < release_deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!(
+                    "releasing the last writer must admit the next job while history is retained: {error:?}"
+                ),
+            }
+        }
         assert_eq!(
             wait(TEST_SESSION_ID, &id, Duration::ZERO)
                 .expect("settled job still visible")
@@ -8435,6 +8476,54 @@ mod tests {
             .jobs
             .remove(&id);
         let _ = take_completion_notices(TEST_SESSION_ID);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_sink_and_budget_lock_unlock_even_with_duplicated_open_description() {
+        let root = tempfile::tempdir().expect("isolated flock dir");
+
+        // Dropping ArtifactSink must explicitly `LOCK_UN` the open file
+        // description so a duplicated descriptor (as from a concurrent sibling
+        // `fork()` before `execve()`) cannot hold the live-budget reservation.
+        let (artifact_path, artifact_file) =
+            create_job_artifact(root.path(), "job-dup-unlock").expect("create locked artifact");
+        let duplicated_artifact_fd = artifact_file.try_clone().expect("dup artifact fd");
+        let sink = ArtifactSink::new(artifact_file, MAX_ARTIFACT_BYTES);
+        let artifact_probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&artifact_path)
+            .expect("open artifact probe");
+        assert!(matches!(
+            fs4::FileExt::try_lock(&artifact_probe),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(sink);
+        fs4::FileExt::try_lock(&artifact_probe)
+            .expect("dropping ArtifactSink must unlock even while a dup fd remains open");
+        fs4::FileExt::unlock(&artifact_probe).expect("release artifact probe lock");
+        drop(duplicated_artifact_fd);
+
+        // Dropping ArtifactBudgetLock must likewise release `.artifact-budget.lock`
+        // even while a duplicated descriptor on the same open file description lives.
+        let budget_lock =
+            acquire_artifact_budget_lock(root.path(), || Ok(())).expect("acquire budget lock");
+        let duplicated_budget_fd = budget_lock.0.try_clone().expect("dup budget lock fd");
+        let budget_probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(".artifact-budget.lock"))
+            .expect("open budget probe");
+        assert!(matches!(
+            fs4::FileExt::try_lock(&budget_probe),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(budget_lock);
+        fs4::FileExt::try_lock(&budget_probe)
+            .expect("dropping ArtifactBudgetLock must unlock even while a dup fd remains open");
+        fs4::FileExt::unlock(&budget_probe).expect("release budget probe lock");
+        drop(duplicated_budget_fd);
     }
 
     #[test]

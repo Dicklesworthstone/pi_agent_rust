@@ -18623,6 +18623,38 @@ pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Retry a Unix subprocess spawn under [`guard_unix_process_spawn`] on Linux's
+/// transient `ETXTBSY` (`ErrorKind::ExecutableFileBusy`) race when another
+/// thread forked while a freshly written executable script was briefly open for
+/// writing. `OPENPTY_CLOEXEC_GATE` is released before each backoff sleep.
+#[cfg(unix)]
+fn spawn_unix_with_etxtbsy_retry<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const MAX_ETXTBSY_RETRIES: u8 = 8;
+    let mut attempts = 0u8;
+    loop {
+        match guard_unix_process_spawn(&mut spawn) {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts < MAX_ETXTBSY_RETRIES =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempts)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_command_retrying_etxtbsy(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_unix_with_etxtbsy_retry(|| command.spawn())
+}
+
 /// Spawn a command under [`guard_process_spawn`], release `OPENPTY_CLOEXEC_GATE`
 /// immediately after `spawn()`, and then collect output via
 /// `wait_with_output()` while preserving any stdio configuration already set on
@@ -18639,6 +18671,9 @@ pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
 pub(crate) fn guarded_command_output(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    let child = spawn_unix_command_retrying_etxtbsy(command)?;
+    #[cfg(not(unix))]
     let child = guard_process_spawn(|| command.spawn())?;
     child.wait_with_output()
 }
@@ -18691,7 +18726,7 @@ pub(crate) fn spawn_command_with_job_discipline(
     }
     #[cfg(unix)]
     {
-        guard_unix_process_spawn(|| command.spawn())
+        spawn_unix_command_retrying_etxtbsy(command)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -25578,6 +25613,41 @@ mod tests {
                 std::fs::read(&redirected_path).expect("read redirected file"),
                 b"redirected"
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn spawn_unix_with_etxtbsy_retry_retries_transient_busy_only() {
+            let mut busy_attempts = 0usize;
+            let value = spawn_unix_with_etxtbsy_retry(|| {
+                busy_attempts += 1;
+                if busy_attempts < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(42usize)
+                }
+            })
+            .expect("transient ETXTBSY should succeed on retry");
+            assert_eq!(value, 42);
+            assert_eq!(busy_attempts, 3);
+
+            let mut not_found_attempts = 0usize;
+            let err = spawn_unix_with_etxtbsy_retry::<()>(|| {
+                not_found_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .expect_err("non-ETXTBSY error must fail immediately");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(not_found_attempts, 1);
+
+            let mut persistent_busy_attempts = 0usize;
+            let err = spawn_unix_with_etxtbsy_retry::<()>(|| {
+                persistent_busy_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            })
+            .expect_err("persistent ETXTBSY must exhaust bounded retries");
+            assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            assert_eq!(persistent_busy_attempts, 9);
         }
     }
 

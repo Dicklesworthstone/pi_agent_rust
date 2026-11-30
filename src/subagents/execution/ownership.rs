@@ -1015,7 +1015,10 @@ mod tests {
                     }
                 }
             });
-            assert!(result.pid.is_some(), "test must reach the actual OS spawn");
+            assert!(
+                result.pid.is_some(),
+                "test must reach the actual OS spawn: {result:?}"
+            );
             assert_killed(&result);
         }
 

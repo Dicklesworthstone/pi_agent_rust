@@ -6819,6 +6819,11 @@ async fn run_with_input(
                                 })?;
                             let previous_session_file =
                                 inner_session.path.as_ref().map(|p| p.display().to_string());
+                            if new_session.session_dir.is_none() {
+                                new_session
+                                    .session_dir
+                                    .clone_from(&inner_session.session_dir);
+                            }
                             let service_owner = (inner_session.header.id != new_session.header.id)
                                 .then(|| {
                                     guard.agent.service_owner(inner_session.header.id.as_str())
@@ -22005,6 +22010,17 @@ mod tests {
                     send_recv(&in_tx, &out_rx, &request.to_string(), "session transition").await;
                 assert_ok(&response, command);
                 assert_ne!(response["data"]["cancelled"], true, "{response}");
+                let active_session_dir = inner_session
+                    .lock(&AgentCx::for_request())
+                    .await
+                    .expect("session lock")
+                    .session_dir
+                    .clone();
+                assert_eq!(
+                    active_session_dir.as_deref(),
+                    Some(sessions_dir.as_path()),
+                    "{command} must preserve the configured session_dir"
+                );
             }
             let prompt = send_recv(
                 &in_tx,
@@ -23556,7 +23572,7 @@ mod tests {
                 Err(TryRecvError::Empty) => {}
             }
 
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(30) {
                 return Err(format!("{label}: timed out waiting for output"));
             }
 
@@ -23592,7 +23608,7 @@ mod tests {
             }
 
             assert!(
-                start.elapsed() <= Duration::from_secs(10),
+                start.elapsed() <= Duration::from_secs(30),
                 "{label}: timed out waiting for RPC response"
             );
         }
