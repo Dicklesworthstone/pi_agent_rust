@@ -557,11 +557,10 @@ fn assert_discovery_state(result: &Value, current: &str, expected: &[&str]) {
     expected.sort_unstable();
     assert_eq!(ids, expected);
     assert!(ids.contains(&current), "active model must be selectable");
-    assert_eq!(result["modes"]["currentModeId"], "code");
-    assert_eq!(result["modes"]["availableModes"][1]["id"], "plan");
-    let mode = config.iter().find(|option| option["id"] == "mode").unwrap();
-    assert_eq!(mode["category"], "mode");
-    assert_eq!(mode["currentValue"], "code");
+    // Discovery fixtures disable built-in tools (`no_tools = true`), so both
+    // legacy session modes and the `mode` config option stay hidden.
+    assert!(result.get("modes").is_none());
+    assert!(config.iter().all(|option| option["id"] != "mode"));
 }
 
 fn assert_discovery_update(transcript: &[Value], id: u64, session: &str, current: &str) {

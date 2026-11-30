@@ -3257,7 +3257,10 @@ mod tests {
     #[test]
     fn known_modules_glob_and_chokidar_partial() {
         assert_eq!(known_module_support("glob"), Some(ModuleSupport::Partial));
-        assert_eq!(known_module_support("chokidar"), Some(ModuleSupport::Partial));
+        assert_eq!(
+            known_module_support("chokidar"),
+            Some(ModuleSupport::Partial)
+        );
     }
 
     #[test]

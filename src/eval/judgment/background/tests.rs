@@ -969,6 +969,7 @@ struct Harness {
     _root: tempfile::TempDir,
     tool: EvalTool,
     host: Host,
+    scope: crate::jobs::JobSessionScope,
     provider: Arc<Fixture>,
 }
 
@@ -991,7 +992,7 @@ impl Harness {
         tool.completion_artifacts = root.path().join("artifacts");
         tool.bind_job_session_scope(scope.clone());
         let mut jobs = JobsTool::new();
-        jobs.bind_job_session_scope(scope);
+        jobs.bind_job_session_scope(scope.clone());
         Ok(Self {
             _root: root,
             tool,
@@ -1002,8 +1003,13 @@ impl Harness {
                 reads: AtomicUsize::new(0),
                 fail_read: None,
             },
+            scope,
             provider,
         })
+    }
+
+    fn hub(&self) -> Result<crate::agent_hub::SharedHub> {
+        self.scope.agent_hub_for_session(&self.host.owner)
     }
 
     fn invocation<'a>(
@@ -1146,9 +1152,18 @@ fn retained_fallback_keeps_images_schema_attempt_order_and_live_kernel_receipts(
     runtime().block_on(async {
         let factory = privacy;
         let mut invocation = configured_invocation(&harness, &factory, vec![auxiliary_binding(&backup)], crate::failover::FallbackOn::Any)?;
-        let ack = acknowledgment(invocation.start_background(&harness.tool, Operation::Completion,
-            json!({"prompt":"extract","images":["image.png"],"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}}))
-            .await.map_err(bridge_error)?)?;
+        let ack = acknowledgment(
+            crate::agent_hub::with_registry(
+                harness.hub()?,
+                invocation.start_background(
+                    &harness.tool,
+                    Operation::Completion,
+                    json!({"prompt":"extract","images":["image.png"],"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}}),
+                ),
+            )
+            .await
+            .map_err(bridge_error)?,
+        )?;
         assert_eq!(invocation.receipts.len(), 2, "reserve all candidate requests before launch");
         drop(invocation);
         provider_started(&backup).await?;
@@ -1854,9 +1869,18 @@ fn minimum_success_is_separate_from_all_items_succeeding() -> Result<()> {
         runtime().block_on(async {
             let factory = privacy;
             let mut invocation = harness.invocation(&factory)?;
-            let ack = acknowledgment(invocation.start_background(&harness.tool, Operation::Batch,
-                json!({"states":["first","second"],"questions":questions(),"concurrency":1,"min_ok":minimum}))
-                .await.map_err(bridge_error)?)?;
+            let ack = acknowledgment(
+                crate::agent_hub::with_registry(
+                    harness.hub()?,
+                    invocation.start_background(
+                        &harness.tool,
+                        Operation::Batch,
+                        json!({"states":["first","second"],"questions":questions(),"concurrency":1,"min_ok":minimum}),
+                    ),
+                )
+                .await
+                .map_err(bridge_error)?,
+            )?;
             let done = harness.settle(&ack).await?;
             assert_eq!(done.status, expected); // ubs:ignore -- Only the explicitly requested threshold changes aggregate success.
             let details = done.result.and_then(|result| result.details).ok_or_else(stopped)?;

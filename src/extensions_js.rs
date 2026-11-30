@@ -42357,7 +42357,8 @@ return checks;
             std::fs::write(&existing, "// AI! first chunk").expect("start chunked edit");
             clock.advance(50);
             runtime.tick().await.expect("observe first chunk");
-            std::fs::write(&existing, "// AI! finished growing source").expect("finish growing edit");
+            std::fs::write(&existing, "// AI! finished growing source")
+                .expect("finish growing edit");
             clock.advance(50);
             runtime.tick().await.expect("observe second chunk");
             for _ in 0..9 {
@@ -42479,7 +42480,10 @@ return checks;
             let result_path = result_file.to_string_lossy().replace('\\', "/");
             std::fs::write(&result_file, "{}").expect("publish result");
             clock.advance(50);
-            runtime.tick().await.expect("remaining subscriptions observe change");
+            runtime
+                .tick()
+                .await
+                .expect("remaining subscriptions observe change");
             let result = get_global_json(&runtime, "overlapWatch").await;
             assert_eq!(result["first"], json!([]));
             assert_eq!(result["second"], json!([["add", result_path]]));
@@ -42567,7 +42571,12 @@ return checks;
             errors.sort_unstable();
             assert_eq!(
                 errors,
-                vec!["add failure", "ready failure", "scan failure", "shared close failure"]
+                vec![
+                    "add failure",
+                    "ready failure",
+                    "scan failure",
+                    "shared close failure"
+                ]
             );
             assert_eq!(result["closed"], json!([true, true, true, true]));
             assert_eq!(result["scans"], json!(1));
@@ -42739,8 +42748,10 @@ return checks;
             assert_eq!(
                 result["events"],
                 json!([
-                    ["unlink", original_path], ["unlinkDir", root_path],
-                    ["addDir", root_path], ["add", recreated_path],
+                    ["unlink", original_path],
+                    ["unlinkDir", root_path],
+                    ["addDir", root_path],
+                    ["add", recreated_path],
                 ])
             );
             assert_eq!(result["errors"], json!([]));
@@ -42750,7 +42761,10 @@ return checks;
                 .expect("close root watcher");
             std::fs::write(&recreated, "after close").expect("write after close");
             clock.advance(500);
-            runtime.tick().await.expect("no root resurrection after close");
+            runtime
+                .tick()
+                .await
+                .expect("no root resurrection after close");
             assert_eq!(get_global_json(&runtime, "rootWatch").await, result);
             let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
             assert_eq!(closed["vfsWatchers"], json!(0));

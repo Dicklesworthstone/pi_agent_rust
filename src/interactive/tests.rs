@@ -924,21 +924,30 @@ fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() 
 fn classic_ask_escape_does_not_submit_selected_option() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
     let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
-    tool.register_channel_ui_request_for_tests("cancel-keyboard");
-    app.ask_tool = Some(tool);
+    let (ui_tx, mut ui_rx) = mpsc::channel(1);
+    tool.install_channel_ui(ui_tx);
+    app.ask_tool = Some(tool.clone());
     let request: crate::ask::AskRequest = serde_json::from_value(json!({
         "questions": [{"question":"Approve?","options":[{"label":"Yes"},{"label":"No"}]}]
     }))
     .unwrap();
-    app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
-        id: "cancel-keyboard".to_string(),
-        request,
-    }));
+    let mut pending = Box::pin(tool.prompt_installed(request));
+    let ui_request = runtime.block_on(async {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        ui_rx.try_recv().expect("real Ask reaches the UI")
+    });
+    let request_id = ui_request.id.clone();
+    app.handle_pi_message(PiMsg::AskUiRequest(ui_request));
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
     assert!(app.active_ask_ui.is_none());
+    assert!(!tool.channel_ui_request_is_pending(&request_id));
     assert_eq!(app.status_message.as_deref(), Some("Question dismissed"));
+    let response = runtime.block_on(pending).expect("dismissal delivered");
+    assert!(response.dismissed);
+    assert!(response.answers.is_empty());
 }
 
 #[test]

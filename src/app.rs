@@ -837,8 +837,7 @@ fn automatic_model_catalog(
     session: &Session,
     registry: &ModelRegistry,
 ) -> Result<Vec<ModelEntry>> {
-    let cwd =
-        crate::session_workdir::binding_path_from_entries(&session.header, &session.entries)?;
+    let cwd = crate::session_workdir::binding_path_from_entries(&session.header, &session.entries)?;
     let scope_override = config
         .model_scope_overrides
         .as_deref()
@@ -863,10 +862,12 @@ fn automatic_model_catalog(
     }
     let allowed = model_choices_for_workspace(registry.models().to_vec(), config, &cwd);
     if allowed.is_empty() && !registry.models().is_empty() {
-        let preference = config.default_provider.as_deref().map_or_else(
-            String::new,
-            |provider| format!(" while resolving configured default_provider '{provider}'"),
-        );
+        let preference = config
+            .default_provider
+            .as_deref()
+            .map_or_else(String::new, |provider| {
+                format!(" while resolving configured default_provider '{provider}'")
+            });
         bail!(
             "[MODEL_SCOPE_DISABLED] No models are allowed by provider settings{preference}. \
              Check disabled_providers and workspace model scope overrides, run pi --list-models, \
@@ -4390,9 +4391,14 @@ mod tests {
                 assert_eq!(selected.model_entry.model.provider, provider, "{source}");
                 assert_eq!(selected.model_entry.model.id, id, "{source}");
                 assert_eq!(selected.thinking_level, thinking, "{source}");
-                let warning = selected.fallback_message.expect("explain the removed model");
+                let warning = selected
+                    .fallback_message
+                    .expect("explain the removed model");
                 assert!(warning.contains("removed-custom/gone"), "{warning}");
-                assert!(warning.contains(&format!("Using {provider}/{id}.")), "{warning}");
+                assert!(
+                    warning.contains(&format!("Using {provider}/{id}.")),
+                    "{warning}"
+                );
             }
         }
     }
@@ -4483,7 +4489,11 @@ mod tests {
                         .expect("continuation fallback stays in scope");
                         assert_eq!(selected.model_entry.model.provider, "anthropic", "{source}");
                         assert_eq!(selected.model_entry.model.id, "first", "{source}");
-                        assert_eq!(selected.thinking_level, model::ThinkingLevel::High, "{source}");
+                        assert_eq!(
+                            selected.thinking_level,
+                            model::ThinkingLevel::High,
+                            "{source}"
+                        );
                         if missing_saved_model {
                             let warning = selected.fallback_message.expect("explain recovery");
                             assert!(warning.contains("removed-custom/gone"), "{warning}");
@@ -4658,7 +4668,12 @@ mod tests {
                 let mut cli = cli::Cli::parse_from(["pi", "--continue"]);
                 cli.api_key = explicit_key.then(|| "saved-provider-key".to_string());
                 let selected = select_model_and_thinking(
-                    &cli, &config, &session, &registry, &scope, Path::new("/tmp"),
+                    &cli,
+                    &config,
+                    &session,
+                    &registry,
+                    &scope,
+                    Path::new("/tmp"),
                 )
                 .expect("saved credentials recover within scope or use the explicit override");
                 if explicit_key {
@@ -4675,13 +4690,22 @@ mod tests {
                     assert_eq!(selected.model_entry.model.provider, "scope-provider");
                     assert_eq!(selected.model_entry.model.id, id);
                     assert_eq!(selected.thinking_level, thinking);
-                    let warning = selected.fallback_message.expect("explain missing credentials");
+                    let warning = selected
+                        .fallback_message
+                        .expect("explain missing credentials");
                     assert!(
                         warning.contains("Missing credentials for saved-custom/saved"),
                         "{warning}"
                     );
-                    assert!(warning.contains(&format!("scope-provider/{id}")), "{warning}");
-                    assert_eq!(warning.contains("for setup"), !ready_scoped_model, "{warning}");
+                    assert!(
+                        warning.contains(&format!("scope-provider/{id}")),
+                        "{warning}"
+                    );
+                    assert_eq!(
+                        warning.contains("for setup"),
+                        !ready_scoped_model,
+                        "{warning}"
+                    );
                     assert!(!warning.contains("openai-codex"), "{warning}");
                 }
             }
@@ -4718,36 +4742,43 @@ mod tests {
                 _ => unreachable!(),
             }
             let scope = resolve_startup_model_scope(
-                &cli, &session, &patterns, &registry, &config, dir.path(),
+                &cli,
+                &session,
+                &patterns,
+                &registry,
+                &config,
+                dir.path(),
             )
             .expect("the existing saved identity permits restore before credential recovery");
             assert!(scope.is_empty(), "{source}");
-            let error = select_model_and_thinking(
-                &cli, &config, &session, &registry, &scope, dir.path(),
-            )
-            .expect_err("an admitted-empty scope does not authorize another provider")
-            .to_string();
+            let error =
+                select_model_and_thinking(&cli, &config, &session, &registry, &scope, dir.path())
+                    .expect_err("an admitted-empty scope does not authorize another provider")
+                    .to_string();
             assert!(error.contains("[MODEL_SCOPE_EMPTY]"), "{source}: {error}");
             assert!(error.contains("scope-provider/saved"), "{error}");
 
             let requested_models = cli.models.clone();
             cli.models = Some(String::new());
-            let cleared = select_model_and_thinking(
-                &cli, &config, &session, &registry, &[], dir.path(),
-            )
-            .expect("an explicitly cleared CLI scope permits ordinary recovery");
+            let cleared =
+                select_model_and_thinking(&cli, &config, &session, &registry, &[], dir.path())
+                    .expect("an explicitly cleared CLI scope permits ordinary recovery");
             assert_eq!(cleared.model_entry.model.provider, "openai-codex");
 
             cli.models = requested_models;
             cli.api_key = Some("saved-provider-key".to_string());
             let scope = resolve_startup_model_scope(
-                &cli, &session, &patterns, &registry, &config, dir.path(),
+                &cli,
+                &session,
+                &patterns,
+                &registry,
+                &config,
+                dir.path(),
             )
             .expect("the explicit key admits the saved scoped destination");
-            let keyed = select_model_and_thinking(
-                &cli, &config, &session, &registry, &scope, dir.path(),
-            )
-            .expect("an explicit key keeps the restored destination");
+            let keyed =
+                select_model_and_thinking(&cli, &config, &session, &registry, &scope, dir.path())
+                    .expect("an explicit key keeps the restored destination");
             assert_eq!(keyed.model_entry.model.provider, "scope-provider");
             assert_eq!(keyed.model_entry.model.id, "saved");
             assert_eq!(keyed.thinking_level, model::ThinkingLevel::Low);
@@ -4793,7 +4824,10 @@ mod tests {
             )
             .expect_err("recovery cannot guess a directory for provider policy")
             .to_string();
-            assert!(error.contains("PI_SESSION_WORKDIR_BINDING_INVALID"), "{error}");
+            assert!(
+                error.contains("PI_SESSION_WORKDIR_BINDING_INVALID"),
+                "{error}"
+            );
         }
     }
 
@@ -4838,13 +4872,26 @@ mod tests {
             .to_string();
             assert!(scope_error.contains("[MODEL_SCOPE_EMPTY]"), "{scope_error}");
             let selected = select_model_and_thinking(
-                &cli, &config, &session, &registry, &[], Path::new("/tmp"),
+                &cli,
+                &config,
+                &session,
+                &registry,
+                &[],
+                Path::new("/tmp"),
             )
             .expect("a missing extension identity re-enters configured selection");
             assert_eq!(selected.model_entry.model.provider, "anthropic");
-            let warning = selected.fallback_message.expect("explain the lost extension");
-            assert!(warning.contains("Could not restore model open-router/shared"), "{warning}");
-            assert!(warning.contains("Using anthropic/claude-sonnet-4-6."), "{warning}");
+            let warning = selected
+                .fallback_message
+                .expect("explain the lost extension");
+            assert!(
+                warning.contains("Could not restore model open-router/shared"),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("Using anthropic/claude-sonnet-4-6."),
+                "{warning}"
+            );
         }
 
         let native_registry = registry_with_entries(vec![
@@ -4856,7 +4903,9 @@ mod tests {
             ("open-router", "shared", "openrouter"),
         ] {
             let restored = restore_model_from_session(provider, id, &native_registry);
-            let model = restored.model.expect("native ad-hoc IDs and undeclared aliases restore");
+            let model = restored
+                .model
+                .expect("native ad-hoc IDs and undeclared aliases restore");
             assert_eq!(model.model.provider, expected_provider);
             assert_eq!(model.model.id, id);
             assert!(restored.deferred_warning.is_none());
@@ -6744,8 +6793,13 @@ mod tests {
             assert_eq!(selection.model_entry.model.provider, "scoped-provider");
             assert_eq!(selection.thinking_level, model::ThinkingLevel::Low);
             if key.trim().is_empty() {
-                let warning = selection.fallback_message.expect("explain credential setup");
-                assert!(warning.contains("scoped-provider/scoped-private"), "{warning}");
+                let warning = selection
+                    .fallback_message
+                    .expect("explain credential setup");
+                assert!(
+                    warning.contains("scoped-provider/scoped-private"),
+                    "{warning}"
+                );
                 assert!(warning.contains("for setup"), "{warning}");
                 assert!(!warning.contains("other-provider"), "{warning}");
             } else {

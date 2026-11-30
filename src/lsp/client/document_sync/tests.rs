@@ -402,7 +402,7 @@ while True:
             let owner = AgentCx::for_request();
             rt.block_on(async {
                 let timeout = if mode == "timeout" {
-                    Duration::from_millis(30)
+                    Duration::from_millis(200)
                 } else {
                     Duration::from_secs(5)
                 };
@@ -599,7 +599,7 @@ while True:
 
             rt.block_on(async {
                 let timeout = if mode == "timeout" {
-                    Duration::from_millis(30)
+                    Duration::from_millis(200)
                 } else {
                     Duration::from_secs(5)
                 };

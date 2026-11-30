@@ -6922,7 +6922,7 @@ fn e2e_cli_native_tasks_collect_background_work_within_their_original_deadline()
                     build_anthropic_tool_use_chunks(
                         "bash",
                         &json!({
-                            "command":"printf '%s' $$ > delegated-job.pid; while [ ! -e release-delegated-job ]; do sleep 0.02; done; printf 'DELEGATED_JOB_FINISHED\\n'",
+                            "command":"printf '%s' $$ > delegated-job.pid.tmp && mv delegated-job.pid.tmp delegated-job.pid; while [ ! -e release-delegated-job ]; do sleep 0.02; done; printf 'DELEGATED_JOB_FINISHED\\n'",
                             "timeout":0
                         }),
                     ),
@@ -6999,7 +6999,20 @@ fn e2e_cli_native_tasks_collect_background_work_within_their_original_deadline()
                     }) {
                         continue;
                     }
-                    let pid = fs::read_to_string(&observed_job_pid).expect("job really started");
+                    let pid_deadline = Instant::now() + Duration::from_secs(2);
+                    let pid = loop {
+                        if let Ok(pid) = fs::read_to_string(&observed_job_pid)
+                            && !pid.trim().is_empty()
+                        {
+                            break pid;
+                        }
+                        assert!(
+                            Instant::now() < pid_deadline,
+                            "job really started: {} not written within 2s",
+                            observed_job_pid.display()
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    };
                     let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
                         .expect("background command remains alive while child is idle");
                     let fields: Vec<_> = stat

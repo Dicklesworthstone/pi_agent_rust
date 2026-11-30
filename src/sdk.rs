@@ -12460,16 +12460,25 @@ printf sdk-owned-command-key
                 .try_lock()
                 .unwrap()
                 .append_session_info(Some("pending despite accounting failure".to_string()));
-            let job = crate::jobs::spawn_background(
-                &owner,
-                tmp.path(),
-                None,
-                None,
-                "sleep 300",
-                Some(300),
-                None,
-            )
-            .expect("owned job before failed shutdown checkpoint");
+            let hub = handle
+                .session
+                .agent
+                .job_session_scope()
+                .agent_hub_for_session(&owner)
+                .expect("owned hub");
+            let job = {
+                let _scope = crate::agent_hub::enter_registry(Arc::clone(&hub));
+                crate::jobs::spawn_background(
+                    &owner,
+                    tmp.path(),
+                    None,
+                    None,
+                    "sleep 300",
+                    Some(300),
+                    None,
+                )
+                .expect("owned job before failed shutdown checkpoint")
+            };
 
             let report = handle.shutdown_owned_resources().await;
             assert!(!report.completed_cleanly());
@@ -12494,6 +12503,7 @@ printf sdk-owned-command-key
             assert!(budget.admit().is_err());
             assert!(!journal.exists(), "failed accounting must not be recreated");
             assert!(evidence.is_file());
+            let _scope = crate::agent_hub::enter_registry(hub);
             assert!(crate::jobs::list(&owner).unwrap().iter().any(|snapshot| {
                 snapshot.id == job.id && snapshot.status == crate::jobs::JobStatus::Killed.as_str()
             }));

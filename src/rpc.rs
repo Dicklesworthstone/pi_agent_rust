@@ -34185,7 +34185,9 @@ export default function init(pi) {
                 assert!(ask.channel_ui_request_is_pending(&request.id));
                 let mut state = controls.ask_state.lock().expect("bridge state");
                 assert!(state.forwarded.contains(&request.id));
-                state.prune(&ask, |_| panic!("a rejected answer must not cancel its card"));
+                state.prune(&ask, |_| {
+                    panic!("a rejected answer must not cancel its card")
+                });
             }
 
             // Pairing is by question ID, so clients may return answers in
@@ -34224,7 +34226,9 @@ export default function init(pi) {
             {
                 let mut state = controls.ask_state.lock().expect("bridge state");
                 assert!(state.forwarded.is_empty());
-                state.prune(&ask, |_| panic!("an answered card must not emit cancellation"));
+                state.prune(&ask, |_| {
+                    panic!("an answered card must not emit cancellation")
+                });
             }
             assert!(controls.route_response(&valid));
             let duplicate = parse_response(&out_rx.try_recv().expect("duplicate acknowledgement"));
@@ -34341,14 +34345,15 @@ export default function init(pi) {
             .forwarded
             .extend(["cancelled", "answered", "live"].map(str::to_string));
         for id in ["cancelled", "answered"] {
-            let _ = ask.respond_ui(
-                id,
-                crate::ask::AskResponse {
-                    answers: Vec::new(),
-                    dismissed: true,
-                },
-            )
-            .expect("dismissal is valid");
+            let _ = ask
+                .respond_ui(
+                    id,
+                    crate::ask::AskResponse {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    },
+                )
+                .expect("dismissal is valid");
         }
         // The normal ask_response path removes its ID while holding this
         // same state lock; only an abandoned wait emits cancellation.

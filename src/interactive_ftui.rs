@@ -4654,7 +4654,8 @@ impl PiFtuiModel {
                     // dismissed rather than deadlocking the pending tool.
                     self.send_ask_reply(request.id, Vec::new(), true);
                 } else {
-                    self.input_card_queue.push_back(QueuedInputCard::Ask(request));
+                    self.input_card_queue
+                        .push_back(QueuedInputCard::Ask(request));
                     self.activate_next_input_card();
                 }
             }
@@ -8583,9 +8584,9 @@ impl PiFtuiModel {
     /// must not clear another request's answer or the restored editor draft.
     fn retire_extension_request(&mut self, id: &str) {
         let queued_before = self.input_card_queue.len();
-        self.input_card_queue.retain(|card| {
-            !matches!(card, QueuedInputCard::Extension(request) if request.id == id)
-        });
+        self.input_card_queue.retain(
+            |card| !matches!(card, QueuedInputCard::Extension(request) if request.id == id),
+        );
         let removed_queued = self.input_card_queue.len() != queued_before;
         let released = self
             .active_ext
@@ -23533,7 +23534,10 @@ mod tests {
             "ask-overlap"
         );
         assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
-        assert!(reply_rx.try_recv().is_err(), "successor still needs an answer");
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "successor still needs an answer"
+        );
 
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let second = reply_rx.try_recv().expect("second answer");
@@ -23658,7 +23662,9 @@ mod tests {
                 assert_eq!(reply.request_id, "next");
                 assert!(!reply.response.dismissed);
             } else {
-                let reply = ext_rx.try_recv().expect("fresh press settles next extension");
+                let reply = ext_rx
+                    .try_recv()
+                    .expect("fresh press settles next extension");
                 assert_eq!(reply.id, "next");
                 assert_eq!(reply.cancelled, successor == "editor");
             }
@@ -23694,7 +23700,12 @@ mod tests {
         sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert_eq!(
-            ask_rx.try_recv().expect("selected options").response.answers[0].selected,
+            ask_rx
+                .try_recv()
+                .expect("selected options")
+                .response
+                .answers[0]
+                .selected,
             vec!["a", "b"]
         );
     }
@@ -25354,7 +25365,10 @@ mod tests {
         );
         assert_eq!(sim.model().active_ask.as_ref().unwrap().question_index, 1);
         assert!(sim.model().active_ext.is_none());
-        assert!(ask_rx.try_recv().is_err(), "all questions keep one queue slot");
+        assert!(
+            ask_rx.try_recv().is_err(),
+            "all questions keep one queue slot"
+        );
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let first = ask_rx.try_recv().expect("complete first Ask");
@@ -25374,7 +25388,10 @@ mod tests {
         );
         type_str(&mut sim, "yes");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-        assert_eq!(ext_rx.try_recv().expect("second card reply").id, "ext-second");
+        assert_eq!(
+            ext_rx.try_recv().expect("second card reply").id,
+            "ext-second"
+        );
         assert_eq!(
             sim.model().active_ask.as_ref().unwrap().request.id,
             "ask-third"
@@ -31778,13 +31795,14 @@ mod tests {
                     "input",
                     serde_json::json!({"title": "Reply"}),
                 )))),
-                "queued" => sim.model_mut().input_card_queue.push_back(
-                    QueuedInputCard::Extension(ext_request(
+                "queued" => sim
+                    .model_mut()
+                    .input_card_queue
+                    .push_back(QueuedInputCard::Extension(ext_request(
                         "completion-owner",
                         "input",
                         serde_json::json!({"title": "Reply"}),
-                    )),
-                ),
+                    ))),
                 "picker" => sim.send(PiFtuiMsg::Agent(PiMsg::MessagePicker {
                     fork: false,
                     messages: vec![(String::from("choice"), String::from("entry"))],
@@ -33384,7 +33402,11 @@ mod tests {
             directory.path(),
             &sender,
         );
-        let _ = ui.handle_agent(receiver.try_recv().expect("login refresh reaches the picker"));
+        let _ = ui.handle_agent(
+            receiver
+                .try_recv()
+                .expect("login refresh reaches the picker"),
+        );
         assert_eq!(
             ui.available_models,
             vec![
@@ -33426,7 +33448,11 @@ mod tests {
             directory.path(),
             &sender,
         );
-        let _ = ui.handle_agent(receiver.try_recv().expect("replacement removes retired rows"));
+        let _ = ui.handle_agent(
+            receiver
+                .try_recv()
+                .expect("replacement removes retired rows"),
+        );
         assert_eq!(ui.available_models, vec!["native-catalog-login/chat"]);
         assert_eq!(
             ui.model_names["native-catalog-login/chat"],

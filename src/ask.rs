@@ -1582,7 +1582,8 @@ mod tests {
                                     question_id: "second-question".into(),
                                     selected: Vec::new(),
                                     other: Some(
-                                        "Preserve the public API while changing the internals".into(),
+                                        "Preserve the public API while changing the internals"
+                                            .into(),
                                     ),
                                 }],
                                 dismissed: false,
@@ -2056,7 +2057,10 @@ mod tests {
             }
             let retired = rx.try_recv().expect("first request occupied the queue");
             assert!(!tool.channel_ui_request_is_pending(&retired.id));
-            assert!(rx.try_recv().is_err(), "close must prevent late publication");
+            assert!(
+                rx.try_recv().is_err(),
+                "close must prevent late publication"
+            );
             assert_eq!(tool.close_channel_ui(), 0);
         });
     }

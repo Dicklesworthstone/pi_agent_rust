@@ -1938,10 +1938,7 @@ impl PiApp {
                     if let Ok(mut shared) = self.model_entry_shared.lock() {
                         *shared = entry.clone();
                     }
-                    if error.is_none()
-                        && requested_is_current
-                        && request.thinking_only.is_none()
-                    {
+                    if error.is_none() && requested_is_current && request.thinking_only.is_none() {
                         if !self
                             .available_models
                             .iter()
@@ -3506,10 +3503,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             },
             dismissed,
         };
-        let delivered = self
-            .ask_tool
-            .as_ref()
-            .map_or(Ok(false), |tool| tool.respond_ui(&card.request.id, response));
+        let delivered = self.ask_tool.as_ref().map_or(Ok(false), |tool| {
+            tool.respond_ui(&card.request.id, response)
+        });
         match delivered {
             Ok(false) => {
                 self.status_message = Some("Ask request expired before the answer".to_string());

@@ -113,6 +113,27 @@ impl Fixture {
             })
     }
 
+    async fn execute_with_privacy(
+        &self,
+        input: Value,
+        privacy: crate::text_completion::AuxiliaryPrivacySnapshot,
+    ) -> crate::error::Result<crate::tools::ToolOutput> {
+        let protect = |parts: &[&str]| privacy.project_inputs(parts);
+        let snapshot = || privacy.clone();
+        self.tool
+            .execute_with_invocation(
+                "typed-worker-privacy",
+                input,
+                None,
+                crate::tools::ToolInvocationContext {
+                    protect: &protect,
+                    host: None,
+                    snapshot_privacy: &snapshot,
+                },
+            )
+            .await
+    }
+
     async fn wait(&self, id: &str, turn: u64) -> Value {
         self.call(
             json!({"operation":"worker_wait", "workerId":id, "turnId":turn, "timeoutMs":5000}),
@@ -778,14 +799,14 @@ fn invalid_pool_contracts_and_schema_privacy_fail_before_any_child_or_carrier() 
             crate::text_completion::AuxiliaryPrivacy::from_settings(None),
             &vault,
         );
-        let error = worker::pool::execute(
-            &fixture.tool,
-            json!({"operation":"pool_start","agent":"typed","tasks":["valid"],
-                "outputSchema":{"type":"string","description":secret}}),
-            privacy,
-        )
-        .await
-        .unwrap_err();
+        let error = fixture
+            .execute_with_privacy(
+                json!({"operation":"pool_start","agent":"typed","tasks":["valid"],
+                    "outputSchema":{"type":"string","description":secret}}),
+                privacy,
+            )
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -870,18 +891,19 @@ fn typed_pool_reads_refuse_privacy_changes_and_later_batches_keep_that_floor() -
             json!({"operation":"pool_wait","poolId":pool,"itemId":1,"timeoutMs":0}),
             json!({"operation":"pool_drain","poolId":pool}),
         ] {
-            let error = worker::pool::execute(&fixture.tool, input, privacy.clone())
+            let error = fixture
+                .execute_with_privacy(input, privacy.clone())
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("PI_SUBAGENT_POOL_PRIVACY"));
             assert!(!error.to_string().contains(secret));
         }
-        worker::pool::execute(
-            &fixture.tool,
-            json!({"operation":"pool_push","poolId":pool,"tasks":["secret"]}),
-            privacy,
-        )
-        .await?;
+        fixture
+            .execute_with_privacy(
+                json!({"operation":"pool_push","poolId":pool,"tasks":["secret"]}),
+                privacy,
+            )
+            .await?;
         let second = wait_item(&fixture, pool, 2).await;
         assert_eq!(second["item"]["status"], "failed");
         assert_eq!(second["item"]["result"]["isError"], true);

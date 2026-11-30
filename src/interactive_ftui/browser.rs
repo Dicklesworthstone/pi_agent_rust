@@ -217,7 +217,7 @@ impl PiFtuiModel {
             && self.busy.is_none()
             && self.active_ask.is_none()
             && self.active_ext.is_none()
-            && self.ext_queue.is_empty()
+            && self.input_card_queue.is_empty()
             && self.login_pending.is_none()
             && self.picker.is_none()
             && !self.custom_overlay_open()

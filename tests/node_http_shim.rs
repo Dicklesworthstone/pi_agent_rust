@@ -1038,16 +1038,20 @@ fn response_defaults_to_200() {
 
 #[test]
 fn request_emits_finish_on_end() {
-    let result = eval_http(
-        r"(() => {
+    let result = eval_http_mock(
+        r#"return Promise.resolve({ status: 200, headers: {}, body: "" });"#,
+        r"
         let finished = false;
         const req = http.request({ hostname: 'example.com', path: '/' });
         req.on('finish', () => { finished = true; });
         req.end();
-        return String(finished);
-    })()",
+        const syncFinished = finished;
+        queueMicrotask(() => {
+            resolve({ result: `${syncFinished},${finished}` });
+        });
+        ",
     );
-    assert_eq!(result, "true");
+    assert_eq!(result, "false,true");
 }
 
 // ─── end() with callback ────────────────────────────────────────────────────
@@ -1281,7 +1285,7 @@ fn fetch_releases_bodyless_http_responses_at_headers() {
                     is_final: false,
                 },
             );
-            runtime.tick().await.expect("deliver headers");
+            while runtime.tick().await.expect("deliver headers").ran_macrotask {}
             runtime.drain_microtasks().await.expect("finish response");
             assert!(!runtime.is_hostcall_active(id), "{method} {status}");
             assert_eq!(

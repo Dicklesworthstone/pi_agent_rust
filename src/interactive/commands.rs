@@ -1485,15 +1485,20 @@ impl PiApp {
         };
         // Reload after acquiring the owner: an older deferred logout must not
         // publish credentials from before a more recent login or removal.
-        let auth = crate::auth::AuthStorage::load(request.auth_path.clone()).and_then(|mut auth| {
-            auth.set_command_working_directory(&self.cwd)?;
-            Ok(auth)
-        });
+        let auth =
+            crate::auth::AuthStorage::load(request.auth_path.clone()).and_then(|mut auth| {
+                auth.set_command_working_directory(&self.cwd)?;
+                Ok(auth)
+            });
         let auth = match auth {
             Ok(auth) => auth,
             Err(error) => {
                 drop(agent);
-                if self.session_action_admission.origin_source().accepts(&request.origin) {
+                if self
+                    .session_action_admission
+                    .origin_source()
+                    .accepts(&request.origin)
+                {
                     self.status_message = Some(format!(
                         "{} Could not refresh credentials: {error}. Input is retained until credentials can be refreshed.",
                         request.status_prefix
@@ -1513,7 +1518,11 @@ impl PiApp {
             .unwrap_or_else(|| self.model_entry.clone());
         let registry = agent.handle.session().model_registry_snapshot();
         drop(agent);
-        if !self.session_action_admission.origin_source().accepts(&request.origin) {
+        if !self
+            .session_action_admission
+            .origin_source()
+            .accepts(&request.origin)
+        {
             // Auth is global, but an old action cannot select a new session's
             // model or claim its draft, queue, status, or foreground owner.
             self.pending_credential_sync = None;
@@ -7748,7 +7757,9 @@ mod tests {
         let original_bytes = std::fs::read(&path).unwrap();
         let provider = app.agent.try_lock().unwrap().provider();
         let gate = app.session_action_admission.clone();
-        let held = runtime().block_on(gate.acquire(&Cx::for_testing())).unwrap();
+        let held = runtime()
+            .block_on(gate.acquire(&Cx::for_testing()))
+            .unwrap();
         app.input.set_value("unfinished draft");
         app.pending_inputs
             .push_back(PendingInput::Text("queued work".to_string()));
@@ -7756,11 +7767,22 @@ mod tests {
             app.handle_slash_logout_with_auth_path("dummy", &auth_path)
                 .is_none()
         );
-        assert!(AuthStorage::load(auth_path.clone()).unwrap().get("dummy").is_none());
-        let request = app.model_selection.as_ref().expect("durable recovery owner");
+        assert!(
+            AuthStorage::load(auth_path.clone())
+                .unwrap()
+                .get("dummy")
+                .is_none()
+        );
+        let request = app
+            .model_selection
+            .as_ref()
+            .expect("durable recovery owner");
         assert_eq!(request.source, "auth-sync");
         assert!(super::model_entry_matches(&request.selected, &local));
-        assert!(app.pending_credential_sync.is_none(), "selection now owns admission");
+        assert!(
+            app.pending_credential_sync.is_none(),
+            "selection now owns admission"
+        );
         assert_eq!(
             app.available_models[0].api_key.as_deref(),
             Some("revoked-test-key"),
@@ -7770,7 +7792,12 @@ mod tests {
         assert_eq!(app.input.value(), "unfinished draft");
         assert_eq!(app.pending_inputs.len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
-        assert!(!app.status_message.as_deref().unwrap().contains("Switched model:"));
+        assert!(
+            !app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Switched model:")
+        );
         assert!(app.submit_message("unfinished draft").is_none());
         assert_eq!(app.input.value(), "unfinished draft");
         assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
@@ -7784,20 +7811,31 @@ mod tests {
         assert_eq!(app.model_selection.as_ref().unwrap().source, "auth-sync");
         drop(held);
         let event = manual_selection_completion(&mut events);
-        assert!(matches!(&event, PiMsg::ModelSelectionFinished { error: None, .. }));
-        assert!(app.handle_pi_message(event).is_some(), "queued work may resume after save");
+        assert!(matches!(
+            &event,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
+        assert!(
+            app.handle_pi_message(event).is_some(),
+            "queued work may resume after save"
+        );
         assert!(app.model_selection.is_none());
         assert_eq!(app.input.value(), "unfinished draft");
         assert_eq!(app.pending_inputs.len(), 1);
         assert_eq!(app.model, "recovery-local/local-chat");
         let status = app.status_message.as_deref().unwrap();
-        assert!(status.contains("Removed stored credentials for dummy."), "{status}");
+        assert!(
+            status.contains("Removed stored credentials for dummy."),
+            "{status}"
+        );
         assert!(status.contains("Switched model:"), "{status}");
         let agent = app.agent.try_lock().unwrap();
         assert!(!Arc::ptr_eq(&provider, &agent.provider()));
         assert!(agent.stream_options().api_key.is_none());
         drop(agent);
-        let reopened = runtime().block_on(Session::open(&path.display().to_string())).unwrap();
+        let reopened = runtime()
+            .block_on(Session::open(&path.display().to_string()))
+            .unwrap();
         assert_eq!(
             reopened.effective_model_for_current_path(),
             Some(("recovery-local".to_string(), "local-chat".to_string()))
@@ -7853,10 +7891,15 @@ mod tests {
         app.input.set_value("preserved draft");
         app.pending_inputs
             .push_back(PendingInput::Text("queued work".to_string()));
-        assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_none()
+        );
         let event = manual_selection_completion(&mut events);
         let error = match &event {
-            PiMsg::ModelSelectionFinished { error: Some(error), .. } => error.clone(),
+            PiMsg::ModelSelectionFinished {
+                error: Some(error), ..
+            } => error.clone(),
             other => panic!("recovery must report its failed save: {other:?}"),
         };
         assert!(app.handle_pi_message(event).is_none());
@@ -7866,15 +7909,29 @@ mod tests {
         assert_eq!(app.input.value(), "preserved draft");
         assert_eq!(app.pending_inputs.len(), 1);
         assert!(app.status_message.as_deref().unwrap().contains(&error));
-        assert!(!app.status_message.as_deref().unwrap().contains("Switched model:"));
+        assert!(
+            !app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Switched model:")
+        );
         assert!(AuthStorage::load(auth_path).unwrap().get("dummy").is_none());
         let agent = app.agent.try_lock().unwrap();
         assert!(Arc::ptr_eq(&provider, &agent.provider()));
-        assert_eq!(agent.handle.model(), ("dummy".to_string(), "dummy-model".to_string()));
-        assert!(agent.stream_options().api_key.is_none(), "revocation still takes effect");
+        assert_eq!(
+            agent.handle.model(),
+            ("dummy".to_string(), "dummy-model".to_string())
+        );
+        assert!(
+            agent.stream_options().api_key.is_none(),
+            "revocation still takes effect"
+        );
         assert_eq!(agent.stream_options().max_tokens, max_tokens);
         assert_eq!(agent.handle.thinking_level(), thinking);
-        assert_eq!(agent.handle.compaction_settings().context_window_tokens, compaction);
+        assert_eq!(
+            agent.handle.compaction_settings().context_window_tokens,
+            compaction
+        );
         assert_eq!(agent.handle.prewalk_target(), prewalk.as_ref());
         assert!(
             agent
@@ -7914,20 +7971,36 @@ mod tests {
                     .session()
                     .provider_admission_gate()
                     .block("unresolved persistence failure".to_string());
-                assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+                assert!(
+                    app.handle_slash_logout_with_auth_path("", &auth_path)
+                        .is_none()
+                );
             } else {
                 let cancelled = Cx::for_testing();
                 cancelled.set_cancel_requested(true);
                 let _ambient = Cx::set_current(Some(cancelled));
-                assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+                assert!(
+                    app.handle_slash_logout_with_auth_path("", &auth_path)
+                        .is_none()
+                );
             }
             assert!(app.model_selection.is_none());
-            assert!(app.pending_credential_sync.is_some(), "failed recovery remains admitted");
-            assert!(!app.pending_inputs_paused_by_model_selection, "auth has its own owner");
+            assert!(
+                app.pending_credential_sync.is_some(),
+                "failed recovery remains admitted"
+            );
+            assert!(
+                !app.pending_inputs_paused_by_model_selection,
+                "auth has its own owner"
+            );
             assert!(events.try_recv().is_err());
             let status = app.status_message.as_deref().unwrap();
             assert!(
-                status.contains(if quarantine { "quarantined" } else { "Cancelled" }),
+                status.contains(if quarantine {
+                    "quarantined"
+                } else {
+                    "Cancelled"
+                }),
                 "{status}"
             );
             assert_eq!(app.pending_inputs.len(), 1);
@@ -7964,13 +8037,12 @@ mod tests {
                     app.config.disabled_providers = Some(vec![" RECOVERY-LOCAL ".into()]);
                 }
                 "workspace-disabled" => {
-                    app.config.model_scope_overrides = Some(vec![
-                        crate::config::ModelScopeOverride {
+                    app.config.model_scope_overrides =
+                        Some(vec![crate::config::ModelScopeOverride {
                             path: directory.path().display().to_string(),
                             enabled_models: None,
                             disabled_providers: Some(vec!["recovery-local".into()]),
-                        },
-                    ]);
+                        }]);
                 }
                 "embedder-scope" => {
                     app.config.enabled_models = None;
@@ -7978,33 +8050,43 @@ mod tests {
                 }
                 "explicit-empty" => {
                     app.model_scope = vec![app.model_entry.clone()];
-                    app.config.model_scope_overrides = Some(vec![
-                        crate::config::ModelScopeOverride {
+                    app.config.model_scope_overrides =
+                        Some(vec![crate::config::ModelScopeOverride {
                             path: directory.path().display().to_string(),
                             enabled_models: Some(vec!["dummy/dummy-model".into()]),
                             disabled_providers: None,
-                        },
-                    ]);
+                        }]);
                 }
                 _ => unreachable!(),
             }
             app.input.set_value("draft");
             app.pending_inputs.push_back(PendingInput::Continue);
-            assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+            assert!(
+                app.handle_slash_logout_with_auth_path("", &auth_path)
+                    .is_none()
+            );
             if policy == "explicit-empty" {
                 assert!(super::model_entry_matches(
                     &app.model_selection.as_ref().unwrap().selected,
                     &local
                 ));
                 let completion = manual_selection_completion(&mut events);
-                assert!(matches!(&completion, PiMsg::ModelSelectionFinished { error: None, .. }));
+                assert!(matches!(
+                    &completion,
+                    PiMsg::ModelSelectionFinished { error: None, .. }
+                ));
                 let _ = app.handle_pi_message(completion);
                 assert!(app.pending_credential_sync.is_none());
             } else {
                 assert!(app.model_selection.is_none(), "{policy}");
                 assert!(app.pending_credential_sync.is_some(), "{policy}");
                 assert!(events.try_recv().is_err(), "{policy}");
-                assert!(app.status_message.as_deref().unwrap().contains("scope and provider"));
+                assert!(
+                    app.status_message
+                        .as_deref()
+                        .unwrap()
+                        .contains("scope and provider")
+                );
                 assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
                 assert!(app.submit_message("draft").is_none());
                 assert_eq!(app.model, "dummy/dummy-model");
@@ -8076,11 +8158,14 @@ mod tests {
                 device_code: None,
                 redirect_uri: None,
             });
-            assert!(app.handle_pi_message(PiMsg::LoginFinished {
-                attempt_id: id,
-                error: None,
-                retry: false,
-            }).is_none());
+            assert!(
+                app.handle_pi_message(PiMsg::LoginFinished {
+                    attempt_id: id,
+                    error: None,
+                    retry: false,
+                })
+                .is_none()
+            );
             assert!(app.login_attempt.is_none());
             if current_ready {
                 assert!(app.model_selection.is_none());
@@ -8089,15 +8174,21 @@ mod tests {
                 assert_eq!(app.model, "dummy/dummy-model");
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 app.refresh_runtime_model_choices().unwrap();
-                assert!(app.available_models.iter().any(|entry| {
-                    super::model_entry_matches(entry, &target)
-                        && entry.api_key.as_deref() == Some("new-provider-test-key")
-                }), "native selectors must discover newly authenticated models");
+                assert!(
+                    app.available_models.iter().any(|entry| {
+                        super::model_entry_matches(entry, &target)
+                            && entry.api_key.as_deref() == Some("new-provider-test-key")
+                    }),
+                    "native selectors must discover newly authenticated models"
+                );
             } else {
-                assert!(super::model_entry_matches(
-                    &app.model_selection.as_ref().unwrap().selected,
-                    &target
-                ), "the just-authenticated provider precedes the already-ready local fallback");
+                assert!(
+                    super::model_entry_matches(
+                        &app.model_selection.as_ref().unwrap().selected,
+                        &target
+                    ),
+                    "the just-authenticated provider precedes the already-ready local fallback"
+                );
                 assert!(
                     runtime()
                         .block_on(app.settle_model_selection_for_test(&mut events))
@@ -8126,26 +8217,48 @@ mod tests {
             app.input.set_value("retained foreground draft");
             let owner = Arc::clone(&app.agent);
             let held = owner.try_lock().unwrap();
-            assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_some());
+            assert!(
+                app.handle_slash_logout_with_auth_path("", &auth_path)
+                    .is_some()
+            );
             let request_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
-            assert!(app.handle_pi_message(PiMsg::SessionEventRetry {
-                event: Box::new(PiMsg::CredentialUpdated { request_id: request_id.clone() }),
-                attempts_remaining: 0,
-            }).is_none());
-            assert!(app.pending_credential_sync.is_some(), "retry exhaustion retains admission");
+            assert!(
+                app.handle_pi_message(PiMsg::SessionEventRetry {
+                    event: Box::new(PiMsg::CredentialUpdated {
+                        request_id: request_id.clone()
+                    }),
+                    attempts_remaining: 0,
+                })
+                .is_none()
+            );
+            assert!(
+                app.pending_credential_sync.is_some(),
+                "retry exhaustion retains admission"
+            );
             assert!(app.submit_message("retained foreground draft").is_none());
             assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
             assert_eq!(app.pending_inputs.len(), 1);
             assert_eq!(app.input.value(), "retained foreground draft");
-            assert_eq!(held.stream_options().api_key.as_deref(), Some("revoked-test-key"));
+            assert_eq!(
+                held.stream_options().api_key.as_deref(),
+                Some("revoked-test-key")
+            );
             // A newer file revision arrives while the owner is still busy.
             let mut latest = AuthStorage::load(auth_path.clone()).unwrap();
-            latest.set("dummy", AuthCredential::ApiKey { key: "newest-test-key".to_string() });
+            latest.set(
+                "dummy",
+                AuthCredential::ApiKey {
+                    key: "newest-test-key".to_string(),
+                },
+            );
             latest.save().unwrap();
             drop(held);
-            assert!(app.handle_pi_message(PiMsg::CredentialUpdated {
-                request_id: request_id.clone(),
-            }).is_some());
+            assert!(
+                app.handle_pi_message(PiMsg::CredentialUpdated {
+                    request_id: request_id.clone(),
+                })
+                .is_some()
+            );
             assert!(app.pending_credential_sync.is_none());
             assert!(app.model_selection.is_none());
             assert_eq!(app.pending_inputs_paused_by_model_selection, model_paused);
@@ -8153,13 +8266,31 @@ mod tests {
             assert!(app.pending_inputs_paused_by_plan_control);
             assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
             assert_eq!(app.pending_inputs.len(), 1);
-            assert_eq!(app.agent.try_lock().unwrap().stream_options().api_key.as_deref(),
-                Some("newest-test-key"));
-            assert!(!app.status_message.as_deref().unwrap().contains("still busy"));
+            assert_eq!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .stream_options()
+                    .api_key
+                    .as_deref(),
+                Some("newest-test-key")
+            );
+            assert!(
+                !app.status_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("still busy")
+            );
             assert!(events.try_recv().is_err());
             let status = app.status_message.clone();
-            assert!(app.handle_pi_message(PiMsg::CredentialUpdated { request_id }).is_none());
-            assert_eq!(app.status_message, status, "a retired timer has no authority");
+            assert!(
+                app.handle_pi_message(PiMsg::CredentialUpdated { request_id })
+                    .is_none()
+            );
+            assert_eq!(
+                app.status_message, status,
+                "a retired timer has no authority"
+            );
             assert_eq!(app.input.value(), "retained foreground draft");
         }
     }
@@ -8169,12 +8300,18 @@ mod tests {
         let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
         let owner = Arc::clone(&app.agent);
         let held = owner.try_lock().unwrap();
-        assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_some());
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_some()
+        );
         let request_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
-        assert!(app.handle_pi_message(PiMsg::SessionEventRetry {
-            event: Box::new(PiMsg::CredentialUpdated { request_id }),
-            attempts_remaining: 0,
-        }).is_none());
+        assert!(
+            app.handle_pi_message(PiMsg::SessionEventRetry {
+                event: Box::new(PiMsg::CredentialUpdated { request_id }),
+                attempts_remaining: 0,
+            })
+            .is_none()
+        );
         std::fs::write(&auth_path, "{invalid auth").unwrap();
         drop(held);
         let content = vec![
@@ -8189,15 +8326,23 @@ mod tests {
         let messages = app.messages.len();
         assert!(app.submit_message("retained draft").is_none());
         assert!(app.pending_credential_sync.is_some());
-        assert!(app.status_message.as_deref().unwrap().contains("Could not refresh credentials"));
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Could not refresh credentials")
+        );
         assert_eq!(app.input.value(), "retained draft");
         assert_eq!(app.history.entries().len(), history);
         assert_eq!(app.messages.len(), messages);
-        assert!(app.submit_content_with_display_and_keyword_source(
-            content.clone(),
-            "attached prompt",
-            Some("original keyword source".to_string()),
-        ).is_none());
+        assert!(
+            app.submit_content_with_display_and_keyword_source(
+                content.clone(),
+                "attached prompt",
+                Some("original keyword source".to_string()),
+            )
+            .is_none()
+        );
         assert!(matches!(app.pending_inputs.back(),
             Some(PendingInput::ContentWithKeywordSource { content: queued, keyword_scan_source })
                 if serde_json::to_value(queued).unwrap() == serde_json::to_value(&content).unwrap()
@@ -8229,10 +8374,20 @@ mod tests {
         assert_eq!(app.history.entries().len(), history);
         assert_eq!(app.messages.len(), messages);
         let completion = manual_selection_completion(&mut events);
-        assert!(matches!(&completion, PiMsg::ModelSelectionFinished { error: None, .. }));
+        assert!(matches!(
+            &completion,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
         let _ = app.handle_pi_message(completion);
         assert_eq!(app.model, "recovery-local/local-chat");
-        assert!(app.agent.try_lock().unwrap().stream_options().api_key.is_none());
+        assert!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .stream_options()
+                .api_key
+                .is_none()
+        );
         assert_eq!(format!("{:?}", app.pending_inputs), queue);
     }
 
@@ -8241,32 +8396,50 @@ mod tests {
         let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
         let owner = Arc::clone(&app.agent);
         let held = owner.try_lock().unwrap();
-        assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_some());
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_some()
+        );
         let retired_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
-        assert!(app.schedule_credential_sync(
-            "dummy".to_string(),
-            auth_path.clone(),
-            "Newest credential update.".to_string(),
-        ).is_some());
+        assert!(
+            app.schedule_credential_sync(
+                "dummy".to_string(),
+                auth_path.clone(),
+                "Newest credential update.".to_string(),
+            )
+            .is_some()
+        );
         let current_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
         assert_ne!(retired_id, current_id);
         app.session_action_admission.advance_generation();
         app.status_message = Some("new session owns the display".to_string());
         app.input.set_value("new session draft");
-        app.pending_inputs.push_back(PendingInput::Text("new session work".to_string()));
+        app.pending_inputs
+            .push_back(PendingInput::Text("new session work".to_string()));
         app.pending_inputs_paused_by_model_selection = true;
-        assert!(app.handle_pi_message(PiMsg::SessionEventRetry {
-            event: Box::new(PiMsg::CredentialUpdated { request_id: retired_id }),
-            attempts_remaining: 0,
-        }).is_none());
+        assert!(
+            app.handle_pi_message(PiMsg::SessionEventRetry {
+                event: Box::new(PiMsg::CredentialUpdated {
+                    request_id: retired_id
+                }),
+                attempts_remaining: 0,
+            })
+            .is_none()
+        );
         assert_eq!(app.pending_credential_sync.as_ref().unwrap().id, current_id);
         std::fs::write(&auth_path, "{invalid auth").unwrap();
         drop(held);
-        assert!(app.handle_pi_message(PiMsg::CredentialUpdated {
-            request_id: current_id.clone(),
-        }).is_none());
+        assert!(
+            app.handle_pi_message(PiMsg::CredentialUpdated {
+                request_id: current_id.clone(),
+            })
+            .is_none()
+        );
         assert!(app.pending_credential_sync.is_some());
-        assert_eq!(app.status_message.as_deref(), Some("new session owns the display"));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("new session owns the display")
+        );
         AuthStorage::empty_at(auth_path).save().unwrap();
         assert!(
             app.handle_pi_message(PiMsg::CredentialUpdated {
@@ -8274,11 +8447,27 @@ mod tests {
             })
             .is_none()
         );
-        assert!(app.pending_credential_sync.is_none(), "revocation still reaches the new owner");
-        assert!(app.model_selection.is_none(), "old auth intent cannot select its model");
+        assert!(
+            app.pending_credential_sync.is_none(),
+            "revocation still reaches the new owner"
+        );
+        assert!(
+            app.model_selection.is_none(),
+            "old auth intent cannot select its model"
+        );
         assert_eq!(app.model, "dummy/dummy-model");
-        assert!(app.agent.try_lock().unwrap().stream_options().api_key.is_none());
-        assert_eq!(app.status_message.as_deref(), Some("new session owns the display"));
+        assert!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .stream_options()
+                .api_key
+                .is_none()
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("new session owns the display")
+        );
         assert_eq!(app.input.value(), "new session draft");
         assert_eq!(app.pending_inputs.len(), 1);
         assert!(app.pending_inputs_paused_by_model_selection);
@@ -8291,26 +8480,47 @@ mod tests {
         app.config.enabled_models = Some(vec!["dummy/dummy-model".to_string()]);
         app.pending_inputs_paused_by_time_cap = true;
         app.pending_inputs.push_back(PendingInput::Continue);
-        assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_none()
+        );
         assert!(app.pending_credential_sync.is_some());
         assert!(!app.pending_inputs_paused_by_model_selection);
         let mut auth = AuthStorage::load(auth_path.clone()).unwrap();
-        auth.set("dummy", AuthCredential::ApiKey { key: "restored-test-key".to_string() });
+        auth.set(
+            "dummy",
+            AuthCredential::ApiKey {
+                key: "restored-test-key".to_string(),
+            },
+        );
         auth.save().unwrap();
-        assert!(app.schedule_credential_sync(
-            "dummy".to_string(),
-            auth_path,
-            "Restored credentials for dummy.".to_string(),
-        ).is_some());
+        assert!(
+            app.schedule_credential_sync(
+                "dummy".to_string(),
+                auth_path,
+                "Restored credentials for dummy.".to_string(),
+            )
+            .is_some()
+        );
         assert!(app.pending_credential_sync.is_none());
         assert!(app.model_selection.is_none());
         assert!(!app.pending_inputs_paused_by_model_selection);
         assert!(app.pending_inputs_paused_by_time_cap);
         assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
         assert_eq!(app.pending_inputs.len(), 1);
-        assert_eq!(app.agent.try_lock().unwrap().stream_options().api_key.as_deref(),
-            Some("restored-test-key"));
-        assert_eq!(app.status_message.as_deref(), Some("Restored credentials for dummy."));
+        assert_eq!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .stream_options()
+                .api_key
+                .as_deref(),
+            Some("restored-test-key")
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Restored credentials for dummy.")
+        );
         assert!(events.try_recv().is_err());
     }
 
@@ -8320,11 +8530,17 @@ mod tests {
         app.config.enabled_models = Some(vec!["dummy/dummy-model".to_string()]);
         app.input.set_value("retained draft");
         app.pending_inputs.push_back(PendingInput::Continue);
-        assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_none()
+        );
         assert!(app.pending_credential_sync.is_some());
         assert!(app.handle_slash_model("").is_none());
         assert!(app.model_selector.is_some());
-        assert!(app.pending_credential_sync.is_some(), "opening a picker is not a handoff");
+        assert!(
+            app.pending_credential_sync.is_some(),
+            "opening a picker is not a handoff"
+        );
         assert!(
             app.available_models
                 .iter()
@@ -8334,11 +8550,19 @@ mod tests {
                 .is_none(),
             "picker metadata must lose its cached stored key"
         );
-        assert!(app.handle_model_selector_key(&KeyMsg::from_type(KeyType::Esc)).is_none());
+        assert!(
+            app.handle_model_selector_key(&KeyMsg::from_type(KeyType::Esc))
+                .is_none()
+        );
         assert!(app.model_selector.is_none());
         assert!(app.pending_credential_sync.is_some());
         assert!(app.handle_slash_model("dummy/dummy-model").is_none());
-        assert!(app.status_message.as_deref().unwrap().contains("Missing credentials"));
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Missing credentials")
+        );
         assert!(app.pending_credential_sync.is_some());
         assert!(app.model_selection.is_none());
         assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
@@ -8348,11 +8572,17 @@ mod tests {
         assert!(app.history.entries().is_empty());
         assert!(events.try_recv().is_err());
         // An explicit choice may repair the session outside automatic scope.
-        assert!(app.handle_slash_model("recovery-local/local-chat").is_none());
+        assert!(
+            app.handle_slash_model("recovery-local/local-chat")
+                .is_none()
+        );
         assert!(app.pending_credential_sync.is_none());
         assert!(app.model_selection.is_some());
         let completion = manual_selection_completion(&mut events);
-        assert!(matches!(&completion, PiMsg::ModelSelectionFinished { error: None, .. }));
+        assert!(matches!(
+            &completion,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
         let _ = app.handle_pi_message(completion);
         assert_eq!(app.model, "recovery-local/local-chat");
         assert_eq!(app.input.value(), "retained draft");
@@ -8383,7 +8613,10 @@ mod tests {
             }
             let path = app.session.try_lock().unwrap().path.clone().unwrap();
             let bytes = std::fs::read(&path).unwrap();
-            assert!(app.handle_slash_logout_with_auth_path("", &auth_path).is_none());
+            assert!(
+                app.handle_slash_logout_with_auth_path("", &auth_path)
+                    .is_none()
+            );
             assert!(app.pending_credential_sync.is_none(), "{kind}");
             assert!(app.model_selection.is_none(), "{kind}");
             assert!(events.try_recv().is_err());
@@ -8394,7 +8627,15 @@ mod tests {
                 "credential-free" => None,
                 _ => unreachable!(),
             };
-            assert_eq!(app.agent.try_lock().unwrap().stream_options().api_key.as_deref(), expected);
+            assert_eq!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .stream_options()
+                    .api_key
+                    .as_deref(),
+                expected
+            );
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
@@ -8492,7 +8733,9 @@ mod tests {
                 .block_on(Session::open(&path.display().to_string()))
                 .unwrap();
             assert_eq!(
-                reopened.effective_thinking_level_for_current_path().as_deref(),
+                reopened
+                    .effective_thinking_level_for_current_path()
+                    .as_deref(),
                 Some("high")
             );
             assert_eq!(
@@ -8592,8 +8835,7 @@ mod tests {
             let event = manual_selection_completion(&mut events);
             let failure = match &event {
                 PiMsg::ModelSelectionFinished {
-                    error: Some(error),
-                    ..
+                    error: Some(error), ..
                 } => error.clone(),
                 other => panic!("expected a failed thinking save: {other:?}"),
             };
@@ -8647,7 +8889,9 @@ mod tests {
             let path = app.session.try_lock().unwrap().path.clone().unwrap();
             let original_bytes = std::fs::read(&path).unwrap();
             let gate = app.session_action_admission.clone();
-            let held = runtime().block_on(gate.acquire(&Cx::for_testing())).unwrap();
+            let held = runtime()
+                .block_on(gate.acquire(&Cx::for_testing()))
+                .unwrap();
             assert!(
                 app.handle_slash_command(SlashCommand::Thinking, "high")
                     .is_none()
@@ -8708,7 +8952,9 @@ mod tests {
                 .block_on(Session::open(&path.display().to_string()))
                 .unwrap();
             assert_eq!(
-                reopened.effective_thinking_level_for_current_path().as_deref(),
+                reopened
+                    .effective_thinking_level_for_current_path()
+                    .as_deref(),
                 Some("high")
             );
         }
@@ -8776,11 +9022,14 @@ mod tests {
             assert!(app.model_selection.is_none());
             assert!(events.try_recv().is_err());
             assert!(
-                app.status_message.as_deref().unwrap().contains(if quarantine {
-                    "quarantined"
-                } else {
-                    "Cancelled"
-                })
+                app.status_message
+                    .as_deref()
+                    .unwrap()
+                    .contains(if quarantine {
+                        "quarantined"
+                    } else {
+                        "Cancelled"
+                    })
             );
             assert_eq!(app.pending_inputs.len(), 1);
             assert_eq!(app.input.value(), "unsubmitted draft");
@@ -8800,7 +9049,9 @@ mod tests {
         let (_directory, mut app, mut events, _target) = manual_selection_fixture();
         let before_thinking = app.agent.try_lock().unwrap().handle.thinking_level();
         let gate = app.session_action_admission.clone();
-        let held = runtime().block_on(gate.acquire(&Cx::for_testing())).unwrap();
+        let held = runtime()
+            .block_on(gate.acquire(&Cx::for_testing()))
+            .unwrap();
         let before = {
             let session = app.session.try_lock().unwrap();
             (
@@ -8912,7 +9163,9 @@ mod tests {
             .block_on(Session::open(&path.display().to_string()))
             .unwrap();
         assert_eq!(
-            reopened.effective_thinking_level_for_current_path().as_deref(),
+            reopened
+                .effective_thinking_level_for_current_path()
+                .as_deref(),
             Some("low")
         );
         app.pending_inputs

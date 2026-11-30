@@ -1595,6 +1595,27 @@ mod tests {
                 .expect("pool details") // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Structured native identity and result metadata are the tested contract.
         }
 
+        pub(super) async fn execute_with_privacy(
+            &self,
+            input: Value,
+            privacy: AuxiliaryPrivacySnapshot,
+        ) -> Result<ToolOutput> {
+            let protect = |parts: &[&str]| privacy.project_inputs(parts);
+            let snapshot = || privacy.clone();
+            self.tool
+                .execute_with_invocation(
+                    "pool-fixture-privacy",
+                    input,
+                    None,
+                    crate::tools::ToolInvocationContext {
+                        protect: &protect,
+                        host: None,
+                        snapshot_privacy: &snapshot,
+                    },
+                )
+                .await
+        }
+
         fn lookup_pool(&self, id: &str) -> Result<Pool> {
             let hub = self
                 .tool
@@ -1946,25 +1967,25 @@ done
             assert_eq!(page["workerWorkspaces"], completed["workerWorkspaces"]);
             assert_eq!(page["items"][2]["workerIndex"], 1);
             assert_eq!(page["items"][3]["workerIndex"], 2);
-            let hidden_identity = execute(
-                &fixture.tool,
-                json!({"operation":"pool_status","poolId":pool}),
-                private_projection("pi-iso-"),
-            )
-            .await
-            .expect_err("redacted workspace paths cannot remain actionable identities");
+            let hidden_identity = fixture
+                .execute_with_privacy(
+                    json!({"operation":"pool_status","poolId":pool}),
+                    private_projection("pi-iso-"),
+                )
+                .await
+                .expect_err("redacted workspace paths cannot remain actionable identities");
             assert!(
                 hidden_identity
                     .to_string()
                     .contains("PI_SUBAGENT_POOL_PRIVACY")
             );
-            let hidden_patch = execute(
-                &fixture.tool,
-                json!({"operation":"pool_drain","poolId":pool}),
-                private_projection("worker.txt"),
-            )
-            .await
-            .expect_err("redacted bytes cannot retain an actionable patch contract");
+            let hidden_patch = fixture
+                .execute_with_privacy(
+                    json!({"operation":"pool_drain","poolId":pool}),
+                    private_projection("worker.txt"),
+                )
+                .await
+                .expect_err("redacted bytes cannot retain an actionable patch contract");
             assert!(
                 hidden_patch
                     .to_string()
@@ -2753,7 +2774,7 @@ done
             let job = field(&started, "jobId");
             let before = fixture.call(json!({"operation":"pool_wait","poolId":pool,"itemId":1,"timeoutMs":5000})).await;
             assert_eq!(native_result(&before).get("output").and_then(Value::as_str), Some("silver")); // ubs:ignore[rust.panic.assert-macros] -- The first result predates the later invocation's secret discovery.
-            execute(&fixture.tool, json!({"operation":"pool_push","poolId":pool,"tasks":["recall"]}), private_projection("silver")).await.expect("private batch admitted"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- A later accepted batch supplies its own immutable privacy snapshot.
+            fixture.execute_with_privacy(json!({"operation":"pool_push","poolId":pool,"tasks":["recall"]}), private_projection("silver")).await.expect("private batch admitted"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- A later accepted batch supplies its own immutable privacy snapshot.
             fixture.call(json!({"operation":"pool_finish","poolId":pool})).await;
             let settled = crate::jobs::wait_async(&fixture.owner, &job, Duration::from_secs(5)).await.expect("screened aggregate"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Aggregate delivery must use all accepted privacy snapshots.
             let encoded = serde_json::to_string(&settled.result).expect("complete aggregate JSON"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Inspect every aggregate field for a bare secret.
@@ -2792,7 +2813,7 @@ done
             let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
             let mut sealing = Box::pin(seal(&fixture.tool, &pool, &privacy, &owner, &fixture.owner, budget));
             assert!(futures::poll!(&mut sealing).is_pending()); // ubs:ignore[rust.panic.assert-macros] -- Seal has prepared its old manifest and is paused before its commit fence.
-            execute(&fixture.tool, json!({"operation":"pool_push","poolId":pool_id,"tasks":["recall"]}), private_projection("silver")).await.expect("concurrent admission"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- The new batch and privacy snapshot must win before sealing.
+            fixture.execute_with_privacy(json!({"operation":"pool_push","poolId":pool_id,"tasks":["recall"]}), private_projection("silver")).await.expect("concurrent admission"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- The new batch and privacy snapshot must win before sealing.
             release.send(()).expect("resume sealing"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Release the exact owner-resolution boundary after real admission.
             let sealed = sealing.await.expect("reprojected seal").details.expect("seal manifest"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- The winning finish must acknowledge the actual accepted membership.
             assert_eq!(sealed.get("admittedItems").and_then(Value::as_u64), Some(2)); // ubs:ignore[rust.panic.assert-macros] -- An older one-item manifest must not seal a larger pool.
@@ -2932,7 +2953,7 @@ done
             assert_eq!(later["nextCursor"]["itemIds"], json!([2,3]));
             assert_eq!(later["sealed"], false);
 
-            let protected = execute(&fixture.tool,json!({"operation":"pool_drain","poolId":pool}),private_projection("empty"))
+            let protected = fixture.execute_with_privacy(json!({"operation":"pool_drain","poolId":pool}),private_projection("empty"))
                 .await.expect("current privacy applies to retained results");
             assert!(!serde_json::to_string(&protected).expect("encoded protected page").contains("empty"));
 

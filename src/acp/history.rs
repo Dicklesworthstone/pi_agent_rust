@@ -1656,7 +1656,20 @@ mod tests {
                 Some("off")
             );
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert!(rx.try_recv().is_err(), "fork does not replay old messages");
+            let updates = rx
+                .try_iter()
+                .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                updates.len(),
+                1,
+                "fork publishes configuration, not replayed messages"
+            );
+            assert_eq!(updates[0]["params"]["sessionId"], id);
+            assert_eq!(
+                updates[0]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
         }));
     }
 
@@ -1996,16 +2009,18 @@ mod tests {
             }
             Box::pin(super::super::run(options, in_rx, out_tx)).await.unwrap();
             let messages = out_rx.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap()).collect::<Vec<_>>();
-            assert_eq!(messages.len(), 6);
+            assert_eq!(messages.len(), 8);
             assert_eq!(messages[0]["result"]["agentCapabilities"]["loadSession"], true);
             assert_eq!(messages[1]["id"], 2);
             assert_eq!(messages[1]["result"]["sessions"][0]["sessionId"], saved.header.id);
             assert_eq!(messages[2]["params"]["update"]["sessionUpdate"], "user_message_chunk");
             assert_eq!(messages[3]["params"]["update"]["sessionUpdate"], "agent_message_chunk");
-            assert_eq!(messages[4]["id"], 3);
-            assert_eq!(messages[4]["result"]["configOptions"][1]["currentValue"], "off");
-            assert_eq!(messages[5]["id"], 4);
-            assert_eq!(messages[5]["result"]["resumed"], true);
+            assert_eq!(messages[4]["params"]["update"]["sessionUpdate"], "available_commands_update");
+            assert_eq!(messages[5]["id"], 3);
+            assert_eq!(messages[5]["result"]["configOptions"][1]["currentValue"], "off");
+            assert_eq!(messages[6]["params"]["update"]["sessionUpdate"], "available_commands_update");
+            assert_eq!(messages[7]["id"], 4);
+            assert_eq!(messages[7]["result"]["resumed"], true);
             assert!(messages.iter().all(|message| message["method"] != "session/request_permission"));
             assert_eq!(std::fs::read(saved.path.as_ref().unwrap()).unwrap(), before);
         });
@@ -2500,7 +2515,7 @@ mod tests {
                 .try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(lines.len(), 3);
+            assert_eq!(lines.len(), 4);
             assert_eq!(
                 lines[0]["params"]["update"]["sessionUpdate"],
                 "user_message_chunk"
@@ -2509,7 +2524,11 @@ mod tests {
                 lines[1]["params"]["update"]["sessionUpdate"],
                 "agent_message_chunk"
             );
-            assert_eq!(lines[2]["id"], 7);
+            assert_eq!(
+                lines[2]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
+            assert_eq!(lines[3]["id"], 7);
             let first = sessions
                 .lock(&cx)
                 .await
@@ -2520,7 +2539,15 @@ mod tests {
             load(&params, &options, &client, &sessions, &cx, &tx, false)
                 .await
                 .unwrap();
-            assert!(rx.try_recv().is_err());
+            let resume_updates = rx
+                .try_iter()
+                .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(resume_updates.len(), 1);
+            assert_eq!(
+                resume_updates[0]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
             let second = sessions
                 .lock(&cx)
                 .await
