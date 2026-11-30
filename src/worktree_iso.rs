@@ -159,9 +159,9 @@ fn git_command(repo: &Path) -> std::process::Command {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
-    git_command(repo)
-        .args(args)
-        .output()
+    let mut command = git_command(repo);
+    command.args(args);
+    crate::tools::guarded_command_output(&mut command)
         .map_err(|e| Error::tool("subagent", format!("Failed to run git: {e}")))
 }
 
@@ -387,10 +387,8 @@ impl PatchFile {
         if check {
             command.arg("--check");
         }
-        command
-            .arg("--")
-            .arg(&self.path)
-            .output()
+        command.arg("--").arg(&self.path);
+        crate::tools::guarded_command_output(&mut command)
             .map_err(|error| Error::tool("subagent", format!("Cannot run git apply: {error}")))
     }
 }
@@ -510,10 +508,11 @@ pub fn drop_worktree(handle: &IsoHandle) -> Result<()> {
             "PI_ISO_NOT_OWNED: refusing to remove a non-matching isolation worktree",
         ));
     }
-    let output = git_command(&handle.repo_root)
+    let mut remove_cmd = git_command(&handle.repo_root);
+    remove_cmd
         .args(["worktree", "remove", "--force", "--"])
-        .arg(&handle.path)
-        .output()
+        .arg(&handle.path);
+    let output = crate::tools::guarded_command_output(&mut remove_cmd)
         .map_err(|error| Error::tool("subagent", format!("Cannot remove worktree: {error}")))?;
     if !output.status.success() {
         return Err(Error::tool(

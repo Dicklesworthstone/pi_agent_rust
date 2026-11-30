@@ -38,15 +38,16 @@ fn unavailable(reason: &str) -> Vec<RuleHit> {
 }
 
 pub(super) fn verdict(command: &str, cwd: &Path) -> Option<Vec<RuleHit>> {
-    let output = Command::new("dcg")
+    let mut dcg_cmd = Command::new("dcg");
+    dcg_cmd
         // The delimiter makes a candidate beginning with '-' data, never a
         // diagnostic CLI switch. The candidate is one argv item, not a shell.
         .args(["test", "--format", "json", "--", command])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+        .stderr(Stdio::piped());
+    let output = crate::tools::guarded_command_output(&mut dcg_cmd);
     match output {
         Ok(output) => Some(parse_output(command, output.status.code(), &output.stdout)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,

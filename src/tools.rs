@@ -18623,6 +18623,24 @@ pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Spawn a command under [`guard_process_spawn`], release `OPENPTY_CLOEXEC_GATE`
+/// immediately after `spawn()`, and then collect stdout/stderr via
+/// `wait_with_output()`.
+///
+/// Wrapping `Command::output()` directly inside `guard_process_spawn` holds
+/// `OPENPTY_CLOEXEC_GATE`'s shared read lock for the entire lifetime of the
+/// child process, starving concurrent `open_pty_pair()` write locks (and, under
+/// writer-preferring `RwLock` implementations, all other guarded spawns).
+pub(crate) fn guarded_command_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = guard_process_spawn(|| command.spawn())?;
+    child.wait_with_output()
+}
+
 /// Spawn a command onto a PTY slave while holding `OPENPTY_CLOEXEC_GATE`'s
 /// shared read lock on Unix so concurrent PTY-vs-PTY allocations cannot inherit
 /// each other's transiently non-`FD_CLOEXEC` slave descriptors.
@@ -25477,6 +25495,56 @@ mod tests {
                 .expect("spawner handle")
                 .join()
                 .expect("spawner thread panicked");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn guarded_command_output_releases_openpty_gate_before_child_exits() {
+            use std::thread;
+            use std::time::{Duration, Instant};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ready = dir.path().join("ready");
+            let release = dir.path().join("release");
+            let ready_for_child = ready.clone();
+            let release_for_child = release.clone();
+
+            let worker = thread::spawn(move || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf ok > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done; printf done",
+                    "guarded-output-test",
+                ])
+                .arg(&ready_for_child)
+                .arg(&release_for_child)
+                .stdin(std::process::Stdio::null());
+                guarded_command_output(&mut cmd)
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ready.exists(),
+                "child did not signal readiness before timeout"
+            );
+
+            // While the child is still alive inside wait_with_output(), acquiring
+            // OPENPTY_CLOEXEC_GATE's exclusive write lock must succeed immediately;
+            // wrapping Command::output() inside guard_process_spawn() would deadlock here.
+            let pair =
+                open_pty_pair(portable_pty::PtySize::default()).expect("open_pty_pair unblocked");
+            drop(pair);
+
+            std::fs::write(&release, b"go").expect("signal child exit");
+            let output = worker
+                .join()
+                .expect("worker thread panicked")
+                .expect("guarded_command_output succeeded");
+            assert!(output.status.success(), "child exited non-zero: {output:?}");
+            assert_eq!(output.stdout, b"done");
         }
     }
 

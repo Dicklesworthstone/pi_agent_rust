@@ -54,7 +54,7 @@ fn command(repo: &Path) -> Command {
 }
 
 fn output(command: &mut Command, operation: &str) -> Result<Output> {
-    crate::tools::guard_process_spawn(|| command.output())
+    crate::tools::guarded_command_output(command)
         .map_err(|error| failure("PI_ISO_SNAPSHOT", &format!("Cannot {operation}: {error}")))
 }
 

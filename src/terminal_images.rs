@@ -335,12 +335,13 @@ pub fn render_inline_with_protocol(
 }
 
 fn decode_base64_bounded(image_b64: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
+    let trimmed = image_b64.trim();
     let max_encoded_bytes = max_decoded_bytes.div_ceil(3).checked_mul(4)?;
-    if image_b64.len() > max_encoded_bytes {
+    if trimmed.len() > max_encoded_bytes {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(image_b64)
+        .decode(trimmed)
         .ok()?;
     (bytes.len() <= max_decoded_bytes).then_some(bytes)
 }
@@ -407,7 +408,7 @@ pub fn tui_attachment_badge_for_protocol(
     mime_type: &str,
     protocol: ImageProtocol,
 ) -> String {
-    let Some(bytes) = decode_base64_bounded(image_b64.trim(), MAX_INLINE_IMAGE_BYTES) else {
+    let Some(bytes) = decode_base64_bounded(image_b64, MAX_INLINE_IMAGE_BYTES) else {
         return placeholder(mime_type, None, None);
     };
     let dims = image_dimensions(&bytes);
@@ -647,6 +648,29 @@ mod tests {
         let encoded_too_large = base64::engine::general_purpose::STANDARD.encode(b"1234567");
         assert!(decode_base64_bounded(&encoded_too_large, 4).is_none());
         assert!(decode_base64_bounded("%%%", 4).is_none());
+    }
+
+    #[test]
+    fn trimmed_base64_renders_identically_across_inline_placeholder_and_badge() {
+        let data = png_with_payload(33);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+        let padded = format!("  {b64}\n");
+        assert_eq!(
+            placeholder_for_base64(&padded, "image/png"),
+            placeholder_for_base64(&b64, "image/png")
+        );
+        assert_eq!(
+            render_inline_with_protocol(&padded, "image/png", 40, ImageProtocol::Kitty),
+            render_inline_with_protocol(&b64, "image/png", 40, ImageProtocol::Kitty)
+        );
+        assert_eq!(
+            render_inline_with_protocol(&padded, "image/png", 40, ImageProtocol::Iterm2),
+            render_inline_with_protocol(&b64, "image/png", 40, ImageProtocol::Iterm2)
+        );
+        assert_eq!(
+            tui_attachment_badge_for_protocol(&padded, "image/png", ImageProtocol::Kitty),
+            tui_attachment_badge_for_protocol(&b64, "image/png", ImageProtocol::Kitty)
+        );
     }
 
     #[test]

@@ -138,11 +138,53 @@ fn env_truthy(name: &str) -> bool {
     })
 }
 
+fn resolve_git_path(manifest_dir: &std::ffi::OsStr, git_rel: &str) -> Option<std::path::PathBuf> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(manifest_dir)
+        .args(["rev-parse", "--git-path", git_rel])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        std::path::Path::new(manifest_dir).join(path)
+    };
+    resolved.exists().then_some(resolved)
+}
+
+fn emit_git_rerun_hints(manifest_dir: &std::ffi::OsStr) {
+    if let Some(head_path) = resolve_git_path(manifest_dir, "HEAD") {
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head_contents) = std::fs::read_to_string(&head_path)
+            && let Some(symref) = head_contents.trim().strip_prefix("ref:")
+        {
+            let symref = symref.trim();
+            if !symref.is_empty()
+                && let Some(ref_path) = resolve_git_path(manifest_dir, symref)
+            {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+        }
+    }
+    if let Some(packed_refs) = resolve_git_path(manifest_dir, "packed-refs") {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
+    }
+}
+
 fn resolve_repo_git_sha() -> Option<String> {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
     let output = std::process::Command::new("git")
         .arg("-C")
-        .arg(manifest_dir)
+        .arg(&manifest_dir)
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()?;
@@ -150,7 +192,9 @@ fn resolve_repo_git_sha() -> Option<String> {
         return None;
     }
     let stdout = std::str::from_utf8(&output.stdout).ok()?;
-    normalize_canonical_git_sha(stdout)
+    let sha = normalize_canonical_git_sha(stdout)?;
+    emit_git_rerun_hints(&manifest_dir);
+    Some(sha)
 }
 
 fn resolve_repo_git_dirty() -> Option<bool> {
