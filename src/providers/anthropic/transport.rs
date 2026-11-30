@@ -254,6 +254,11 @@ impl StreamLifecycle {
             return Err(protocol_error("content event arrived after message_delta"));
         }
         match event {
+            StreamEvent::Snapshot { .. } => {
+                return Err(protocol_error(
+                    "cumulative snapshot is not an Anthropic wire event",
+                ));
+            }
             StreamEvent::Start { .. } => {
                 if self.started {
                     return Err(protocol_error("duplicate message_start"));

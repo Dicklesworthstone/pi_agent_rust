@@ -126,6 +126,7 @@ fn collect_events(
 fn event_kind(event: &StreamEvent) -> &'static str {
     match event {
         StreamEvent::Start { .. } => "Start",
+        StreamEvent::Snapshot { .. } => "Snapshot",
         StreamEvent::TextStart { .. } => "TextStart",
         StreamEvent::TextDelta { .. } => "TextDelta",
         StreamEvent::TextEnd { .. } => "TextEnd",

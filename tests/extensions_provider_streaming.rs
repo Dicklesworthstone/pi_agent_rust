@@ -20,7 +20,8 @@ use pi::extensions::{
 };
 use pi::extensions_js::PiJsRuntimeConfig;
 use pi::model::{
-    AssistantMessageEvent, ContentBlock, Message, StopReason, StreamEvent, UserContent, UserMessage,
+    AssistantMessageEvent, ContentBlock, Message, StopReason, StreamEvent, StreamUpdate, UserContent,
+    UserMessage,
 };
 use pi::provider::{Context, Provider, StreamOptions};
 use pi::providers::create_provider;
@@ -256,7 +257,9 @@ export default function(pi) {
                 assert_eq!(
                     events
                         .iter()
-                        .filter(|event| matches!(event, Ok(StreamEvent::ToolCallEnd { .. })))
+                        .filter(|event| matches!(event, Ok(StreamEvent::Snapshot {
+                            update: StreamUpdate::ToolCallEnd { .. }, ..
+                        })))
                         .count(),
                     2
                 );
@@ -695,23 +698,21 @@ fn stream_simple_thinking_events_translate_correctly() {
 
         for event in &events {
             match event.as_ref().expect("event ok") {
-                StreamEvent::ThinkingStart { content_index, .. } => {
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ThinkingStart { content_index }, ..
+                } => {
                     assert_eq!(*content_index, 0);
                     saw_thinking_start = true;
                 }
-                StreamEvent::ThinkingDelta {
-                    content_index,
-                    delta,
-                    ..
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ThinkingDelta { content_index, delta }, ..
                 } => {
                     assert_eq!(*content_index, 0);
                     thinking_delta_text = delta.clone();
                     saw_thinking_delta = true;
                 }
-                StreamEvent::ThinkingEnd {
-                    content_index,
-                    content,
-                    ..
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ThinkingEnd { content_index, content }, ..
                 } => {
                     assert_eq!(*content_index, 0);
                     thinking_end_content = content.clone();
@@ -747,8 +748,12 @@ fn stream_simple_thinking_followed_by_text() {
         let mut saw_text_after_thinking = false;
         for event in &events {
             match event.as_ref().expect("event ok") {
-                StreamEvent::ThinkingEnd { .. } => saw_thinking_end = true,
-                StreamEvent::TextDelta { delta, .. } if saw_thinking_end => {
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ThinkingEnd { .. }, ..
+                } => saw_thinking_end = true,
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::TextDelta { delta, .. }, ..
+                } if saw_thinking_end => {
                     assert_eq!(delta, "The answer is 42.");
                     saw_text_after_thinking = true;
                 }
@@ -786,23 +791,21 @@ fn stream_simple_tool_call_events_translate_correctly() {
 
         for event in &events {
             match event.as_ref().expect("event ok") {
-                StreamEvent::ToolCallStart { content_index, .. } => {
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ToolCallStart { content_index }, ..
+                } => {
                     assert_eq!(*content_index, 0);
                     saw_toolcall_start = true;
                 }
-                StreamEvent::ToolCallDelta {
-                    content_index,
-                    delta,
-                    ..
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ToolCallDelta { content_index, delta }, ..
                 } => {
                     assert_eq!(*content_index, 0);
                     toolcall_delta_text = delta.clone();
                     saw_toolcall_delta = true;
                 }
-                StreamEvent::ToolCallEnd {
-                    content_index,
-                    tool_call,
-                    ..
+                StreamEvent::Snapshot {
+                    update: StreamUpdate::ToolCallEnd { content_index, tool_call }, ..
                 } => {
                     assert_eq!(*content_index, 0);
                     tool_call_name = tool_call.name.clone();
@@ -940,6 +943,212 @@ fn seeded_start_tool_identity_is_checked_before_native_execution() {
             }
         });
     }
+}
+
+// Sparse indexed previews must survive the bridge and Agent intact.
+const SPARSE_SNAPSHOT_EXTENSION: &str = r#"
+export default function init(pi) {
+  let calls = 0;
+  pi.registerProvider("sparse-snapshot-provider", {
+    api: "custom-api",
+    baseUrl: "https://unused.example.test",
+    models: [{ id: "sparse-model", name: "Sparse", contextWindow: 1000, maxTokens: 100, input: ["text"] }],
+    streamSimple: async function* (model) {
+      const partial = {
+        content: [
+          { type: "text", text: "UNINDEXED_RULE_MARKER", textSignature: "text-signature" },
+          { type: "thinking", thinking: "Retain the full reasoning.", thinkingSignature: "thinking-signature" },
+          { type: "toolCall", id: "preview-call", name: "write",
+            arguments: { path: "target.txt", content: "changed" }, thoughtSignature: "tool-signature" },
+          { type: "text", text: "unseen 🦀" }
+        ],
+        api: model.api, provider: model.provider, model: model.id,
+        usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18,
+          cost: { input: 0.25, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 } },
+        stopReason: "stop", timestamp: 1
+      };
+      if (calls++ > 0) {
+        partial.content = [{ type: "text", text: "Finished safely." }];
+        partial.usage.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+        yield { type: "done", reason: "stop", message: partial };
+        return;
+      }
+      yield { type: "text_delta", contentIndex: 3, delta: "🦀", partial };
+      partial.content[3].text += " middle world";
+      yield { type: "text_delta", contentIndex: 3, delta: " world", partial };
+      if ("__ENDING__" === "rewrite") {
+        partial.content[2].name = "read";
+        partial.content[3].text += "!";
+        yield { type: "text_delta", contentIndex: 3, delta: "!", partial };
+      } else if ("__ENDING__" === "success") {
+        partial.stopReason = "toolUse";
+        yield { type: "done", reason: "toolUse", message: partial };
+      }
+    }
+  });
+}
+"#;
+
+#[test]
+fn sparse_snapshots_reach_live_events_and_failed_history_without_executing_previews() {
+    for ending in ["incomplete", "rewrite", "success"] {
+        make_runtime().block_on(async move {
+            let source = SPARSE_SNAPSHOT_EXTENSION.replace("__ENDING__", ending);
+            let (dir, manager) = load_extension(&source).await;
+            let target = dir.path().join("target.txt");
+            std::fs::write(&target, "original").unwrap();
+            let entry = manager
+                .extension_model_entries()
+                .into_iter()
+                .find(|entry| entry.model.provider == "sparse-snapshot-provider")
+                .unwrap();
+            let provider = create_provider(&entry, Some(&manager)).unwrap();
+            let budget = pi::cost::CostBudget::new(None, Some(5.0), 0.0).unwrap();
+            let mut agent = Agent::new(
+                provider,
+                ToolRegistry::new(&["read", "write"], dir.path(), None),
+                AgentConfig {
+                    cost_budget: Some(budget.clone()),
+                    ..Default::default()
+                },
+            );
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let result = agent
+                .run("Update target.txt", move |event| captured.lock().unwrap().push(event))
+                .await
+                .unwrap();
+            let events = events.lock().unwrap();
+            let previews = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::MessageUpdate {
+                        assistant_message_event:
+                            AssistantMessageEvent::TextDelta {
+                                content_index: 3,
+                                partial,
+                                ..
+                            },
+                        ..
+                    } => Some(partial),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                previews.len(),
+                2,
+                "the rewritten snapshot must not be delivered"
+            );
+            for (preview, text) in previews.iter().zip(["unseen 🦀", "unseen 🦀 middle world"]) {
+                assert_eq!(preview.content.len(), 4);
+                assert!(matches!(&preview.content[0], ContentBlock::Text(block)
+                    if block.text == "UNINDEXED_RULE_MARKER"
+                        && block.text_signature.as_deref() == Some("text-signature")));
+                assert!(matches!(&preview.content[1], ContentBlock::Thinking(block)
+                    if block.thinking == "Retain the full reasoning."
+                        && block.thinking_signature.as_deref() == Some("thinking-signature")));
+                assert!(matches!(&preview.content[2], ContentBlock::ToolCall(call)
+                    if call.id == "preview-call" && call.name == "write"
+                        && call.arguments["content"] == "changed"
+                        && call.thought_signature.as_deref() == Some("tool-signature")));
+                assert!(matches!(&preview.content[3], ContentBlock::Text(block) if block.text == text));
+                assert_eq!(preview.usage.total_tokens, 18);
+            }
+            let executions = events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolExecutionStart { .. }))
+                .count();
+            if ending == "success" {
+                assert_eq!(result.stop_reason, StopReason::Stop);
+                assert_eq!(executions, 1);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "changed");
+            } else {
+                assert_eq!(result.stop_reason, StopReason::Error);
+                assert_eq!(executions, 0);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+                assert_eq!(result.content, previews[1].content);
+                let marker = if ending == "rewrite" {
+                    "PI_EXTENSION_STREAM_PROTOCOL"
+                } else {
+                    "PI_EXTENSION_STREAM_INCOMPLETE"
+                };
+                assert!(result.error_message.as_deref().unwrap().contains(marker));
+                assert!((budget.spent() - 0.25).abs() < f64::EPSILON);
+                assert_eq!(budget.snapshot().pending, 0.0);
+                let stored = agent
+                    .messages()
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        Message::Assistant(message) => Some(message),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(stored.content, result.content);
+                assert!(
+                    !agent
+                        .messages()
+                        .iter()
+                        .any(|message| matches!(message, Message::ToolResult(_)))
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_stream_rule_in_an_unindexed_snapshot_block_interrupts_before_terminal() {
+    make_runtime().block_on(async {
+        // No terminal carries the rule text: only inspecting the first sparse
+        // snapshot can trigger the correction and reach the safe second call.
+        let source = SPARSE_SNAPSHOT_EXTENSION.replace("__ENDING__", "incomplete");
+        let (dir, manager) = load_extension(&source).await;
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original").unwrap();
+        let entry = manager
+            .extension_model_entries()
+            .into_iter()
+            .find(|entry| entry.model.provider == "sparse-snapshot-provider")
+            .unwrap();
+        let provider = create_provider(&entry, Some(&manager)).unwrap();
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::new(&["write"], dir.path(), None),
+            AgentConfig::default(),
+        );
+        agent
+            .set_stream_rules(vec![pi::stream_rules::StreamRule {
+                id: "unindexed-preview".into(),
+                name: "Inspect all displayed text".into(),
+                pattern: "UNINDEXED_RULE_MARKER".into(),
+                body: "Answer without the forbidden marker or pending tool call.".into(),
+                enabled: true,
+                created_from: None,
+                cooldown_turns: None,
+            }])
+            .unwrap();
+        let executions = Arc::new(Mutex::new(0usize));
+        let captured = Arc::clone(&executions);
+        let result = agent
+            .run("Update target.txt", move |event| {
+                if matches!(event, AgentEvent::ToolExecutionStart { .. }) {
+                    *captured.lock().unwrap() += 1;
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.stop_reason, StopReason::Stop);
+        assert_eq!(*executions.lock().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert!(agent.messages().iter().any(|message| matches!(
+            message,
+            Message::Custom(message) if message.custom_type == pi::stream_rules::TTSR_CUSTOM_ENTRY_TYPE
+        )));
+        assert!(agent.messages().iter().all(|message| !matches!(
+            message,
+            Message::Assistant(message) if message.content.iter().any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        )));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,7 +1317,9 @@ fn stream_simple_text_end_event_carries_full_content() {
         let mut saw_text_end = false;
         let mut text_end_content = String::new();
         for event in &events {
-            if let Ok(StreamEvent::TextEnd { content, .. }) = event {
+            if let Ok(StreamEvent::Snapshot {
+                update: StreamUpdate::TextEnd { content, .. }, ..
+            }) = event {
                 text_end_content = content.clone();
                 saw_text_end = true;
             }
@@ -1133,7 +1344,9 @@ fn stream_simple_text_end_preceded_by_deltas() {
 
         let mut deltas = Vec::new();
         for event in &events {
-            if let Ok(StreamEvent::TextDelta { delta, .. }) = event {
+            if let Ok(StreamEvent::Snapshot {
+                update: StreamUpdate::TextDelta { delta, .. }, ..
+            }) = event {
                 deltas.push(delta.clone());
             }
         }
@@ -1214,7 +1427,9 @@ fn stream_simple_context_passes_system_prompt_and_messages() {
         // Find the TextDelta with the echoed info.
         let mut echo_json = String::new();
         for event in &events {
-            if let Ok(StreamEvent::TextDelta { delta, .. }) = event {
+            if let Ok(StreamEvent::Snapshot {
+                update: StreamUpdate::TextDelta { delta, .. }, ..
+            }) = event {
                 echo_json = delta.clone();
             }
         }
@@ -1252,7 +1467,9 @@ fn stream_simple_context_without_system_prompt() {
 
         let mut echo_json = String::new();
         for event in &events {
-            if let Ok(StreamEvent::TextDelta { delta, .. }) = event {
+            if let Ok(StreamEvent::Snapshot {
+                update: StreamUpdate::TextDelta { delta, .. }, ..
+            }) = event {
                 echo_json = delta.clone();
             }
         }
@@ -1285,7 +1502,9 @@ fn stream_simple_cache_retention_passed_to_options() {
 
         let mut echo_json = String::new();
         for event in &events {
-            if let Ok(StreamEvent::TextDelta { delta, .. }) = event {
+            if let Ok(StreamEvent::Snapshot {
+                update: StreamUpdate::TextDelta { delta, .. }, ..
+            }) = event {
                 echo_json = delta.clone();
             }
         }

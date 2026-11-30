@@ -126,6 +126,7 @@ fn shared_tool_schema() -> Vec<ToolDef> {
 const fn event_kind(event: &StreamEvent) -> &'static str {
     match event {
         StreamEvent::Start { .. } => "Start",
+        StreamEvent::Snapshot { .. } => "Snapshot",
         StreamEvent::TextStart { .. } => "TextStart",
         StreamEvent::TextDelta { .. } => "TextDelta",
         StreamEvent::TextEnd { .. } => "TextEnd",
@@ -162,6 +163,9 @@ fn check_event_sequence(events: &[StreamEvent]) -> Result<(), String> {
 
     for event in events {
         match event {
+            StreamEvent::Snapshot { .. } => {
+                return Err("native provider emitted a cumulative snapshot".to_string());
+            }
             StreamEvent::TextStart { .. } => in_text_block = true,
             StreamEvent::TextDelta { .. } => {
                 if !in_text_block {
@@ -211,6 +215,9 @@ fn summarize_events(events: &[StreamEvent]) -> EventStats {
     for event in events {
         stats.event_count = stats.event_count.saturating_add(1);
         match event {
+            StreamEvent::Snapshot { .. } => {
+                panic!("native provider emitted a cumulative snapshot");
+            }
             StreamEvent::TextDelta { delta, .. } => {
                 stats.text_chars = stats.text_chars.saturating_add(delta.chars().count());
             }

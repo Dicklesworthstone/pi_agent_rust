@@ -231,6 +231,7 @@ fn collect_events(
 fn event_kind(event: &StreamEvent) -> &'static str {
     match event {
         StreamEvent::Start { .. } => "Start",
+        StreamEvent::Snapshot { .. } => "Snapshot",
         StreamEvent::TextStart { .. } => "TextStart",
         StreamEvent::TextDelta { .. } => "TextDelta",
         StreamEvent::TextEnd { .. } => "TextEnd",
@@ -247,6 +248,9 @@ fn event_kind(event: &StreamEvent) -> &'static str {
 
 fn normalize_event(event: &StreamEvent) -> NormalizedEvent {
     match event {
+        StreamEvent::Snapshot { .. } => {
+            panic!("native provider emitted a cumulative snapshot");
+        }
         StreamEvent::Start { .. } => NormalizedEvent {
             kind: "Start".to_string(),
             content_index: None,

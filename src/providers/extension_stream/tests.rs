@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{AssistantMessage, TextContent, ThinkingContent, ToolCall};
+use crate::model::{AssistantMessage, StreamUpdate, TextContent, ThinkingContent, ToolCall};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -49,7 +49,23 @@ fn structured_text_eof_is_not_promoted_to_success() {
             partial: text_message("preview"),
         }))
         .unwrap();
-    assert!(matches!(&preview[0], StreamEvent::TextDelta { delta, .. } if delta == "preview"));
+    let StreamEvent::Snapshot {
+        partial,
+        update:
+            StreamUpdate::TextDelta {
+                content_index,
+                delta,
+            },
+    } = &preview[0]
+    else {
+        panic!("missing cumulative preview")
+    };
+    assert_eq!(*content_index, 0);
+    assert_eq!(delta, "preview");
+    assert!(matches!(
+        partial.content.as_slice(),
+        [ContentBlock::Text(text)] if text.text == "preview"
+    ));
     assert!(
         decoder
             .finish()

@@ -173,6 +173,9 @@ fn summarize_events(outcome: &StreamOutcome) -> StreamSummary {
 
     for event in &outcome.events {
         match event {
+            StreamEvent::Snapshot { .. } => {
+                panic!("native provider emitted a cumulative snapshot");
+            }
             StreamEvent::Start { .. } => {
                 summary.has_start = true;
                 summary.timeline.push("start".into());

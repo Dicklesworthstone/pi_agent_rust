@@ -1484,6 +1484,31 @@ async fn collect_live_stream_summary(
                         matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
 
                     match event {
+                        StreamEvent::Snapshot { partial, .. } => {
+                            summary.text_chars = 0;
+                            summary.thinking_chars = 0;
+                            summary.tool_calls = 0;
+                            for block in &partial.content {
+                                match block {
+                                    pi::model::ContentBlock::Text(text) => {
+                                        summary.text_chars = summary
+                                            .text_chars
+                                            .saturating_add(text.text.chars().count());
+                                    }
+                                    pi::model::ContentBlock::Thinking(thinking) => {
+                                        summary.thinking_chars = summary
+                                            .thinking_chars
+                                            .saturating_add(thinking.thinking.chars().count());
+                                    }
+                                    pi::model::ContentBlock::ToolCall(_) => {
+                                        summary.tool_calls =
+                                            summary.tool_calls.saturating_add(1);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            summary.usage.clone_from(&partial.usage);
+                        }
                         StreamEvent::TextDelta { delta, .. } => {
                             summary.text_chars =
                                 summary.text_chars.saturating_add(delta.chars().count());

@@ -253,6 +253,25 @@ where
             return Err(Error::api("text completion exceeded stream event budget"));
         }
         match event? {
+            StreamEvent::Snapshot { partial, update } => {
+                if matches!(
+                    update,
+                    crate::model::StreamUpdate::ToolCallStart { .. }
+                        | crate::model::StreamUpdate::ToolCallDelta { .. }
+                        | crate::model::StreamUpdate::ToolCallEnd { .. }
+                ) {
+                    return Err(Error::api(
+                        "tool-free text completion requested a tool call",
+                    ));
+                }
+                // Cumulative snapshots replace earlier previews. Counting the
+                // entire text again per token would exhaust a small budget on
+                // a perfectly bounded reply.
+                delta_bytes = delta_bytes.max(text_preview_bytes(&partial, max_bytes)?);
+            }
+            StreamEvent::Start { partial } => {
+                text_preview_bytes(&partial, max_bytes)?;
+            }
             StreamEvent::TextDelta { delta, .. } => {
                 delta_bytes = delta_bytes
                     .checked_add(delta.len())
@@ -325,6 +344,27 @@ where
     ))
 }
 
+fn text_preview_bytes(message: &crate::model::AssistantMessage, max_bytes: usize) -> Result<usize> {
+    let mut bytes = 0usize;
+    for block in &message.content {
+        match block {
+            ContentBlock::Text(text) => {
+                bytes = bytes
+                    .checked_add(text.text.len())
+                    .filter(|total| *total <= max_bytes)
+                    .ok_or_else(|| Error::api("text completion exceeded output byte budget"))?;
+            }
+            ContentBlock::ToolCall(_) => {
+                return Err(Error::api(
+                    "tool-free text completion requested a tool call",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(bytes)
+}
+
 /// Yield exactly once after real progress. An idle provider is never
 /// self-woken: its next() future continues to own readiness notification.
 pub async fn yield_ready_batch() {
@@ -368,6 +408,53 @@ mod tests {
 
     async fn read(events: Vec<StreamEvent>, max_bytes: usize) -> Result<String> {
         collect_text(futures::stream::iter(events.into_iter().map(Ok)), max_bytes).await
+    }
+
+    fn snapshot(content: Vec<ContentBlock>) -> StreamEvent {
+        StreamEvent::Snapshot {
+            partial: std::sync::Arc::new(AssistantMessage {
+                content,
+                ..Default::default()
+            }),
+            update: crate::model::StreamUpdate::TextDelta {
+                content_index: 0,
+                delta: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn cumulative_previews_count_content_once_and_cannot_hide_tools_or_oversize_text() {
+        futures::executor::block_on(async {
+            let mut events = ["a", "ab", "abc", "abc"]
+                .into_iter()
+                .map(|text| snapshot(vec![ContentBlock::Text(TextContent::new(text))]))
+                .collect::<Vec<_>>();
+            events.push(done("abc"));
+            assert_eq!(read(events, 3).await.unwrap(), "abc");
+
+            for content in [
+                vec![ContentBlock::Text(TextContent::new("four"))],
+                vec![
+                    ContentBlock::Text(TextContent::new("ok")),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "hidden".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    }),
+                ],
+            ] {
+                // The benign terminal must not erase a forbidden preview.
+                assert!(read(vec![snapshot(content), done("ok")], 3).await.is_err());
+            }
+            assert!(read(
+                vec![snapshot(vec![ContentBlock::Text(TextContent::new("ok"))])],
+                3,
+            )
+            .await
+            .is_err(), "a snapshot alone is never a successful completion");
+        });
     }
 
     #[test]

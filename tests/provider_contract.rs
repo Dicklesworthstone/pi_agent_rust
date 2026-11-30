@@ -123,6 +123,9 @@ async fn collect_and_summarize(
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(event) => match &event {
+                        StreamEvent::Snapshot { .. } => {
+                            panic!("native provider emitted a cumulative snapshot");
+                        }
                         StreamEvent::Start { .. } => {
                             summary.has_start = true;
                             summary.timeline.push("start".into());

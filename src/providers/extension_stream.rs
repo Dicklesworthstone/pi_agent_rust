@@ -407,7 +407,7 @@ mod tests;
 #[cfg(test)]
 mod preview_budget_tests {
     use super::*;
-    use crate::model::{AssistantMessage, TextContent, ThinkingContent, ToolCall};
+    use crate::model::{AssistantMessage, StreamUpdate, TextContent, ThinkingContent, ToolCall};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -500,7 +500,9 @@ mod preview_budget_tests {
         let second_bytes = serde_json::to_vec(second).unwrap().len();
         let mut decoder = decoder(first_bytes + second_bytes - 1);
         let events = push(&mut decoder, text_end(0, first)).unwrap();
-        assert!(matches!(&events[0], StreamEvent::TextEnd { .. }));
+        assert!(matches!(&events[0], StreamEvent::Snapshot {
+            update: StreamUpdate::TextEnd { .. }, ..
+        }));
         assert_eq!(decoder.preview_bytes_remaining, second_bytes - 1);
         reject_limit(&mut decoder, thinking_end(1, second));
         assert_eq!(decoder.delta_bytes, 0);
@@ -514,7 +516,9 @@ mod preview_budget_tests {
         reject_limit(&mut too_small, tool_end(0, call.clone()));
         let mut exact = decoder(bytes);
         let events = push(&mut exact, tool_end(0, call)).unwrap();
-        assert!(matches!(&events[0], StreamEvent::ToolCallEnd { .. }));
+        assert!(matches!(&events[0], StreamEvent::Snapshot {
+            update: StreamUpdate::ToolCallEnd { .. }, ..
+        }));
         assert_eq!(exact.preview_bytes_remaining, 0);
         assert_eq!(exact.delta_bytes, 0);
     }
@@ -536,7 +540,9 @@ mod preview_budget_tests {
             reject_limit(&mut decoder(bytes - 1), start.clone());
             let mut exact = decoder(bytes);
             let events = push(&mut exact, start).unwrap();
-            assert!(matches!(&events[0], StreamEvent::ToolCallStart { .. }));
+            assert!(matches!(&events[0], StreamEvent::Snapshot {
+                update: StreamUpdate::ToolCallStart { .. }, ..
+            }));
             assert_eq!(exact.preview_bytes_remaining, 0);
             reject_limit(&mut exact, tool_end(0, call));
         }
@@ -564,7 +570,18 @@ mod preview_budget_tests {
             serde_json::to_vec(text).unwrap().len() + serde_json::to_vec(&call).unwrap().len();
         let mut decoder = decoder(bytes);
         push(&mut decoder, text_end(0, text)).unwrap();
-        push(&mut decoder, tool_end(1, call.clone())).unwrap();
+        push(
+            &mut decoder,
+            AssistantMessageEvent::ToolCallEnd {
+                content_index: 1,
+                tool_call: call.clone(),
+                partial: message(vec![
+                    ContentBlock::Text(TextContent::new(text)),
+                    ContentBlock::ToolCall(call.clone()),
+                ]),
+            },
+        )
+        .unwrap();
         assert_eq!(decoder.preview_bytes_remaining, 0);
         let output = push(
             &mut decoder,
@@ -618,6 +635,7 @@ mod preview_budget_tests {
         let mut call = call();
         let bytes = serde_json::to_vec(&(&call.id, &call.name)).unwrap().len();
         let mut decoder = decoder(3 * bytes);
+        let mut content = Vec::new();
         for index in 0..3 {
             // Distinct calls need distinct IDs. Equal-length identities keep
             // this test focused on the exact aggregate metadata-byte limit.
@@ -626,11 +644,12 @@ mod preview_budget_tests {
                 serde_json::to_vec(&(&call.id, &call.name)).unwrap().len(),
                 bytes
             );
+            content.push(ContentBlock::ToolCall(call.clone()));
             let events = push(
                 &mut decoder,
                 AssistantMessageEvent::ToolCallStart {
                     content_index: index,
-                    partial: partial(index, ContentBlock::ToolCall(call.clone())),
+                    partial: message(content.clone()),
                 },
             )
             .unwrap();
@@ -638,11 +657,12 @@ mod preview_budget_tests {
         }
         assert_eq!(decoder.preview_bytes_remaining, 0);
         call.id = "call-3".into();
+        content.push(ContentBlock::ToolCall(call));
         reject_limit(
             &mut decoder,
             AssistantMessageEvent::ToolCallStart {
                 content_index: 3,
-                partial: partial(3, ContentBlock::ToolCall(call)),
+                partial: message(content),
             },
         );
     }

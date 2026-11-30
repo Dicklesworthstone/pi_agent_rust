@@ -803,6 +803,10 @@ impl Stream for CostMeteredStream {
                     StreamEvent::Start { partial } => {
                         self.accounting.observe(&mut partial.usage, false)
                     }
+                    StreamEvent::Snapshot { partial, .. } => {
+                        self.accounting
+                            .observe(&mut Arc::make_mut(partial).usage, false)
+                    }
                     StreamEvent::Done { message, .. } => {
                         self.accounting.observe(&mut message.usage, true)
                     }
@@ -3140,6 +3144,40 @@ mod tests {
                 }
                 drop(stream);
                 assert!((budget.spent() - 0.25).abs() < f64::EPSILON);
+            }
+        });
+    }
+
+    #[test]
+    fn sparse_snapshot_usage_is_observed_and_settled_on_interruption_once() {
+        futures::executor::block_on(async {
+            for drain in [false, true] {
+                let budget = crate::cost::CostBudget::new(None, Some(5.0), 0.0).unwrap();
+                let snapshot = StreamEvent::Snapshot {
+                    partial: Arc::new(cost_message(0.25, 0)),
+                    update: crate::model::StreamUpdate::TextStart { content_index: 0 },
+                };
+                let provider = guard_with_cost_budget(
+                    spend_probe(vec![snapshot.clone(), snapshot], None),
+                    budget.clone(),
+                );
+                let mut stream = provider
+                    .stream(&Context::default(), &StreamOptions::default())
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    assert!(matches!(
+                        stream.next().await.unwrap().unwrap(),
+                        StreamEvent::Snapshot { .. }
+                    ));
+                    assert!((budget.snapshot().pending - 0.25).abs() < f64::EPSILON);
+                }
+                if drain {
+                    assert!(stream.next().await.is_none());
+                }
+                drop(stream);
+                assert!((budget.spent() - 0.25).abs() < f64::EPSILON);
+                assert_eq!(budget.snapshot().pending, 0.0);
             }
         });
     }

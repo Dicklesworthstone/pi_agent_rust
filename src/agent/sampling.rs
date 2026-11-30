@@ -207,7 +207,20 @@ where
             return Err(refused("sampling exceeded its stream event limit"));
         }
         match event? {
-            StreamEvent::Start { partial } => bounded_message(&partial)?,
+            StreamEvent::Start { partial } => {
+                bounded_message(&partial)?;
+            }
+            StreamEvent::Snapshot { partial, update } => {
+                if matches!(
+                    update,
+                    crate::model::StreamUpdate::ToolCallStart { .. }
+                        | crate::model::StreamUpdate::ToolCallDelta { .. }
+                        | crate::model::StreamUpdate::ToolCallEnd { .. }
+                ) {
+                    return Err(refused("sampling returned an unrequested tool call"));
+                }
+                delta_bytes = delta_bytes.max(bounded_message(&partial)?);
+            }
             StreamEvent::TextDelta { delta, .. } | StreamEvent::ThinkingDelta { delta, .. } => {
                 delta_bytes = delta_bytes
                     .checked_add(delta.len())
@@ -277,7 +290,7 @@ where
     }
 }
 
-fn bounded_message(message: &AssistantMessage) -> Result<()> {
+fn bounded_message(message: &AssistantMessage) -> Result<usize> {
     if message.content.len() > MAX_MESSAGES {
         return Err(refused("sampling exceeded its content block limit"));
     }
@@ -293,7 +306,7 @@ fn bounded_message(message: &AssistantMessage) -> Result<()> {
             .filter(|total| *total <= MAX_OUTPUT_BYTES)
             .ok_or_else(|| refused("sampling exceeded its output byte limit"))?;
     }
-    Ok(())
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -702,6 +715,86 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn sparse_sampling_previews_are_bounded_tool_free_and_nonterminal() {
+        futures::executor::block_on(async {
+            let owner = AgentCx::for_request();
+            let preview = |content| StreamEvent::Snapshot {
+                partial: Arc::new(AssistantMessage {
+                    content,
+                    ..Default::default()
+                }),
+                update: crate::model::StreamUpdate::TextDelta {
+                    content_index: 0,
+                    delta: String::new(),
+                },
+            };
+            let text = "x".repeat(MAX_OUTPUT_BYTES);
+            let partial = preview(vec![ContentBlock::Text(crate::model::TextContent::new(&text))]);
+            let output = collect(
+                futures::stream::iter(
+                    vec![partial.clone(), partial.clone(), terminal(StopReason::Stop, &text, 0.0)]
+                        .into_iter()
+                        .map(Ok),
+                ),
+                &owner,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.text, text);
+            assert!(collect(futures::stream::iter(vec![Ok(partial)]), &owner).await.is_err());
+            for bad in [
+                preview(vec![ContentBlock::Text(crate::model::TextContent::new(
+                    "x".repeat(MAX_OUTPUT_BYTES + 1),
+                ))]),
+                preview(vec![
+                    ContentBlock::Text(crate::model::TextContent::new("ok")),
+                    ContentBlock::ToolCall(crate::model::ToolCall {
+                        id: "hidden".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    }),
+                ]),
+            ] {
+                assert!(collect(
+                    futures::stream::iter(vec![Ok(bad), Ok(terminal(StopReason::Stop, "ok", 0.0))]),
+                    &owner,
+                ).await.is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_a_sample_retains_usage_from_sparse_previews_once() {
+        let budget = CostBudget::new(None, Some(10.0), 0.0).unwrap();
+        let mut partial = AssistantMessage::default();
+        partial.content.push(ContentBlock::Text(crate::model::TextContent::new("preview")));
+        partial.usage.cost.total = 1.25;
+        let snapshot = StreamEvent::Snapshot {
+            partial: Arc::new(partial),
+            update: crate::model::StreamUpdate::TextDelta {
+                content_index: 0,
+                delta: "view".into(),
+            },
+        };
+        let (agent, probe) = agent(
+            vec![snapshot.clone(), snapshot],
+            true,
+            Some(budget.clone()),
+        );
+        let host = AgentToolInvocationHost::new(&agent, Arc::new(|_| {}));
+        let owner = AgentCx::for_request();
+        let mut pending = Box::pin(owner.with_current(host.sample(request(), "sampling-owner")));
+        let mut task = TaskContext::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut task).is_pending());
+        assert_eq!(probe.calls.lock().unwrap().len(), 1);
+        assert!((budget.snapshot().pending - 1.25).abs() < f64::EPSILON);
+        drop(pending);
+        assert!((budget.spent() - 1.25).abs() < f64::EPSILON);
+        assert_eq!(budget.snapshot().pending, 0.0);
     }
 
     #[test]

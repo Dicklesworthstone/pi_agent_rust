@@ -86,7 +86,7 @@ pub enum UserContent {
 }
 
 /// An assistant message.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {
     pub content: Vec<ContentBlock>,
@@ -194,7 +194,7 @@ pub struct StopDetails {
 // ============================================================================
 
 /// A content block in a message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ContentBlock {
     /// Plain text content.
@@ -220,7 +220,7 @@ pub enum ContentBlock {
 }
 
 /// Text content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextContent {
     pub text: String,
@@ -238,7 +238,7 @@ impl TextContent {
 }
 
 /// Thinking/reasoning content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingContent {
     pub thinking: String,
@@ -247,7 +247,7 @@ pub struct ThinkingContent {
 }
 
 /// Image content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageContent {
     pub data: String, // Base64 encoded
@@ -262,7 +262,7 @@ pub struct ImageContent {
 /// (usually the file name) that survives into the text placeholder providers
 /// without a media path receive. Providers serialize supported media natively;
 /// see [`MediaContent::placeholder`] for the unsupported-media representation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaContent {
     pub data: String, // Base64 encoded
@@ -373,14 +373,14 @@ pub fn format_media_size(bytes: u64) -> String {
 ///
 /// The `data` field is provider-controlled and not intended for user display;
 /// it is preserved on round-trip so cross-provider replays stay faithful.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedThinkingContent {
     pub data: String,
 }
 
 /// Tool call content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub id: String,
@@ -395,7 +395,7 @@ pub struct ToolCall {
 // ============================================================================
 
 /// Token usage and cost tracking.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub input: u64,
@@ -459,7 +459,7 @@ pub enum BillingUsage {
 }
 
 /// Cost breakdown in dollars.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cost {
     pub input: f64,
@@ -480,6 +480,19 @@ pub struct Cost {
 pub enum StreamEvent {
     Start {
         partial: AssistantMessage,
+    },
+
+    /// An indexed update with the provider's authoritative cumulative preview.
+    ///
+    /// Sparse extension streams can omit intervening deltas and block starts.
+    /// Keep that complete snapshot instead of fabricating missing events or
+    /// rebuilding it from the latest delta. Replace the previous preview and
+    /// discard any raw tool-argument fragments accumulated before the snapshot.
+    /// Only Done/Error end a response; even a complete tool call in this
+    /// preview is not executable yet.
+    Snapshot {
+        partial: Arc<AssistantMessage>,
+        update: StreamUpdate,
     },
 
     TextStart {
@@ -534,6 +547,184 @@ pub enum StreamEvent {
         reason: StopReason,
         error: AssistantMessage,
     },
+}
+
+/// The indexed, nonterminal part of a cumulative provider preview.
+///
+/// Start, Done and Error are deliberately absent: wrapping an update cannot
+/// finish a response, restart its lifecycle, or authorize a tool batch.
+#[derive(Debug, Clone)]
+pub enum StreamUpdate {
+    TextStart {
+        content_index: usize,
+    },
+    TextDelta {
+        content_index: usize,
+        delta: String,
+    },
+    TextEnd {
+        content_index: usize,
+        content: String,
+    },
+    ThinkingStart {
+        content_index: usize,
+    },
+    ThinkingDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ThinkingEnd {
+        content_index: usize,
+        content: String,
+    },
+    ToolCallStart {
+        content_index: usize,
+    },
+    ToolCallDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ToolCallEnd {
+        content_index: usize,
+        tool_call: ToolCall,
+    },
+}
+
+impl StreamUpdate {
+    /// Project an indexed assistant event without permitting lifecycle or
+    /// terminal events inside a snapshot.
+    #[must_use]
+    pub fn from_assistant_event(event: &AssistantMessageEvent) -> Option<Self> {
+        use AssistantMessageEvent as E;
+        Some(match event {
+            E::TextStart { content_index, .. } => Self::TextStart {
+                content_index: *content_index,
+            },
+            E::TextDelta {
+                content_index,
+                delta,
+                ..
+            } => Self::TextDelta {
+                content_index: *content_index,
+                delta: delta.clone(),
+            },
+            E::TextEnd {
+                content_index,
+                content,
+                ..
+            } => Self::TextEnd {
+                content_index: *content_index,
+                content: content.clone(),
+            },
+            E::ThinkingStart { content_index, .. } => Self::ThinkingStart {
+                content_index: *content_index,
+            },
+            E::ThinkingDelta {
+                content_index,
+                delta,
+                ..
+            } => Self::ThinkingDelta {
+                content_index: *content_index,
+                delta: delta.clone(),
+            },
+            E::ThinkingEnd {
+                content_index,
+                content,
+                ..
+            } => Self::ThinkingEnd {
+                content_index: *content_index,
+                content: content.clone(),
+            },
+            E::ToolCallStart { content_index, .. } => Self::ToolCallStart {
+                content_index: *content_index,
+            },
+            E::ToolCallDelta {
+                content_index,
+                delta,
+                ..
+            } => Self::ToolCallDelta {
+                content_index: *content_index,
+                delta: delta.clone(),
+            },
+            E::ToolCallEnd {
+                content_index,
+                tool_call,
+                ..
+            } => Self::ToolCallEnd {
+                content_index: *content_index,
+                tool_call: tool_call.clone(),
+            },
+            E::Start { .. } | E::Done { .. } | E::Error { .. } => return None,
+        })
+    }
+
+    /// Restore the original typed update with its complete cumulative preview.
+    #[must_use]
+    pub fn into_assistant_event(self, partial: Arc<AssistantMessage>) -> AssistantMessageEvent {
+        use AssistantMessageEvent as E;
+        match self {
+            Self::TextStart { content_index } => E::TextStart {
+                content_index,
+                partial,
+            },
+            Self::TextDelta {
+                content_index,
+                delta,
+            } => E::TextDelta {
+                content_index,
+                delta,
+                partial,
+            },
+            Self::TextEnd {
+                content_index,
+                content,
+            } => E::TextEnd {
+                content_index,
+                content,
+                partial,
+            },
+            Self::ThinkingStart { content_index } => E::ThinkingStart {
+                content_index,
+                partial,
+            },
+            Self::ThinkingDelta {
+                content_index,
+                delta,
+            } => E::ThinkingDelta {
+                content_index,
+                delta,
+                partial,
+            },
+            Self::ThinkingEnd {
+                content_index,
+                content,
+            } => E::ThinkingEnd {
+                content_index,
+                content,
+                partial,
+            },
+            Self::ToolCallStart { content_index } => E::ToolCallStart {
+                content_index,
+                partial,
+            },
+            Self::ToolCallDelta {
+                content_index,
+                delta,
+            } => E::ToolCallDelta {
+                content_index,
+                delta,
+                partial,
+            },
+            Self::ToolCallEnd {
+                content_index,
+                tool_call,
+            } => E::ToolCallEnd {
+                content_index,
+                tool_call,
+                partial,
+            },
+        }
+    }
 }
 
 // ============================================================================

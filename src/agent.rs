@@ -5505,6 +5505,7 @@ impl Agent {
                 .stream_rule_coordinator
                 .process_chunk(delta, StreamChannel::Thinking),
             StreamEvent::Start { partial } => self.check_stream_rule_snapshot(partial),
+            StreamEvent::Snapshot { partial, .. } => self.check_stream_rule_snapshot(partial),
             StreamEvent::Done { reason, message }
                 if !matches!(
                     reason,
@@ -5871,6 +5872,7 @@ impl Agent {
             if let Some((rule, retry)) = self.stream_rule_interruption(&event) {
                 let partial = match &event {
                     StreamEvent::Start { partial } => Some(partial),
+                    StreamEvent::Snapshot { partial, .. } => Some(partial.as_ref()),
                     StreamEvent::Done { message, .. } => Some(message),
                     _ if added_partial => match self.messages.last() {
                         Some(Message::Assistant(message)) => Some(message.as_ref()),
@@ -5890,6 +5892,27 @@ impl Agent {
             }
 
             match event {
+                StreamEvent::Snapshot { partial, update } => {
+                    saw_tool_call |= partial
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+                    // The provider already owns the cumulative reconstruction.
+                    // Applying the indexed delta again would duplicate text and
+                    // discard skipped blocks, signatures, or tool arguments.
+                    tool_call_raw_args.clear();
+                    self.update_partial_message(Arc::clone(&partial), &mut added_partial);
+                    if !sent_start {
+                        on_event(AgentEvent::MessageStart {
+                            message: Message::Assistant(Arc::clone(&partial)),
+                        });
+                        sent_start = true;
+                    }
+                    on_event(AgentEvent::MessageUpdate {
+                        message: Message::Assistant(Arc::clone(&partial)),
+                        assistant_message_event: update.into_assistant_event(partial),
+                    });
+                }
                 StreamEvent::Start { partial } => {
                     saw_tool_call |= partial
                         .content
@@ -9636,6 +9659,14 @@ impl ExtensionHostActions for AgentSessionHostActions {
 
         while let Some(event) = events.next().await {
             match event.map_err(|err| Error::provider(provider_name.clone(), err.to_string()))? {
+                StreamEvent::Snapshot { partial, .. } => {
+                    streamed_text.clear();
+                    for block in &partial.content {
+                        if let ContentBlock::Text(text) = block {
+                            streamed_text.push_str(&text.text);
+                        }
+                    }
+                }
                 StreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
                 StreamEvent::TextEnd { content, .. } => {
                     streamed_text.push_str(&content);

@@ -1062,81 +1062,97 @@ impl ExtensionStreamSimpleProvider {
     }
 
     fn assistant_event_to_stream_event(event: AssistantMessageEvent) -> StreamEvent {
+        use crate::model::StreamUpdate;
         match event {
             AssistantMessageEvent::Start { partial } => StreamEvent::Start {
                 partial: partial.as_ref().clone(),
             },
-            AssistantMessageEvent::TextStart { content_index, .. } => {
-                StreamEvent::TextStart { content_index }
-            }
+            AssistantMessageEvent::TextStart {
+                content_index,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::TextStart { content_index },
+            },
             AssistantMessageEvent::TextDelta {
                 content_index,
                 delta,
-                ..
-            } => StreamEvent::TextDelta {
-                content_index,
-                delta,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::TextDelta {
+                    content_index,
+                    delta,
+                },
             },
             AssistantMessageEvent::TextEnd {
                 content_index,
                 content,
-                ..
-            } => StreamEvent::TextEnd {
-                content_index,
-                content,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::TextEnd {
+                    content_index,
+                    content,
+                },
             },
-            AssistantMessageEvent::ThinkingStart { content_index, .. } => {
-                StreamEvent::ThinkingStart { content_index }
-            }
+            AssistantMessageEvent::ThinkingStart {
+                content_index,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::ThinkingStart { content_index },
+            },
             AssistantMessageEvent::ThinkingDelta {
                 content_index,
                 delta,
-                ..
-            } => StreamEvent::ThinkingDelta {
-                content_index,
-                delta,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::ThinkingDelta {
+                    content_index,
+                    delta,
+                },
             },
             AssistantMessageEvent::ThinkingEnd {
                 content_index,
                 content,
-                ..
-            } => StreamEvent::ThinkingEnd {
-                content_index,
-                content,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::ThinkingEnd {
+                    content_index,
+                    content,
+                },
             },
             AssistantMessageEvent::ToolCallStart {
                 content_index,
                 partial,
-            } => {
-                // #129: recover the tool-call id/name from the partial so the
-                // reconstructed stream stays correlatable from the start.
-                let (id, name) = match partial.content.get(content_index) {
-                    Some(crate::model::ContentBlock::ToolCall(tc)) => {
-                        (tc.id.clone(), tc.name.clone())
-                    }
-                    _ => (String::new(), String::new()),
-                };
-                StreamEvent::ToolCallStart {
-                    content_index,
-                    id,
-                    name,
-                }
-            }
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::ToolCallStart { content_index },
+            },
             AssistantMessageEvent::ToolCallDelta {
                 content_index,
                 delta,
-                ..
-            } => StreamEvent::ToolCallDelta {
-                content_index,
-                delta,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::ToolCallDelta {
+                    content_index,
+                    delta,
+                },
             },
             AssistantMessageEvent::ToolCallEnd {
                 content_index,
                 tool_call,
-                ..
-            } => StreamEvent::ToolCallEnd {
-                content_index,
-                tool_call,
+                partial,
+            } => StreamEvent::Snapshot {
+                partial,
+                update: StreamUpdate::ToolCallEnd {
+                    content_index,
+                    tool_call,
+                },
             },
             AssistantMessageEvent::Done { reason, message } => StreamEvent::Done {
                 reason,
@@ -2364,7 +2380,10 @@ export default function activate(pi) {
                     StreamEvent::Start { .. } => {
                         saw_start = true;
                     }
-                    StreamEvent::TextDelta { delta, .. } => {
+                    StreamEvent::Snapshot {
+                        update: crate::model::StreamUpdate::TextDelta { delta, .. },
+                        ..
+                    } => {
                         assert_eq!(delta, "hi");
                         saw_text_delta = true;
                     }
@@ -2576,7 +2595,10 @@ export default function activate(pi) {
 
             let mut text = String::new();
             while let Some(event) = stream.next().await {
-                if let StreamEvent::TextDelta { delta, .. } = event.expect("stream event") {
+                if let StreamEvent::Snapshot {
+                    update: crate::model::StreamUpdate::TextDelta { delta, .. },
+                    ..
+                } = event.expect("stream event") {
                     text.push_str(&delta);
                 }
             }
@@ -2749,7 +2771,10 @@ export default function init(pi) {
             while let Some(item) = stream.next().await {
                 let event = item.expect("stream event");
                 match event {
-                    StreamEvent::TextDelta { delta, .. } => {
+                    StreamEvent::Snapshot {
+                        update: crate::model::StreamUpdate::TextDelta { delta, .. },
+                        ..
+                    } => {
                         deltas.push(delta);
                     }
                     StreamEvent::Done { message, .. } => {
@@ -2841,7 +2866,10 @@ export default function init(pi) {
             while let Some(item) = stream.next().await {
                 let event = item.expect("stream event");
                 match event {
-                    StreamEvent::TextDelta { delta, .. } => {
+                    StreamEvent::Snapshot {
+                        update: crate::model::StreamUpdate::TextDelta { delta, .. },
+                        ..
+                    } => {
                         assert_eq!(delta, "日本語テスト 🦀");
                         saw_unicode = true;
                     }

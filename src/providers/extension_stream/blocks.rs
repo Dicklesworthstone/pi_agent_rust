@@ -17,6 +17,8 @@
 //! A populated message Start is itself an observed snapshot, even if no block
 //! events follow it. It binds the same identities and prefixes without marking
 //! those blocks as indexed or complete; their first indexed Start remains valid.
+//! Every indexed update also delivers its whole cumulative snapshot, so blocks
+//! without their own indexed event acquire the same commitments immediately.
 
 use super::{MAX_BLOCKS, limit, protocol};
 use crate::error::Result;
@@ -63,10 +65,14 @@ struct State {
     // A fixed-size commitment, not a retained copy of potentially huge tool
     // arguments or cumulative text. None denotes an unfinished preview.
     fingerprint: Option<[u8; 32]>,
-    // A message Start can seed a block before its first indexed event. Keep
-    // the last phase so an initial snapshot replay is distinct from replaying
-    // a delta that consumers have already observed.
+    // A cumulative snapshot can seed a block before its first indexed event.
+    // Keep the last phase so the first indexed Start remains valid while a
+    // duplicate Start or a reopening after End is rejected.
     phase: Option<Phase>,
+    // Other blocks' cumulative snapshots can reveal text before its own
+    // indexed delta arrives. Bind those snapshots separately from the text
+    // already delivered by this index's deltas.
+    indexed_text_prefix: Option<TextPrefix>,
 }
 
 // Keep identity commitments separate from completed-payload commitments. An
@@ -145,6 +151,7 @@ fn text_payload(block: &ContentBlock) -> Option<&str> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Ledger {
     entries: Vec<Option<State>>,
     tool_identities: Vec<Option<ToolIdentity>>,
@@ -161,43 +168,58 @@ impl Ledger {
     }
 
     fn admit_start(&mut self, content: &[ContentBlock]) -> Result<()> {
-        if content.len() > MAX_BLOCKS {
-            return Err(limit());
-        }
         if !self.entries.is_empty() {
             return Err(protocol("message start received after observed content"));
         }
-
-        // Prepare atomically: a duplicate identity in the initial snapshot
-        // must not leave a partially admitted ledger behind.
         let mut seeded = Self::new();
+        seeded.admit_snapshot(content)?;
+        *self = seeded;
+        Ok(())
+    }
+
+    fn admit_snapshot(&mut self, content: &[ContentBlock]) -> Result<()> {
+        // A partial is now delivered intact, including blocks without their
+        // own indexed event. Every previously displayed commitment must hold,
+        // and every newly displayed block becomes part of the same ledger.
+        self.admit_terminal(content)?;
         for (index, block) in content.iter().enumerate() {
+            let previous = self.entries.get(index).copied().flatten();
             let (kind, fingerprint) = match block {
                 ContentBlock::Text(_) => (Kind::Text, None),
                 ContentBlock::Thinking(_) => (Kind::Thinking, None),
                 ContentBlock::ToolCall(call) => {
-                    let identity = seeded.observe_tool(index, call)?;
-                    seeded.tool_identities.resize(index + 1, None);
-                    seeded.tool_identities[index] = Some(identity);
+                    let identity = self.observe_tool(index, call)?;
+                    if self.tool_identities.len() <= index {
+                        self.tool_identities.resize(index + 1, None);
+                    }
+                    self.tool_identities[index] = Some(identity);
                     (Kind::Tool, None)
                 }
-                // These blocks have no incremental event form. Preserve the
-                // complete opaque payload that was already delivered.
                 ContentBlock::RedactedThinking(_)
                 | ContentBlock::Image(_)
                 | ContentBlock::Media(_) => (Kind::Opaque, Some(block_fingerprint(block)?)),
             };
-            if let Some(text) = text_payload(block) {
-                seeded.text_prefixes.resize(index + 1, None);
-                seeded.text_prefixes[index] = Some(TextPrefix::new(text));
-            }
-            seeded.entries.push(Some(State {
+            let state = previous.unwrap_or(State {
                 kind,
                 fingerprint,
                 phase: None,
-            }));
+                indexed_text_prefix: None,
+            });
+            // Completed blocks already commit their complete payload. Keep
+            // prefix metadata only for blocks that can still accumulate text.
+            if state.fingerprint.is_none()
+                && let Some(text) = text_payload(block)
+            {
+                if self.text_prefixes.len() <= index {
+                    self.text_prefixes.resize(index + 1, None);
+                }
+                self.text_prefixes[index] = Some(TextPrefix::new(text));
+            }
+            if self.entries.len() <= index {
+                self.entries.resize(index + 1, None);
+            }
+            self.entries[index] = Some(state);
         }
-        *self = seeded;
         Ok(())
     }
 
@@ -232,9 +254,9 @@ impl Ledger {
         index: usize,
         event: &AssistantMessageEvent,
         block: &ContentBlock,
-    ) -> Result<Option<TextPrefix>> {
+    ) -> Result<()> {
         let Some(text) = text_payload(block) else {
-            return Ok(None);
+            return Ok(());
         };
         let delta = match event {
             AssistantMessageEvent::TextDelta { delta, .. }
@@ -242,13 +264,13 @@ impl Ledger {
             AssistantMessageEvent::TextEnd { .. } | AssistantMessageEvent::ThinkingEnd { .. } => {
                 None
             }
-            // An indexed Start does not itself deliver text. It still must
-            // preserve any prefix delivered by the enclosing message Start.
+            // An indexed Start also carries a cumulative snapshot. It must
+            // preserve every prefix delivered by an earlier snapshot.
             _ => {
                 if let Some(Some(previous)) = self.text_prefixes.get(index) {
                     previous.check(text)?;
                 }
-                return Ok(None);
+                return Ok(());
             }
         };
         let before_delta = if let Some(delta) = delta {
@@ -259,19 +281,22 @@ impl Ledger {
             text
         };
         if let Some(Some(previous)) = self.text_prefixes.get(index) {
-            let already_streamed = self
-                .entries
-                .get(index)
-                .copied()
-                .flatten()
-                .is_some_and(|state| matches!(state.phase, Some(Phase::Delta | Phase::End)));
-            // A populated message Start may precede the first delta replaying
-            // that same initial text. The full snapshot must preserve the seed,
-            // but only an earlier indexed delta must precede the new delta.
-            // Later sparse updates may skip text, never replay or overlap it.
-            previous.check(if already_streamed { before_delta } else { text })?;
+            previous.check(text)?;
         }
-        Ok(delta.map(|_| TextPrefix::new(text)))
+        if let Some(previous) = self
+            .entries
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|state| state.indexed_text_prefix)
+        {
+            // Initial and other-block snapshots may reveal text before its
+            // first indexed delivery. Only the last same-index delta must
+            // precede this delta; every displayed prefix still binds the full
+            // current snapshot above.
+            previous.check(before_delta)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)] // one match over the block lifecycle events
@@ -381,37 +406,35 @@ impl Ledger {
                 ));
             }
         }
-        let tool_identity = if let ContentBlock::ToolCall(call) = block {
-            Some(self.observe_tool(index, call)?)
-        } else {
-            None
-        };
-        let text_prefix = self.observe_text(index, event, block)?;
+        self.observe_text(index, event, block)?;
         let fingerprint = if phase == Phase::End {
             Some(block_fingerprint(block)?)
         } else {
             None
         };
-        if self.entries.len() <= index {
-            self.entries.resize(index + 1, None);
+        // Prepare all commitments atomically. An unrelated block in the same
+        // snapshot can fail after this indexed block has passed its checks.
+        let mut observed = self.clone();
+        if observed.entries.len() <= index {
+            observed.entries.resize(index + 1, None);
         }
-        if let Some(identity) = tool_identity {
-            if self.tool_identities.len() <= index {
-                self.tool_identities.resize(index + 1, None);
-            }
-            self.tool_identities[index] = Some(identity);
-        }
-        if let Some(prefix) = text_prefix {
-            if self.text_prefixes.len() <= index {
-                self.text_prefixes.resize(index + 1, None);
-            }
-            self.text_prefixes[index] = Some(prefix);
-        }
-        self.entries[index] = Some(State {
+        let indexed_text_prefix = if phase == Phase::Delta {
+            text_payload(block).map(TextPrefix::new)
+        } else {
+            self.entries
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|state| state.indexed_text_prefix)
+        };
+        observed.entries[index] = Some(State {
             kind,
             fingerprint,
             phase: Some(phase),
+            indexed_text_prefix,
         });
+        observed.admit_snapshot(&partial.content)?;
+        *self = observed;
         Ok(())
     }
 
@@ -514,7 +537,8 @@ mod tests {
     use super::super::{Decoder, ExtensionStreamSimpleProvider};
     use super::*;
     use crate::model::{
-        AssistantMessage, StopReason, StreamEvent, TextContent, ThinkingContent, ToolCall,
+        AssistantMessage, StopReason, StreamEvent, StreamUpdate, TextContent, ThinkingContent,
+        ToolCall,
     };
     use serde_json::{Value, json};
     use std::sync::Arc;
@@ -552,6 +576,15 @@ mod tests {
 
     fn push(decoder: &mut Decoder, event: AssistantMessageEvent) -> Result<Vec<StreamEvent>> {
         decoder.push(serde_json::to_value(event).unwrap())
+    }
+
+    fn with_partial(
+        event: AssistantMessageEvent,
+        content: Vec<ContentBlock>,
+    ) -> AssistantMessageEvent {
+        StreamUpdate::from_assistant_event(&event)
+            .expect("indexed test event")
+            .into_assistant_event(message(content))
     }
 
     fn reject(decoder: &mut Decoder, event: AssistantMessageEvent) {
@@ -592,7 +625,9 @@ mod tests {
             )
             .unwrap();
             assert!(
-                matches!(&result[0], StreamEvent::TextEnd { content: actual, .. } if actual == content)
+                matches!(&result[0], StreamEvent::Snapshot {
+                    update: StreamUpdate::TextEnd { content: actual, .. }, ..
+                } if actual == content)
             );
             assert!(
                 push(
@@ -638,7 +673,9 @@ mod tests {
             },
         )
         .unwrap();
-        let StreamEvent::ToolCallEnd { tool_call, .. } = &result[0] else {
+        let StreamEvent::Snapshot {
+            update: StreamUpdate::ToolCallEnd { tool_call, .. }, ..
+        } = &result[0] else {
             panic!("expected tool preview");
         };
         assert_eq!(
@@ -871,7 +908,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ledger.entries.len(), MAX_BLOCKS);
-        assert!(ledger.entries[..MAX_BLOCKS - 1].iter().all(Option::is_none));
+        assert!(ledger.entries[..MAX_BLOCKS - 1]
+            .iter()
+            .all(|state| state.is_some_and(|state| state.phase.is_none())));
     }
 
     fn terminal(reason: StopReason, content: Vec<ContentBlock>) -> AssistantMessageEvent {
@@ -947,17 +986,30 @@ mod tests {
             for first in [Phase::Start, Phase::Delta, Phase::End] {
                 for next in [Phase::Start, Phase::Delta, Phase::End] {
                     let mut decoder = decoder();
-                    let mut supplied = call();
-                    supplied.id = "PRIVATE-CANARY".into();
+                    let supplied = call();
+                    let mut content = vec![text(""); 3];
+                    content[first_index] = ContentBlock::ToolCall(supplied.clone());
+                    content[next_index] = ContentBlock::ToolCall(ToolCall {
+                        id: String::new(),
+                        ..supplied.clone()
+                    });
                     push(
                         &mut decoder,
-                        indexed_tool_preview(first_index, first, supplied.clone()),
+                        with_partial(
+                            indexed_tool_preview(first_index, first, supplied.clone()),
+                            content.clone(),
+                        ),
                     )
                     .unwrap();
-                    supplied.arguments = json!({"path": "other.txt"});
+                    let mut duplicate = supplied;
+                    duplicate.arguments = json!({"path": "other.txt"});
+                    content[next_index] = ContentBlock::ToolCall(duplicate.clone());
                     reject(
                         &mut decoder,
-                        indexed_tool_preview(next_index, next, supplied),
+                        with_partial(
+                            indexed_tool_preview(next_index, next, duplicate),
+                            content,
+                        ),
                     );
                 }
             }
@@ -970,15 +1022,28 @@ mod tests {
             let mut decoder = decoder();
             let mut unknown = call();
             unknown.id.clear();
+            let mut content = vec![ContentBlock::ToolCall(unknown.clone()); 2];
             for index in 0..2 {
                 push(
                     &mut decoder,
-                    indexed_tool_preview(index, Phase::Start, unknown.clone()),
+                    with_partial(
+                        indexed_tool_preview(index, Phase::Start, unknown.clone()),
+                        content.clone(),
+                    ),
                 )
                 .unwrap();
             }
-            push(&mut decoder, tool_preview(Phase::Delta, call())).unwrap();
-            reject(&mut decoder, indexed_tool_preview(1, next, call()));
+            content[0] = ContentBlock::ToolCall(call());
+            push(
+                &mut decoder,
+                with_partial(tool_preview(Phase::Delta, call()), content.clone()),
+            )
+            .unwrap();
+            content[1] = ContentBlock::ToolCall(call());
+            reject(
+                &mut decoder,
+                with_partial(indexed_tool_preview(1, next, call()), content),
+            );
         }
     }
 
@@ -997,7 +1062,10 @@ mod tests {
                 assert_eq!(
                     push(
                         &mut decoder,
-                        indexed_tool_preview(index, phase, calls[index].clone()),
+                        with_partial(
+                            indexed_tool_preview(index, phase, calls[index].clone()),
+                            calls.iter().cloned().map(ContentBlock::ToolCall).collect(),
+                        ),
                     )
                     .unwrap()
                     .len(),
@@ -1028,7 +1096,10 @@ mod tests {
         ledger.admit(&tool_preview(Phase::Start, call())).unwrap();
         assert!(
             ledger
-                .admit(&indexed_tool_preview(1, Phase::End, call()))
+                .admit(&with_partial(
+                    indexed_tool_preview(1, Phase::End, call()),
+                    vec![ContentBlock::ToolCall(call()); 2],
+                ))
                 .is_err()
         );
         assert_eq!(ledger.entries.len(), 1);
@@ -1038,7 +1109,13 @@ mod tests {
             ..call()
         };
         ledger
-            .admit(&indexed_tool_preview(1, Phase::End, other.clone()))
+            .admit(&with_partial(
+                indexed_tool_preview(1, Phase::End, other.clone()),
+                vec![
+                    ContentBlock::ToolCall(call()),
+                    ContentBlock::ToolCall(other.clone()),
+                ],
+            ))
             .unwrap();
         ledger
             .admit(&terminal(
@@ -1216,33 +1293,138 @@ mod tests {
     }
 
     #[test]
-    fn indexed_starts_do_not_consume_text_and_interleaved_prefixes_are_independent() {
+    fn indexed_starts_allow_initial_replay_and_interleaved_prefixes_are_independent() {
         let mut decoder = decoder();
+        let mut snapshot = vec![text("answer"), thinking("reason")];
         for (kind, index, content) in [(Kind::Text, 0, "answer"), (Kind::Thinking, 1, "reason")] {
             push(
                 &mut decoder,
-                text_preview(kind, index, Phase::Start, "", content),
+                with_partial(
+                    text_preview(kind, index, Phase::Start, "", content),
+                    snapshot.clone(),
+                ),
             )
             .unwrap();
             push(
                 &mut decoder,
-                text_preview(kind, index, Phase::Delta, content, content),
+                with_partial(
+                    text_preview(kind, index, Phase::Delta, content, content),
+                    snapshot.clone(),
+                ),
             )
             .unwrap();
         }
         for (kind, index, content) in [(Kind::Thinking, 1, "reason!"), (Kind::Text, 0, "answer!")] {
+            snapshot[index] = if kind == Kind::Text {
+                text(content)
+            } else {
+                thinking(content)
+            };
             push(
                 &mut decoder,
-                text_preview(kind, index, Phase::Delta, "!", content),
+                with_partial(
+                    text_preview(kind, index, Phase::Delta, "!", content),
+                    snapshot.clone(),
+                ),
             )
             .unwrap();
         }
         let output = push(
             &mut decoder,
-            terminal(StopReason::Stop, vec![text("answer!"), thinking("reason!")]),
+            terminal(StopReason::Stop, snapshot),
         )
         .unwrap();
         assert!(matches!(&output[0], StreamEvent::Done { .. }));
+    }
+
+    #[test]
+    fn another_blocks_snapshot_can_precede_texts_first_indexed_delivery() {
+        for kind in [Kind::Text, Kind::Thinking] {
+            let block = |content| {
+                if kind == Kind::Text {
+                    text(content)
+                } else {
+                    thinking(content)
+                }
+            };
+            let mut ledger = Ledger::new();
+            ledger
+                .admit(&text_preview(kind, 0, Phase::Delta, "A", "A"))
+                .unwrap();
+            ledger
+                .admit(&with_partial(
+                    indexed_tool_preview(1, Phase::Start, call()),
+                    vec![block("AB"), ContentBlock::ToolCall(call())],
+                ))
+                .unwrap();
+            let next = with_partial(
+                text_preview(kind, 0, Phase::Delta, "B", "AB"),
+                vec![block("AB"), ContentBlock::ToolCall(call())],
+            );
+            ledger.admit(&next).unwrap();
+            assert!(
+                ledger.admit(&next).is_err(),
+                "the indexed delta cannot replay twice"
+            );
+            let rewrite = with_partial(
+                text_preview(kind, 0, Phase::Delta, "!", "A!"),
+                vec![block("A!"), ContentBlock::ToolCall(call())],
+            );
+            assert!(
+                ledger.admit(&rewrite).is_err(),
+                "the full snapshot prefix still binds"
+            );
+            ledger
+                .admit(&with_partial(
+                    text_preview(kind, 0, Phase::Delta, "C", "ABC"),
+                    vec![block("ABC"), ContentBlock::ToolCall(call())],
+                ))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unindexed_snapshot_blocks_are_bound_before_later_updates_or_terminals() {
+        let opaque: ContentBlock = serde_json::from_value(
+            json!({"type":"image", "data":"YQ==", "mimeType":"image/png"}),
+        )
+        .unwrap();
+        let content = vec![text("visible"), ContentBlock::ToolCall(call()), opaque];
+        for terminal_update in [false, true] {
+            for changed in 0..4 {
+                let mut decoder = decoder();
+                let event = with_partial(
+                    text_preview(Kind::Text, 0, Phase::Delta, "visible", "visible"),
+                    content.clone(),
+                );
+                let output = push(&mut decoder, event).unwrap();
+                let StreamEvent::Snapshot { partial, .. } = &output[0] else {
+                    panic!("missing cumulative snapshot");
+                };
+                assert_eq!(partial.content, content);
+                let mut replacement = content.clone();
+                match changed {
+                    0 => replacement[1] = ContentBlock::ToolCall(ToolCall {
+                        name: "read".into(),
+                        ..call()
+                    }),
+                    1 => replacement[2] = text("retyped opaque content"),
+                    2 => {
+                        replacement.pop();
+                    }
+                    _ => replacement[0] = text("rewritten"),
+                }
+                let event = if terminal_update {
+                    terminal(StopReason::Stop, replacement)
+                } else {
+                    with_partial(
+                        text_preview(Kind::Text, 0, Phase::Delta, "", "unused"),
+                        replacement,
+                    )
+                };
+                reject(&mut decoder, event);
+            }
+        }
     }
 
     #[test]
@@ -1284,24 +1466,27 @@ mod tests {
             .admit(&block_event(Kind::Tool, Phase::Start))
             .unwrap();
         ledger
-            .admit(&text_preview(Kind::Text, 1, Phase::End, "", "complete"))
+            .admit(&with_partial(
+                text_preview(Kind::Text, 1, Phase::End, "", "complete"),
+                vec![ContentBlock::ToolCall(call()), text("complete")],
+            ))
             .unwrap();
         assert!(ledger.text_prefixes.is_empty());
+        let mut content = vec![text(""); MAX_BLOCKS];
+        content[0] = ContentBlock::ToolCall(call());
+        content[1] = text("complete");
+        content[MAX_BLOCKS - 1] = thinking("🦀");
         ledger
-            .admit(&text_preview(
-                Kind::Thinking,
-                MAX_BLOCKS - 1,
-                Phase::Delta,
-                "🦀",
-                "🦀",
+            .admit(&with_partial(
+                text_preview(Kind::Thinking, MAX_BLOCKS - 1, Phase::Delta, "🦀", "🦀"),
+                content,
             ))
             .unwrap();
         assert_eq!(ledger.text_prefixes.len(), MAX_BLOCKS);
-        assert!(
-            ledger.text_prefixes[..MAX_BLOCKS - 1]
-                .iter()
-                .all(Option::is_none)
-        );
+        assert!(ledger.text_prefixes[..2].iter().all(Option::is_none));
+        assert!(ledger.text_prefixes[2..MAX_BLOCKS - 1]
+            .iter()
+            .all(|prefix| prefix.is_some_and(|prefix| prefix.bytes == 0)));
         assert!(std::mem::size_of::<TextPrefix>() <= 40);
     }
 
@@ -1437,6 +1622,7 @@ mod tests {
             .unwrap();
         assert!(ledger.tool_identities.is_empty());
         let mut content = vec![text(""); MAX_BLOCKS];
+        content[0] = text("complete");
         content[MAX_BLOCKS - 1] = ContentBlock::ToolCall(call());
         ledger
             .admit(&AssistantMessageEvent::ToolCallStart {
@@ -1689,7 +1875,7 @@ mod tests {
         let initial = message(vec![
             text("seed 🦀"),
             thinking("reason"),
-            ContentBlock::ToolCall(incomplete),
+            ContentBlock::ToolCall(incomplete.clone()),
         ]);
         let mut decoder = decoder();
         push(
@@ -1712,9 +1898,30 @@ mod tests {
                 content_index: 2,
                 partial: Arc::clone(&initial),
             },
-            text_preview(Kind::Text, 0, Phase::Delta, "!", "seed 🦀!"),
-            text_preview(Kind::Thinking, 1, Phase::End, "", "reason completed"),
-            indexed_tool_preview(2, Phase::End, call()),
+            with_partial(
+                text_preview(Kind::Text, 0, Phase::Delta, "!", "seed 🦀!"),
+                vec![
+                    text("seed 🦀!"),
+                    thinking("reason"),
+                    ContentBlock::ToolCall(incomplete.clone()),
+                ],
+            ),
+            with_partial(
+                text_preview(Kind::Thinking, 1, Phase::End, "", "reason completed"),
+                vec![
+                    text("seed 🦀!"),
+                    thinking("reason completed"),
+                    ContentBlock::ToolCall(incomplete),
+                ],
+            ),
+            with_partial(
+                indexed_tool_preview(2, Phase::End, call()),
+                vec![
+                    text("seed 🦀!"),
+                    thinking("reason completed"),
+                    ContentBlock::ToolCall(call()),
+                ],
+            ),
         ] {
             push(&mut decoder, event).unwrap();
         }
@@ -1883,6 +2090,8 @@ mod tests {
             );
         }
         // Payload size cannot change the per-block retained memory budget.
-        assert!(std::mem::size_of::<State>() <= 40);
+        // Lifecycle plus the fixed-size same-index delta commitment, never
+        // a retained text or argument payload.
+        assert!(std::mem::size_of::<State>() <= 96);
     }
 }

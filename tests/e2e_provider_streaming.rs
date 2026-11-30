@@ -85,6 +85,9 @@ fn validate_event_ordering(events: &[StreamEvent], harness: &TestHarness, scenar
 
     for (idx, event) in events.iter().enumerate() {
         match event {
+            StreamEvent::Snapshot { .. } => {
+                panic!("{scenario}: native provider emitted a cumulative snapshot at {idx}");
+            }
             StreamEvent::Start { .. } => {
                 assert!(!has_started, "{scenario}: duplicate Start at index {idx}");
                 has_started = true;
@@ -588,6 +591,9 @@ async fn run_e2e_scenario(
 
     for event in &events {
         match event {
+            StreamEvent::Snapshot { .. } => {
+                panic!("native provider emitted a cumulative snapshot");
+            }
             StreamEvent::Start { .. } => timeline.push("start"),
             StreamEvent::TextStart { .. } => timeline.push("text_start"),
             StreamEvent::TextDelta { delta, .. } => {
