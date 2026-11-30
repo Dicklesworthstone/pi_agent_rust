@@ -598,6 +598,13 @@ impl ExtensionSession for InteractiveExtensionSession {
 }
 
 pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
+    render_extension_ui_prompt(request, None).0
+}
+
+pub(crate) fn render_extension_ui_prompt(
+    request: &ExtensionUiRequest,
+    selected: Option<usize>,
+) -> (String, Option<usize>) {
     let title = request
         .payload
         .get("title")
@@ -627,16 +634,30 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
     let capability = capability_identity
         .map(|(_, capability)| super::tool_render::sanitize_terminal_line(capability));
 
-    match request.method.as_str() {
+    let mut focused_line = None;
+    let mut text = match request.method.as_str() {
         "confirm" => {
-            capability.as_deref().map_or_else(
+            let mut out = capability.as_deref().map_or_else(
                 || format!("[{provenance}] confirm: {title}\n{message}\n\nEnter yes/no, or 'cancel'."),
                 |capability| {
                     format!(
                         "[{provenance}] capability request: {capability}\n{message}\n\nEnter yes/no, or 'cancel'."
                     )
                 },
-            )
+            );
+            if let Some(selected) = selected {
+                for (index, label) in ["Yes", "No"].iter().enumerate() {
+                    out.push('\n');
+                    let cursor = if index == selected {
+                        focused_line = Some(out.lines().count());
+                        '>'
+                    } else {
+                        ' '
+                    };
+                    let _ = write!(out, "{cursor} {}) {label}", index + 1);
+                }
+            }
+            out
         }
         "select" => {
             let options = request
@@ -659,7 +680,13 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
                     .or_else(|| opt.as_str())
                     .unwrap_or("");
                 let label = super::tool_render::sanitize_terminal_line(label);
-                let _ = writeln!(&mut out, "  {}) {label}", idx + 1);
+                let cursor = if selected == Some(idx) {
+                    focused_line = Some(out.lines().count());
+                    '>'
+                } else {
+                    ' '
+                };
+                let _ = writeln!(&mut out, "{cursor} {}) {label}", idx + 1);
             }
             out.push_str("\nEnter a number, label, or 'cancel'.");
             out
@@ -667,7 +694,11 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
         "input" => format!("[{provenance}] input: {title}\n{message}"),
         "editor" => format!("[{provenance}] editor: {title}\n{message}"),
         _ => format!("[{provenance}] {title} {message}"),
+    };
+    if selected.is_some() && matches!(request.method.as_str(), "select" | "confirm") {
+        text.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
     }
+    (text, focused_line)
 }
 
 pub fn parse_extension_ui_response(

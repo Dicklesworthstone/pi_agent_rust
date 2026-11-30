@@ -4910,55 +4910,13 @@ impl PiFtuiModel {
         let Some(question) = ask.request.request.questions.get(ask.question_index) else {
             return;
         };
-        let mut lines: Vec<String> = crate::ask::format_question_card(
+        let (text, focused_line) = crate::ask::render_question_card(
             question,
             ask.question_index,
             ask.request.request.questions.len(),
-        )
-        .lines()
-        .map(|line| sanitize(line).into_owned())
-        .collect();
-        // Locate the formatter's option rows by structure, not by searching
-        // model-authored question/description text for a numeric prefix.
-        let mut option_line = 2
-            + question
-                .header
-                .as_deref()
-                .unwrap_or("ask")
-                .matches('\n')
-                .count()
-            + question.question.trim().matches('\n').count();
-        let mut focused_line = None;
-        for (i, option) in question.options.iter().enumerate() {
-            let prefix = format!("  {}) ", i + 1);
-            if let Some(line) = lines.get_mut(option_line)
-                && let Some(rest) = line.strip_prefix(&prefix).map(str::to_string)
-            {
-                let cursor = if i == ask.selected { ">" } else { " " };
-                *line = if question.multi {
-                    let checked = if ask.checked.contains(&i) { "x" } else { " " };
-                    format!("{cursor} [{checked}] {}) {rest}", i + 1)
-                } else {
-                    format!("{cursor} {}) {rest}", i + 1)
-                };
-                if i == ask.selected {
-                    focused_line = Some(option_line);
-                }
-            }
-            option_line += 1
-                + option.label.matches('\n').count()
-                + option
-                    .description
-                    .as_deref()
-                    .map_or(0, |text| text.matches('\n').count());
-        }
-        lines.push(if question.multi {
-            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
-                .to_string()
-        } else {
-            "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)".to_string()
-        });
-        let text = lines.join("\n");
+            Some((ask.selected, &ask.checked)),
+        );
+        let text = text.lines().map(sanitize).collect::<Vec<_>>().join("\n");
         let index = ask.card_entry;
         let from_tail = self
             .prompt_viewport_focus
@@ -5063,32 +5021,8 @@ impl PiFtuiModel {
         if request.id != nav.request_id {
             return;
         }
-        let mut text = format_extension_ui_prompt(request).trim_end().to_string();
-        let mut focused_line = None;
-        match request.method.as_str() {
-            "confirm" => {
-                focused_line = Some(text.lines().count() + nav.selected);
-                text.push('\n');
-                text.push_str(if nav.selected == 0 {
-                    "> 1) Yes\n  2) No"
-                } else {
-                    "  1) Yes\n> 2) No"
-                });
-            }
-            "select" => {
-                let prefix = format!("  {}) ", nav.selected + 1);
-                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-                // The formatter makes every option label a single line and
-                // puts options after the message; a message can mimic a row.
-                if let Some(index) = lines.iter().rposition(|line| line.starts_with(&prefix)) {
-                    lines[index] = format!("> {}", lines[index].trim_start());
-                    focused_line = Some(index);
-                }
-                text = lines.join("\n");
-            }
-            _ => return,
-        }
-        text.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
+        let (text, focused_line) =
+            crate::interactive::render_extension_ui_prompt(request, Some(nav.selected));
         let text = sanitize(&text).into_owned();
         // Release the immutable navigation borrow before bumping the cache
         // revision, which mutates the model.

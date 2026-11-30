@@ -401,9 +401,22 @@ pub fn parse_question_reply(
 /// Plain-text card rendering for one question (host styles it).
 #[must_use]
 pub fn format_question_card(question: &AskQuestion, index: usize, total: usize) -> String {
+    render_question_card(question, index, total, None).0
+}
+
+/// Write the cursor alongside the actual option and return its logical line
+/// for viewports. Question, header and description text may contain numbered
+/// lines of their own.
+pub(crate) fn render_question_card(
+    question: &AskQuestion,
+    index: usize,
+    total: usize,
+    selection: Option<(usize, &[usize])>,
+) -> (String, Option<usize>) {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    let mut focused_line = None;
     let header = question.header.as_deref().unwrap_or("ask");
     let _ = writeln!(out, "[{header}] question {} of {total}", index + 1);
     let _ = writeln!(out, "{}", question.question.trim());
@@ -413,19 +426,25 @@ pub fn format_question_card(question: &AskQuestion, index: usize, total: usize) 
         } else {
             ""
         };
-        match &option.description {
-            Some(description) => {
-                let _ = writeln!(
-                    out,
-                    "  {}) {}{badge} — {description}",
-                    option_index + 1,
-                    option.label
-                );
-            }
-            None => {
-                let _ = writeln!(out, "  {}) {}{badge}", option_index + 1, option.label);
-            }
+        let focused = selection.is_some_and(|(selected, _)| selected == option_index);
+        if focused {
+            focused_line = Some(out.lines().count());
         }
+        out.push(if focused { '>' } else { ' ' });
+        if question.multi
+            && let Some((_, checked)) = selection
+        {
+            out.push_str(if checked.contains(&option_index) {
+                " [x]"
+            } else {
+                " [ ]"
+            });
+        }
+        let _ = write!(out, " {}) {}{badge}", option_index + 1, option.label);
+        if let Some(description) = &option.description {
+            let _ = write!(out, " — {description}");
+        }
+        out.push('\n');
     }
     let hint = if question.multi {
         "Enter numbers/labels (comma-separated for several), free text for Other, or 'cancel'."
@@ -433,7 +452,14 @@ pub fn format_question_card(question: &AskQuestion, index: usize, total: usize) 
         "Enter a number, label, free text for Other, or 'cancel'."
     };
     out.push_str(hint);
-    out
+    if selection.is_some() {
+        out.push_str(if question.multi {
+            "\nUp/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
+        } else {
+            "\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
+        });
+    }
+    (out, focused_line)
 }
 
 struct PendingAskReply {

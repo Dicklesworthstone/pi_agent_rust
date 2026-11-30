@@ -149,6 +149,8 @@ pub(crate) fn resolve_output_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 use self::ext_session::{InteractiveExtensionHostActions, InteractiveExtensionSession};
+#[cfg(feature = "ftui")]
+pub(crate) use self::ext_session::render_extension_ui_prompt;
 pub use self::ext_session::{format_extension_ui_prompt, parse_extension_ui_response};
 pub(crate) use self::file_refs::{extract_file_references, names_an_empty_file};
 use self::file_refs::{

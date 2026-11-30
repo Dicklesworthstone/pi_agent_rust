@@ -3370,37 +3370,14 @@ After approving access in the browser, press Enter in Pi to complete login."
         let Some(question) = card.request.request.questions.get(card.question_index) else {
             return;
         };
-        let mut lines: Vec<String> = crate::ask::format_question_card(
+        let (text, _) = crate::ask::render_question_card(
             question,
             card.question_index,
             card.request.request.questions.len(),
-        )
-        .lines()
-        .map(str::to_string)
-        .collect();
-        for i in 0..question.options.len() {
-            let prefix = format!("  {}) ", i + 1);
-            if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
-                let rest = line.strip_prefix(&prefix).unwrap_or("").to_string();
-                let cursor = if i == card.selected { ">" } else { " " };
-                *line = if question.multi {
-                    let checked = if card.checked.contains(&i) { "x" } else { " " };
-                    format!("{cursor} [{checked}] {}) {rest}", i + 1)
-                } else {
-                    format!("{cursor} {}) {rest}", i + 1)
-                };
-            }
-        }
-        lines.push(
-            if question.multi {
-                "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
-            } else {
-                "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
-            }
-            .to_string(),
+            Some((card.selected, &card.checked)),
         );
         if let Some(message) = self.messages.get_mut(card.message_index) {
-            message.content = lines.join("\n");
+            message.content = text;
             // Streaming reuses the finalized-message prefix without checking
             // content hashes. In-place cursor and checkbox edits invalidate it.
             self.message_render_cache.invalidate_prefix();
@@ -3541,27 +3518,8 @@ After approving access in the browser, press Enter in Pi to complete login."
         if request.id != nav.request_id {
             return;
         }
-        let mut content = format_extension_ui_prompt(request).trim_end().to_string();
-        match request.method.as_str() {
-            "confirm" => {
-                content.push('\n');
-                content.push_str(if nav.selected == 0 {
-                    "> 1) Yes\n  2) No"
-                } else {
-                    "  1) Yes\n> 2) No"
-                });
-            }
-            "select" => {
-                let prefix = format!("  {}) ", nav.selected + 1);
-                let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
-                if let Some(line) = lines.iter_mut().find(|line| line.starts_with(&prefix)) {
-                    *line = format!("> {}", line.trim_start());
-                }
-                content = lines.join("\n");
-            }
-            _ => return,
-        }
-        content.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
+        let (content, _) =
+            super::ext_session::render_extension_ui_prompt(request, Some(nav.selected));
         if let Some(message) = self.messages.get_mut(nav.message_index) {
             message.content = content;
             self.message_render_cache.invalidate_prefix();
@@ -5453,9 +5411,9 @@ mod stream_delta_batcher_tests {
         app.current_response = "Streaming response".to_string();
         let request = serde_json::from_value(json!({
             "questions": [{
-                "question": "Choose tools?",
+                "question": "Choose tools?\n  1) Earlier example",
                 "multi": true,
-                "options": [{"label": "Alpha"}, {"label": "Beta"}]
+                "options": [{"label": "Alpha", "description": "Examples:\n  2) Earlier alternative"}, {"label": "Beta"}]
             }]
         }))
         .expect("valid ask request");
@@ -5474,6 +5432,7 @@ mod stream_delta_batcher_tests {
         let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
         let moved = app.build_conversation_content();
         assert!(moved.contains("> [ ] 2) Beta"), "{moved}");
+        assert!(!moved.contains("> [ ] 2) Earlier alternative"), "{moved}");
         assert!(!moved.contains("> [ ] 1) Alpha"), "{moved}");
         assert!(app.prefix_cache_valid_for_test());
 
@@ -5501,7 +5460,7 @@ mod stream_delta_batcher_tests {
             let _ = app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
                 "streaming-extension",
                 method,
-                json!({"title": "Choose?", "options": ["Alpha", "Beta"]}),
+                json!({"title": "Choose?", "message": "Previous choices:\n  1) Old first\n  2) Old second", "options": ["Alpha", "Beta"]}),
             )));
             let before = app.build_conversation_content();
             assert!(before.contains(initial), "{method}: {before}");
