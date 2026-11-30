@@ -13,8 +13,8 @@
 
 use crate::agent::{
     AbortHandle, AgentEvent, AgentSession, InputSource, ManualCompactionProgress,
-    ProviderAdmissionGate, QueueMode, QueuedAgentMessage, SessionActionAdmissionGate,
-    SessionEditSnapshot,
+    ProviderAdmissionGate, ProviderTransitionAuthority, QueueMode, QueuedAgentMessage,
+    SessionActionAdmissionGate, SessionEditSnapshot,
 };
 use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
@@ -5103,6 +5103,11 @@ async fn run_with_input(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    // Extension providers may inspect Session or RPC queue
+                    // state before releasing admission. Keep both available
+                    // while waiting for their current request to finish.
+                    let admission = guard.provider_admission_gate();
+                    let provider_authority = admission.acquire_transition_authority(&cx).await?;
                     let entry = rpc_model_catalog(&guard, &options)?
                     .find(provider, model_id)
                     .cloned()
@@ -5138,8 +5143,14 @@ async fn run_with_input(
                         .thinking_level
                         .unwrap_or_default();
                     let clamped_level = entry.clamp_thinking_level(current_thinking);
-                    let _provider_transition =
-                        apply_model_change(&mut guard, &mut state, &entry, clamped_level).await?;
+                    apply_model_change(
+                        &mut guard,
+                        &mut state,
+                        &entry,
+                        clamped_level,
+                        &provider_authority,
+                    )
+                    .await?;
 
                     guard.agent.set_provider(provider_impl);
                     guard.agent.set_keyword_model(&entry);
@@ -5191,13 +5202,22 @@ async fn run_with_input(
                                 .map_err(|err| {
                                     Error::session(format!("session lock failed: {err}"))
                                 })?;
+                            let admission = guard.provider_admission_gate();
+                            let provider_authority =
+                                admission.acquire_transition_authority(&cx).await?;
                             let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                                 .await
                                 .map_err(|err| {
                                     Error::session(format!("state lock failed: {err}"))
                                 })?;
                             state.ensure_session_advancement_allowed()?;
-                            cycle_model_for_rpc(&mut guard, &mut state, &options).await
+                            cycle_model_for_rpc(
+                                &mut guard,
+                                &mut state,
+                                &options,
+                                &provider_authority,
+                            )
+                            .await
                         }
                     }
                     .await;
@@ -6180,6 +6200,8 @@ async fn run_with_input(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    let admission = guard.provider_admission_gate();
+                    let _provider_authority = admission.acquire_transition_authority(&cx).await?;
                     let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                         .await
                         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -6210,14 +6232,11 @@ async fn run_with_input(
                         })),
                     );
                     let save_enabled = guard.save_enabled();
-                    let _provider_transition = state
-                        .provider_admission
-                        .begin_transition(
-                            "fresh-session persistence was interrupted before live installation completed"
-                                .to_string(),
-                            &cx,
-                        )
-                        .await?;
+                    state.provider_admission.ensure_allowed()?;
+                    state.provider_admission.block(
+                        "fresh-session persistence was interrupted before live installation completed"
+                            .to_string(),
+                    );
                     if save_enabled
                         && let Err(first_err) = candidate.save().await
                             && let Err(retry_err) = candidate.save().await
@@ -19475,6 +19494,10 @@ async fn apply_thinking_level_for_session(
     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), cx)
         .await
         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+    // A provider callback can require either of the locks below to finish.
+    // Reserving admission first also leaves cancelled preparation harmless.
+    let admission = guard.provider_admission_gate();
+    let _provider_authority = admission.acquire_transition_authority(cx).await?;
     let mut state = OwnedMutexGuard::lock(shared_state, cx)
         .await
         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -19494,20 +19517,13 @@ async fn apply_thinking_level_for_session(
     if history_changed {
         candidate.append_thinking_level_change(level_str);
     }
-    let _provider_transition = if changed {
-        Some(
-            state
-                .provider_admission
-                .begin_transition(
-                    "thinking-level persistence was interrupted before live installation completed"
-                        .to_string(),
-                    cx,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
+    if changed {
+        state.provider_admission.ensure_allowed()?;
+        state.provider_admission.block(
+            "thinking-level persistence was interrupted before live installation completed"
+                .to_string(),
+        );
+    }
     if save_enabled
         && changed
         && let Err(first_err) = candidate.save().await
@@ -19535,7 +19551,8 @@ async fn apply_model_change(
     state: &mut RpcSharedState,
     entry: &ModelEntry,
     thinking_level: crate::model::ThinkingLevel,
-) -> Result<OwnedMutexGuard<()>> {
+    _provider_authority: &ProviderTransitionAuthority,
+) -> Result<()> {
     let cx = AgentCx::for_current_or_request();
     state.bind_provider_admission(guard.provider_admission_gate());
     state.ensure_session_advancement_allowed()?;
@@ -19560,14 +19577,14 @@ async fn apply_model_change(
         candidate.append_thinking_level_change(thinking_level);
     }
     guard.invalidate_background_compaction();
-    let provider_transition = state
-        .provider_admission
-        .begin_transition(
-            "model selection persistence was interrupted before live installation completed"
-                .to_string(),
-            &cx,
-        )
-        .await?;
+    // The caller acquired provider authority before locking shared RPC state.
+    // Reacquiring it here would self-deadlock, and acquiring it only here would
+    // deadlock a provider callback waiting for the Session held above.
+    state.provider_admission.ensure_allowed()?;
+    state.provider_admission.block(
+        "model selection persistence was interrupted before live installation completed"
+            .to_string(),
+    );
     if save_enabled
         && let Err(first_err) = candidate.save().await
         && let Err(retry_err) = candidate.save().await
@@ -19580,7 +19597,7 @@ async fn apply_model_change(
     }
     *inner_session = candidate;
     guard.agent.disarm_prewalk();
-    Ok(provider_transition)
+    Ok(())
 }
 
 /// Extract fork-picker text from borrowed session entries. Image and media
@@ -19630,6 +19647,7 @@ async fn cycle_model_for_rpc(
     guard: &mut AgentSession,
     state: &mut RpcSharedState,
     options: &RpcOptions,
+    provider_authority: &ProviderTransitionAuthority,
 ) -> Result<Option<(ModelEntry, crate::model::ThinkingLevel, bool)>> {
     let catalog = rpc_model_catalog(guard, options)?;
     let is_scoped = !options.scoped_models.is_empty();
@@ -19740,7 +19758,7 @@ async fn cycle_model_for_rpc(
     };
 
     let next_thinking = next_entry.clamp_thinking_level(desired_thinking);
-    let _provider_transition = apply_model_change(guard, state, &next_entry, next_thinking).await?;
+    apply_model_change(guard, state, &next_entry, next_thinking, provider_authority).await?;
 
     guard.agent.set_provider(provider_impl);
     guard.agent.set_keyword_model(&next_entry);
@@ -32485,9 +32503,15 @@ export default function init(pi) {
 
             let options = rpc_options_with_models(vec![current.clone(), next]);
             let mut shared_state = RpcSharedState::new(&options.config);
-            let err = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect_err("missing credentials should abort model cycling");
+                .expect("provider authority");
+            let err =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect_err("missing credentials should abort model cycling");
             assert!(
                 err.to_string().contains("Missing credentials"),
                 "unexpected error: {err}"
@@ -32569,8 +32593,14 @@ export default function init(pi) {
                         build_test_rpc_options(&handle, temp.path().join("auth.json"));
                     options.available_models = candidates;
                     let mut state = RpcSharedState::new(&options.config);
+                    let authority = agent_session
+                        .provider_admission_gate()
+                        .acquire_transition_authority(&AgentCx::for_request())
+                        .await
+                        .expect("provider authority");
                     let result =
-                        cycle_model_for_rpc(&mut agent_session, &mut state, &options).await;
+                        cycle_model_for_rpc(&mut agent_session, &mut state, &options, &authority)
+                            .await;
 
                     if key.is_none() {
                         let error = result.expect_err("stale credentials cannot admit the model");
@@ -32672,9 +32702,15 @@ export default function init(pi) {
             let options = rpc_options_with_models(vec![current.clone(), next]);
             let mut shared_state = RpcSharedState::new(&options.config);
 
-            let err = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect_err("unwritable model-selection candidate must fail closed");
+                .expect("provider authority");
+            let err =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect_err("unwritable model-selection candidate must fail closed");
             assert!(err.is_session_persistence(), "unexpected error: {err}");
             assert!(shared_state.provider_admission.reason().is_some());
             assert_eq!(
@@ -32743,10 +32779,16 @@ export default function init(pi) {
             shared_state.active_failover_model =
                 Some(("anthropic".to_string(), "stale-fallback".to_string()));
             shared_state.failover_chain_position = Some(2);
-            let result = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect("cycle should succeed")
-                .expect("should choose next model");
+                .expect("provider authority");
+            let result =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect("cycle should succeed")
+                    .expect("should choose next model");
 
             assert_eq!(result.0.model.provider, next.model.provider);
             assert_eq!(result.0.model.id, next.model.id);
@@ -32800,10 +32842,16 @@ export default function init(pi) {
 
             let mut agent_session = build_test_agent_session(Session::in_memory());
             let mut shared_state = RpcSharedState::new(&options.config);
-            let result = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect("cycle should succeed")
-                .expect("should choose next model");
+                .expect("provider authority");
+            let result =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect("cycle should succeed")
+                    .expect("should choose next model");
 
             assert_eq!(result.0.model.provider, next.model.provider);
             assert_eq!(result.0.model.id, next.model.id);
@@ -33252,8 +33300,13 @@ export default function init(pi) {
                     "https://native.example.test/v1",
                 ),
             ] {
+                let authority = agent_session
+                    .provider_admission_gate()
+                    .acquire_transition_authority(&AgentCx::for_request())
+                    .await
+                    .expect("provider authority");
                 let (entry, actual_thinking, is_scoped) =
-                    cycle_model_for_rpc(&mut agent_session, &mut state, &options)
+                    cycle_model_for_rpc(&mut agent_session, &mut state, &options, &authority)
                         .await
                         .expect("cycle live scoped model")
                         .expect("next scoped model");
@@ -33699,6 +33752,186 @@ export default function init(pi) {
     }
 
     #[test]
+    fn rpc_model_controls_leave_provider_callback_state_available_while_waiting() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for command in [
+                "set_model",
+                "cycle_model",
+                "fresh",
+                "set_thinking_level",
+                "cycle_thinking_level",
+            ] {
+                for abandon in [false, true] {
+                    let temp = tempfile::tempdir().expect("tempdir");
+                    let mut current = dummy_entry("current-model", true);
+                    current.api_key = Some("current-key".to_string());
+                    let mut next = dummy_entry("next-model", true);
+                    next.api_key = Some("next-key".to_string());
+                    let provider =
+                        providers::create_provider(&current, None).expect("current provider");
+                    let mut stored = Session::in_memory();
+                    stored.set_model_header(
+                        Some(current.model.provider.clone()),
+                        Some(current.model.id.clone()),
+                        Some("low".to_string()),
+                    );
+                    let mut agent_session =
+                        build_test_agent_session_with_provider(stored, provider);
+                    agent_session.agent.stream_options_mut().thinking_level =
+                        Some(ThinkingLevel::Low);
+                    let store = Arc::clone(&agent_session.session);
+                    let admission = agent_session.provider_admission_gate();
+                    let actions = agent_session.session_action_admission_gate();
+                    let cx = AgentCx::for_request();
+                    // An extension completion holds this real permit while
+                    // its provider callback may still need Session access.
+                    let provider_call = admission.acquire(&cx).await.unwrap();
+                    let mut options =
+                        build_test_rpc_options(&runtime_handle, temp.path().join("auth.json"));
+                    options.available_models = vec![current.clone(), next.clone()];
+                    let (in_tx, in_rx) = mpsc::channel(2);
+                    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+                    in_tx
+                        .send(
+                            &cx,
+                            json!({
+                                "id": "control",
+                                "type": command,
+                                "provider": &next.model.provider,
+                                "modelId": &next.model.id,
+                                "level": "high",
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                    let mut server = Box::pin(run(agent_session, options, in_rx, out_tx));
+                    assert!(futures::poll!(server.as_mut()).is_pending());
+                    assert!(
+                        out_rx.try_recv().is_err(),
+                        "{command} must wait for admission"
+                    );
+                    admission.ensure_allowed().unwrap();
+                    let mut action = Box::pin(actions.acquire(&cx));
+                    let std::task::Poll::Ready(Ok(action_permit)) = futures::poll!(action.as_mut())
+                    else {
+                        panic!("{command} must not block provider Session callbacks");
+                    };
+                    {
+                        let mut callback_store = store.try_lock().unwrap_or_else(|_| {
+                            panic!("{command} holds Session while waiting for its provider")
+                        });
+                        assert!(callback_store.entries.is_empty());
+                        assert_eq!(
+                            callback_store.header.model_id,
+                            Some(current.model.id.clone())
+                        );
+                        assert_eq!(callback_store.header.thinking_level.as_deref(), Some("low"));
+                        callback_store.append_custom_entry(
+                            "provider-callback".to_string(),
+                            Some(json!({ "command": command })),
+                        );
+                    }
+                    drop(action_permit);
+                    if abandon {
+                        // Cancelling a preparation that has not reached its
+                        // save cannot turn a healthy Session into quarantine.
+                        drop(server);
+                        admission.ensure_allowed().unwrap();
+                        let stored = store.try_lock().unwrap();
+                        assert_eq!(stored.entries.len(), 1);
+                        assert_eq!(stored.header.model_id, Some(current.model.id.clone()));
+                        assert_eq!(stored.header.thinking_level.as_deref(), Some("low"));
+                        drop(stored);
+                        drop(provider_call);
+                        continue;
+                    }
+                    drop(provider_call);
+                    assert!(futures::poll!(server.as_mut()).is_pending());
+                    let response = out_rx
+                        .try_iter()
+                        .map(|line| parse_response(&line))
+                        .find(|value| value["command"] == command)
+                        .unwrap_or_else(|| panic!("{command} must finish after callback release"));
+                    assert_ok(&response, command);
+                    admission.ensure_allowed().unwrap();
+                    {
+                        let stored = store.try_lock().unwrap();
+                        assert!(stored.entries.iter().any(|entry| matches!(
+                            entry,
+                            SessionEntry::Custom(entry)
+                                if entry.custom_type == "provider-callback"
+                        )));
+                        match command {
+                            "set_model" | "cycle_model" => {
+                                assert_eq!(stored.header.model_id, Some(next.model.id.clone()));
+                            }
+                            "set_thinking_level" => {
+                                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                            }
+                            "cycle_thinking_level" => {
+                                assert_eq!(stored.header.thinking_level.as_deref(), Some("medium"));
+                            }
+                            "fresh" => assert!(response["data"]["newSessionId"].is_string()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    drop(in_tx);
+                    server.await.expect("RPC shutdown");
+                }
+            }
+        }));
+    }
+
+    #[test]
+    fn thinking_change_waits_without_holding_shared_rpc_state() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let agent_session = build_test_agent_session(Session::in_memory());
+            let store = Arc::clone(&agent_session.session);
+            let admission = agent_session.provider_admission_gate();
+            let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+            let shared = Arc::new(asupersync::sync::Mutex::new(
+                RpcSharedState::new_with_provider_admission(&Config::default(), admission.clone()),
+            ));
+            let cx = AgentCx::for_request();
+            let provider_call = admission.acquire(&cx).await.unwrap();
+            let mut change = Box::pin(apply_thinking_level_for_session(
+                Arc::clone(&session),
+                Arc::clone(&shared),
+                ThinkingLevel::High,
+                &cx,
+            ));
+            assert!(futures::poll!(change.as_mut()).is_pending());
+            assert!(
+                store.try_lock().is_ok(),
+                "provider callback can inspect Session"
+            );
+            assert!(
+                shared.try_lock().is_ok(),
+                "provider callback can inspect RPC queues"
+            );
+            drop(change);
+            admission.ensure_allowed().unwrap();
+            assert!(store.try_lock().unwrap().entries.is_empty());
+            drop(provider_call);
+            apply_thinking_level_for_session(session, shared, ThinkingLevel::High, &cx)
+                .await
+                .unwrap();
+            assert_eq!(
+                store.try_lock().unwrap().header.thinking_level.as_deref(),
+                Some("high")
+            );
+        });
+    }
+
+    #[test]
     fn cycle_model_for_rpc_inherits_cancelled_context_when_session_lock_is_held() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -33736,12 +33969,22 @@ export default function init(pi) {
                 .await
                 .expect("session lock");
 
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&hold_cx)
+                .await
+                .expect("provider authority");
             let ambient_cx = asupersync::Cx::for_testing();
             ambient_cx.set_cancel_requested(true);
             let _current = asupersync::Cx::set_current(Some(ambient_cx));
 
             let err = {
-                let cycle = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options);
+                let cycle = cycle_model_for_rpc(
+                    &mut agent_session,
+                    &mut shared_state,
+                    &options,
+                    &authority,
+                );
                 futures::pin_mut!(cycle);
                 let inner = asupersync::time::timeout(
                     asupersync::time::wall_now(),
