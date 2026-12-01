@@ -707,10 +707,10 @@ fn find_registered_default(
     matches_declared_provider.then_some(entry)
 }
 
-/// A resolvable provider/model pair wins over the separate default provider.
+/// A registered provider/model pair wins over the separate default provider.
 /// Otherwise, preserve a registered bare ID such as `deepseek/model`, even
 /// when its namespace is also the name of a built-in provider.
-fn configured_model_spec<'a>(
+fn interpret_model_spec<'a>(
     spec: &'a str,
     provider: Option<&'a str>,
     registry: &ModelRegistry,
@@ -743,7 +743,7 @@ fn resolve_configured_model(
         return Ok(None);
     };
     let (provider, id) =
-        configured_model_spec(spec, config.default_provider.as_deref(), registry, scoped);
+        interpret_model_spec(spec, config.default_provider.as_deref(), registry, scoped);
     let registered = find_registered_default(provider, id, registry, scoped);
     // An unqualified ID leaves the provider to the active scope. Qualified
     // lookups retain the registry's exact provider and model normalization.
@@ -1009,7 +1009,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
             // provider (via its prefix or `config.default_provider`); otherwise
             // use the explicitly selected provider's built-in default model.
             let configured_default = config.default_model.as_deref().and_then(|spec| {
-                let (configured_provider, id) = configured_model_spec(
+                let (configured_provider, id) = interpret_model_spec(
                     spec,
                     config.default_provider.as_deref(),
                     registry,
@@ -1041,7 +1041,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
                 .default_model
                 .as_deref()
                 .and_then(|spec| {
-                    let (configured_provider, id) = configured_model_spec(
+                    let (configured_provider, id) = interpret_model_spec(
                         spec,
                         config.default_provider.as_deref(),
                         registry,
@@ -1086,8 +1086,10 @@ pub(crate) fn select_model_and_thinking_with_fallback(
             ));
         }
     } else if let Some(model_id) = cli.model.as_deref() {
-        if let Some((provider, scoped_model_id)) = split_provider_model_spec(model_id) {
-            selected_model = registry.resolve(provider, scoped_model_id);
+        let (requested_provider, requested_id) =
+            interpret_model_spec(model_id, None, registry, &[]);
+        if let Some(provider) = requested_provider {
+            selected_model = registry.resolve(provider, requested_id);
             if selected_model.is_none() && registry.extension_provider_was_registered(provider) {
                 bail!(
                     "Model {model_id} not found. Restore the extension provider's model \
@@ -1101,7 +1103,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
             let matches: Vec<ModelEntry> = registry
                 .models()
                 .iter()
-                .filter(|m| m.model.id.eq_ignore_ascii_case(model_id))
+                .filter(|m| m.model.id.eq_ignore_ascii_case(model_id.trim()))
                 .cloned()
                 .collect();
             if matches.is_empty() {
@@ -1111,7 +1113,7 @@ pub(crate) fn select_model_and_thinking_with_fallback(
                 );
             }
             if let Some(default_provider) = config.default_provider.as_deref() {
-                selected_model = registry.find(default_provider, model_id);
+                selected_model = registry.find(default_provider, model_id.trim());
             }
             if selected_model.is_none() {
                 selected_model = select_preferred_exact_id_match(&matches);
@@ -1450,10 +1452,11 @@ fn resolve_role_spec(
     if model_part.is_empty() {
         return None;
     }
-    let entry = if let Some((provider, model_id)) = split_provider_model_spec(model_part) {
+    let (provider, model_id) = interpret_model_spec(model_part, None, registry, &[]);
+    let entry = if let Some(provider) = provider {
         registry.resolve(provider, model_id)
     } else {
-        registry.find_by_id(model_part)
+        registry.find_by_id(model_id)
     };
     entry.map(|entry| (entry, thinking))
 }
@@ -2460,7 +2463,8 @@ fn try_match_model(
     available_models: &[ModelEntry],
     registry: &ModelRegistry,
 ) -> Option<ModelEntry> {
-    if let Some((provider, model_id)) = split_provider_model_spec(pattern) {
+    let (provider, model_id) = interpret_model_spec(pattern, None, registry, &[]);
+    if let Some(provider) = provider {
         // Resolve the destination before filtering credentials. Removing an
         // unready declared provider first can turn its name into a native
         // alias and silently select another provider or fabricate its route.
@@ -3816,6 +3820,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn namespaced_model_ids_prefer_registered_routes_before_ad_hoc_synthesis() {
+        let id = "ollama/team-model";
+        let mut relay = test_model_entry(id, "team-relay", true);
+        relay.model.base_url = "https://team-relay.example/v1".to_string();
+        let native = test_model_entry("team-model", "ollama", true);
+
+        for (entries, expected) in [
+            (vec![relay.clone()], &relay),
+            (vec![relay.clone(), native.clone()], &native),
+            (vec![native.clone(), relay.clone()], &native),
+        ] {
+            let registry = registry_with_entries(entries);
+            let cli = cli::Cli::parse_from(["pi", "--model", id]);
+            let selected = select_model_and_thinking(
+                &cli,
+                &Config::default(),
+                &Session::in_memory(),
+                &registry,
+                &[],
+                Path::new("/tmp"),
+            )
+            .expect("CLI selection");
+            let scoped = resolve_model_scope(&[format!("{id}:high")], &registry, false);
+            assert_eq!(scoped.len(), 1);
+            assert_eq!(scoped[0].thinking_level, Some(model::ThinkingLevel::High));
+            let (role, thinking) =
+                resolve_role_spec(&format!("{id}:high"), &registry).expect("role selection");
+            assert_eq!(thinking, Some(model::ThinkingLevel::High));
+            for found in [&selected.model_entry, &scoped[0].model, &role] {
+                assert_eq!(found.model.provider, expected.model.provider);
+                assert_eq!(found.model.id, expected.model.id);
+                assert_eq!(found.model.base_url, expected.model.base_url);
+            }
+        }
+
+        // A missing key for the registered destination cannot reinterpret its
+        // ID as a ready, keyless Ollama model during automatic scope admission.
+        relay.api_key = None;
+        relay.auth_header = true;
+        let registry = registry_with_entries(vec![relay]);
+        assert!(resolve_model_scope(&[id.to_string()], &registry, false).is_empty());
+        let scoped = resolve_model_scope(&[id.to_string()], &registry, true);
+        assert_eq!(scoped[0].model.model.provider, "team-relay");
+        let unlisted = resolve_model_scope(&["ollama/unlisted".to_string()], &registry, true);
+        assert_eq!(unlisted[0].model.model.provider, "ollama");
+        assert_eq!(unlisted[0].model.model.id, "unlisted");
     }
 
     #[test]
