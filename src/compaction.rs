@@ -2641,16 +2641,59 @@ async fn complete_simple(
 
     let mut stream = provider.stream(&context, &options).await?;
     let mut final_message: Option<AssistantMessage> = None;
+    let mut requested_tool = false;
 
     while let Some(event) = stream.next().await {
-        match event? {
+        let event = event?;
+        // These requests deliberately expose no tools. Even a provider that
+        // later reports a clean stop cannot turn a tool request into a summary
+        // that is safe to install in place of conversation history.
+        requested_tool |= match &event {
+            crate::model::StreamEvent::ToolCallStart { .. }
+            | crate::model::StreamEvent::ToolCallDelta { .. }
+            | crate::model::StreamEvent::ToolCallEnd { .. } => true,
+            crate::model::StreamEvent::Start { partial } => partial
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_))),
+            crate::model::StreamEvent::Snapshot { partial, update } => {
+                partial
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                    || matches!(
+                        update,
+                        crate::model::StreamUpdate::ToolCallStart { .. }
+                        | crate::model::StreamUpdate::ToolCallDelta { .. }
+                        | crate::model::StreamUpdate::ToolCallEnd { .. }
+                    )
+            }
+            _ => false,
+        };
+        match event {
             crate::model::StreamEvent::Done { reason, message } => {
                 if reason == StopReason::Aborted || message.stop_reason == StopReason::Aborted {
                     return Err(Error::Aborted);
                 }
-                if reason == StopReason::Error || message.stop_reason == StopReason::Error {
+                if reason == StopReason::Error
+                    || message.stop_reason == StopReason::Error
+                    || message.error_message.is_some()
+                {
                     return Err(summary_response_error(message.error_message));
                 }
+                // A nonempty token-limit fragment, refusal, or paused turn is
+                // not a completed checkpoint. Both terminal fields must agree
+                // before any caller can discard the summarized history.
+                if reason != StopReason::Stop || message.stop_reason != StopReason::Stop {
+                    return Err(Error::api(format!(
+                        "Summarization did not finish cleanly (event: {reason:?}, message: {:?})",
+                        message.stop_reason
+                    )));
+                }
+                requested_tool |= message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)));
                 final_message = Some(message);
             }
             crate::model::StreamEvent::Error { reason, error } => {
@@ -2663,6 +2706,12 @@ async fn complete_simple(
         }
     }
 
+    // Keep draining after an unexpected tool preview or terminal so that
+    // durable accounting failures remain observable and cannot become local
+    // fallback authorization when the stream settles.
+    if requested_tool {
+        return Err(Error::api("Tool-free summarization requested a tool call"));
+    }
     final_message.ok_or_else(|| Error::api("Stream ended without Done event"))
 }
 
@@ -7800,6 +7849,26 @@ mod tests {
             done: bool,
             reason: StopReason,
             stop_reason: StopReason,
+            error_message: Option<String>,
+            terminal_tool: bool,
+            previews: Vec<crate::model::StreamEvent>,
+            trailing_failure: Option<fn() -> Error>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl TerminalProvider {
+            fn new(reason: StopReason, stop_reason: StopReason) -> Self {
+                Self {
+                    done: true,
+                    reason,
+                    stop_reason,
+                    error_message: None,
+                    terminal_tool: false,
+                    previews: Vec::new(),
+                    trailing_failure: None,
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
         }
 
         #[async_trait]
@@ -7823,10 +7892,15 @@ mod tests {
             ) -> crate::error::Result<
                 Pin<Box<dyn Stream<Item = crate::error::Result<crate::model::StreamEvent>> + Send>>,
             > {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut content = vec![ContentBlock::Text(TextContent::new("incomplete summary"))];
+                if self.terminal_tool {
+                    content.push(ContentBlock::ToolCall(summary_tool_call()));
+                }
                 let message = AssistantMessage {
-                    content: vec![ContentBlock::Text(TextContent::new("incomplete summary"))],
+                    content,
                     stop_reason: self.stop_reason,
-                    error_message: Some("terminal summary failure".to_string()),
+                    error_message: self.error_message.clone(),
                     ..AssistantMessage::default()
                 };
                 let event = if self.done {
@@ -7840,8 +7914,72 @@ mod tests {
                         error: message,
                     }
                 };
-                Ok(Box::pin(futures::stream::iter(vec![Ok(event)])))
+                let mut events: Vec<_> = self.previews.iter().cloned().map(Ok).collect();
+                events.push(Ok(event));
+                if let Some(failure) = self.trailing_failure {
+                    events.push(Err(failure()));
+                }
+                Ok(Box::pin(futures::stream::iter(events)))
             }
+        }
+
+        fn summary_tool_call() -> crate::model::ToolCall {
+            crate::model::ToolCall {
+                id: "summary-tool".to_string(),
+                name: "bash".to_string(),
+                arguments: json!({ "command": "unexpected tool request" }),
+                thought_signature: None,
+            }
+        }
+
+        fn summary_tool_previews() -> Vec<crate::model::StreamEvent> {
+            use crate::model::{StreamEvent, StreamUpdate};
+
+            let tool_partial = AssistantMessage {
+                content: vec![ContentBlock::ToolCall(summary_tool_call())],
+                ..AssistantMessage::default()
+            };
+            let empty_partial = Arc::new(AssistantMessage::default());
+            vec![
+                StreamEvent::Start {
+                    partial: tool_partial.clone(),
+                },
+                StreamEvent::Snapshot {
+                    partial: Arc::new(tool_partial),
+                    update: StreamUpdate::TextStart { content_index: 1 },
+                },
+                StreamEvent::ToolCallStart {
+                    content_index: 0,
+                    id: "summary-tool".to_string(),
+                    name: "bash".to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    content_index: 0,
+                    delta: "{}".to_string(),
+                },
+                StreamEvent::ToolCallEnd {
+                    content_index: 0,
+                    tool_call: summary_tool_call(),
+                },
+                StreamEvent::Snapshot {
+                    partial: Arc::clone(&empty_partial),
+                    update: StreamUpdate::ToolCallStart { content_index: 0 },
+                },
+                StreamEvent::Snapshot {
+                    partial: Arc::clone(&empty_partial),
+                    update: StreamUpdate::ToolCallDelta {
+                        content_index: 0,
+                        delta: "{}".to_string(),
+                    },
+                },
+                StreamEvent::Snapshot {
+                    partial: empty_partial,
+                    update: StreamUpdate::ToolCallEnd {
+                        content_index: 0,
+                        tool_call: summary_tool_call(),
+                    },
+                },
+            ]
         }
 
         fn run_async<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -7871,6 +8009,34 @@ mod tests {
                 file_ops,
                 settings: ResolvedCompactionSettings::default(),
             }
+        }
+
+        fn assert_fallback_preserves_source(
+            result: &CompactionResult,
+            tokens_before: u64,
+            ordered: bool,
+        ) {
+            assert_eq!(result.first_kept_entry_id, "entry-9");
+            assert_eq!(result.tokens_before, tokens_before);
+            assert!(result.summary.contains("Ship the scheduler fix"));
+            assert!(
+                result
+                    .summary
+                    .contains("investigate the flaky scheduler test")
+            );
+            assert!(
+                result
+                    .summary
+                    .contains("Root cause is a race in the scheduler")
+            );
+            assert!(!result.summary.contains("incomplete summary"));
+            assert_eq!(result.details.read_files, vec!["src/lib.rs".to_string()]);
+            assert_eq!(
+                result.details.modified_files,
+                vec!["src/agent.rs".to_string()]
+            );
+            assert_eq!(result.details.mode.as_deref(), ordered.then_some("shake"));
+            assert_eq!(result.summary.contains("deterministic fallback"), !ordered);
         }
 
         #[test]
@@ -8032,8 +8198,8 @@ mod tests {
                             make_preparation(),
                             Arc::new(TerminalProvider {
                                 done,
-                                reason,
-                                stop_reason,
+                                error_message: Some("terminal summary failure".to_string()),
+                                ..TerminalProvider::new(reason, stop_reason)
                             }),
                             &StreamOptions::default(),
                             None,
@@ -8044,6 +8210,295 @@ mod tests {
                         assert!(matches!(error, Error::Aborted));
                     }
                 }
+            });
+        }
+
+        #[test]
+        fn incomplete_terminals_reject_split_compaction_before_second_request() {
+            run_async(async {
+                for incomplete in [
+                    StopReason::Length,
+                    StopReason::Refusal,
+                    StopReason::PauseTurn,
+                    StopReason::ToolUse,
+                ] {
+                    for (reason, stop_reason) in [
+                        (incomplete, StopReason::Stop),
+                        (StopReason::Stop, incomplete),
+                        (incomplete, incomplete),
+                    ] {
+                        let provider = Arc::new(TerminalProvider::new(reason, stop_reason));
+                        let mut preparation = make_preparation();
+                        preparation.tokens_before = 80_000;
+                        preparation.is_split_turn = true;
+                        preparation.turn_prefix_messages = vec![make_user_text("retain this turn")];
+                        let error = compact(
+                            preparation,
+                            provider.clone(),
+                            &StreamOptions::default(),
+                            None,
+                            &CompactionPrivacy::default(),
+                        )
+                        .await
+                        .expect_err("nonempty incomplete text must not replace active history");
+                        assert!(matches!(error, Error::Api(_)), "{error}");
+                        assert!(error.to_string().contains("did not finish cleanly"));
+                        assert_eq!(
+                            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+                            1,
+                            "a rejected history summary must not spend on the split-turn summary"
+                        );
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn incomplete_terminals_use_source_for_emergency_and_ordered_fallback() {
+            run_async(async {
+                for incomplete in [
+                    StopReason::Length,
+                    StopReason::Refusal,
+                    StopReason::PauseTurn,
+                    StopReason::ToolUse,
+                ] {
+                    for (reason, stop_reason) in [
+                        (incomplete, StopReason::Stop),
+                        (StopReason::Stop, incomplete),
+                        (incomplete, incomplete),
+                    ] {
+                        for ordered in [false, true] {
+                            let provider = Arc::new(TerminalProvider::new(reason, stop_reason));
+                            let mut preparation = make_preparation();
+                            preparation.settings.method_order = ordered.then(|| {
+                                vec![AutoCompactionMethod::Soft, AutoCompactionMethod::Shake]
+                            });
+                            let result = compact_auto(
+                                preparation,
+                                provider.clone(),
+                                &StreamOptions::default(),
+                                None,
+                                &CompactionPrivacy::default(),
+                                CompactionReader {
+                                    accepts_images: false,
+                                    source_text_budget: Some(8_192),
+                                },
+                            )
+                            .await
+                            .expect("eligible local fallback must read the original history");
+                            assert_fallback_preserves_source(&result, 600_000, ordered);
+                            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn terminal_error_messages_cannot_authorize_incomplete_or_nondurable_summaries() {
+            run_async(async {
+                for done in [false, true] {
+                    for persistence_failure in [false, true] {
+                        for (tokens_before, ordered) in [
+                            (80_000, false),
+                            (80_000, true),
+                            (600_000, false),
+                            (600_000, true),
+                        ] {
+                            let error_message = if persistence_failure {
+                                format!(
+                                    "billing failed: {}summary settlement was not saved",
+                                    Error::SESSION_PERSISTENCE_PREFIX
+                                )
+                            } else {
+                                "terminal summary failure".to_string()
+                            };
+                            let provider = Arc::new(TerminalProvider {
+                                done,
+                                error_message: Some(error_message.clone()),
+                                ..TerminalProvider::new(StopReason::Stop, StopReason::Stop)
+                            });
+                            let mut preparation = make_preparation();
+                            preparation.tokens_before = tokens_before;
+                            preparation.settings.method_order = ordered.then(|| {
+                                vec![AutoCompactionMethod::Soft, AutoCompactionMethod::Shake]
+                            });
+                            let outcome = compact_auto(
+                                preparation,
+                                provider.clone(),
+                                &StreamOptions::default(),
+                                None,
+                                &CompactionPrivacy::default(),
+                                CompactionReader {
+                                    accepts_images: false,
+                                    source_text_budget: Some(8_192),
+                                },
+                            )
+                            .await;
+                            if persistence_failure || (!ordered && tokens_before == 80_000) {
+                                let error = outcome.expect_err("the failure must remain visible");
+                                assert_eq!(error.is_session_persistence(), persistence_failure);
+                                assert!(error.to_string().contains(&error_message));
+                            } else {
+                                let result =
+                                    outcome.expect("provider failure permits local fallback");
+                                assert_fallback_preserves_source(&result, tokens_before, ordered);
+                            }
+                            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn tool_bearing_summaries_and_previews_never_replace_history_with_provider_text() {
+            run_async(async {
+                for preview in
+                    std::iter::once(None).chain(summary_tool_previews().into_iter().map(Some))
+                {
+                    for (tokens_before, ordered) in
+                        [(80_000, false), (600_000, false), (600_000, true)]
+                    {
+                        let provider = Arc::new(TerminalProvider {
+                            terminal_tool: preview.is_none(),
+                            previews: preview.clone().into_iter().collect(),
+                            ..TerminalProvider::new(StopReason::Stop, StopReason::Stop)
+                        });
+                        let mut preparation = make_preparation();
+                        preparation.tokens_before = tokens_before;
+                        preparation.settings.method_order = ordered
+                            .then(|| vec![AutoCompactionMethod::Soft, AutoCompactionMethod::Shake]);
+                        let outcome = compact_auto(
+                            preparation,
+                            provider.clone(),
+                            &StreamOptions::default(),
+                            None,
+                            &CompactionPrivacy::default(),
+                            CompactionReader {
+                                accepts_images: false,
+                                source_text_budget: Some(8_192),
+                            },
+                        )
+                        .await;
+                        if tokens_before == 80_000 {
+                            let error = outcome.expect_err("tools cannot form a valid summary");
+                            assert!(error.to_string().contains("Tool-free summarization"));
+                        } else {
+                            let result = outcome.expect("fallback must use tool-free source text");
+                            assert_fallback_preserves_source(&result, tokens_before, ordered);
+                        }
+                        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn late_typed_failures_win_over_done_and_latched_tool_requests() {
+            let failures: [fn() -> Error; 2] = [
+                || Error::session_persistence("final summary accounting was not saved"),
+                || Error::CostCap {
+                    spent: 2.0,
+                    cap: 1.0,
+                },
+            ];
+            run_async(async {
+                for (terminal_tool, preview) in [(false, None), (true, None)]
+                    .into_iter()
+                    .chain(
+                        summary_tool_previews()
+                            .into_iter()
+                            .map(|event| (false, Some(event))),
+                    )
+                {
+                    for failure in failures {
+                        for ordered in [false, true] {
+                            let provider = Arc::new(TerminalProvider {
+                                terminal_tool,
+                                previews: preview.clone().into_iter().collect(),
+                                trailing_failure: Some(failure),
+                                ..TerminalProvider::new(StopReason::Stop, StopReason::Stop)
+                            });
+                            let mut preparation = make_preparation();
+                            preparation.is_split_turn = true;
+                            preparation.turn_prefix_messages =
+                                vec![make_user_text("retain this turn")];
+                            preparation.settings.method_order = ordered.then(|| {
+                                vec![AutoCompactionMethod::Soft, AutoCompactionMethod::Shake]
+                            });
+                            let error = compact_auto(
+                                preparation,
+                                provider.clone(),
+                                &StreamOptions::default(),
+                                None,
+                                &CompactionPrivacy::default(),
+                                CompactionReader {
+                                    accepts_images: false,
+                                    source_text_budget: Some(8_192),
+                                },
+                            )
+                            .await
+                            .expect_err(
+                                "stream settlement must finish before fallback is selected",
+                            );
+                            let expected = failure();
+                            assert_eq!(
+                                std::mem::discriminant(&error),
+                                std::mem::discriminant(&expected)
+                            );
+                            assert_eq!(error.to_string(), expected.to_string());
+                            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn branch_summaries_require_both_terminal_reasons_to_finish_cleanly() {
+            run_async(async {
+                let entries = vec![
+                    user_entry("user", "investigate the flaky scheduler test"),
+                    assistant_entry("assistant", "Root cause is a race in the scheduler", 10, 5),
+                ];
+                for incomplete in [
+                    StopReason::Length,
+                    StopReason::Refusal,
+                    StopReason::PauseTurn,
+                    StopReason::ToolUse,
+                ] {
+                    for (reason, stop_reason) in [
+                        (incomplete, StopReason::Stop),
+                        (StopReason::Stop, incomplete),
+                        (incomplete, incomplete),
+                    ] {
+                        let provider = Arc::new(TerminalProvider::new(reason, stop_reason));
+                        let error = summarize_entries(
+                            &entries,
+                            provider.clone(),
+                            &StreamOptions::default(),
+                            10_240,
+                            None,
+                            &CompactionPrivacy::default(),
+                        )
+                        .await
+                        .expect_err("a branch switch must not install an incomplete summary");
+                        assert!(error.to_string().contains("did not finish cleanly"));
+                        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    }
+                }
+                let summary = summarize_entries(
+                    &entries,
+                    Arc::new(FixedSummaryProvider),
+                    &StreamOptions::default(),
+                    10_240,
+                    None,
+                    &CompactionPrivacy::default(),
+                )
+                .await
+                .expect("a clean branch summary remains supported");
+                assert_eq!(summary.as_deref(), Some("LLM SUMMARY"));
             });
         }
 
