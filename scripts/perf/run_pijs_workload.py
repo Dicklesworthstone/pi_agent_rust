@@ -28,13 +28,15 @@ import stat
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 SCHEMA_RECORD = "pi.perf.workload.v1"
 CANONICAL_ITERATIONS = 2000
 CANONICAL_TOOL_CALL_LANES = (1, 10)
+PIJS_MAX_FUTURE_SKEW = timedelta(minutes=5)
+PIJS_MAX_LANE_TIMESTAMP_SPAN = timedelta(minutes=15)
 CANONICAL_PIJS_PERF_FEATURES = [
     "clipboard",
     "image",
@@ -79,6 +81,11 @@ REQUIRED_RECORD_FIELDS = (
     "evidence_class",
     "confidence",
     "eligible_for_regression_gate",
+    "measurement_method",
+    "measurement_boundary",
+    "measurement_contract_version",
+    "disk_cache_policy",
+    "host_page_cache_policy",
     "binary_path",
     "binary_sha256",
 )
@@ -89,9 +96,40 @@ SHARED_PAIR_FIELDS = (
     "source_dirty",
     "build_profile",
     "runtime_engine",
+    "binary_path",
     "binary_sha256",
+    "build_fingerprint_contract",
+    "config_hash",
+    "compiled_profile_family",
+    "compiled_opt_level",
+    "compiled_debug",
     "compiled_features",
+    "allocator_requested",
+    "allocator_request_source",
+    "allocator_effective",
+    "measurement_method",
+    "measurement_boundary",
+    "measurement_contract_version",
+    "disk_cache_policy",
+    "host_page_cache_policy",
 )
+
+
+def parse_rfc3339_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def is_int_strict(val: Any) -> bool:
@@ -146,6 +184,7 @@ def validate_lane_record(
     expected_tool_calls: int,
     expected_run_id: str,
     expected_correlation_id: str,
+    expected_binary_path: str | None = None,
     expected_binary_sha256: str,
     expected_allocator: str,
     require_gate_eligible: bool,
@@ -172,6 +211,20 @@ def validate_lane_record(
         errors.append(
             f"evidence_class must equal 'measured', got {record['evidence_class']!r}"
         )
+    for field, expected in (
+        ("measurement_method", "wall_clock_observation"),
+        ("measurement_boundary", "production_extension_manager"),
+        ("measurement_contract_version", "production_extension_manager.v1"),
+        ("disk_cache_policy", "disabled"),
+        ("host_page_cache_policy", "not_applicable_measured_region"),
+    ):
+        if record[field] != expected:
+            errors.append(f"{field} must equal {expected!r}, got {record[field]!r}")
+    ts = parse_rfc3339_utc(record["timestamp"])
+    if ts is None:
+        errors.append(f"timestamp must be valid RFC3339 with timezone, got {record['timestamp']!r}")
+    elif require_gate_eligible and ts - datetime.now(timezone.utc) > PIJS_MAX_FUTURE_SKEW:
+        errors.append(f"timestamp is more than five minutes in the future: {record['timestamp']!r}")
     if record["run_id"] != expected_run_id:
         errors.append(
             f"run_id mismatch: expected {expected_run_id!r}, got {record['run_id']!r}"
@@ -179,6 +232,10 @@ def validate_lane_record(
     if record["correlation_id"] != expected_correlation_id:
         errors.append(
             f"correlation_id mismatch: expected {expected_correlation_id!r}, got {record['correlation_id']!r}"
+        )
+    if expected_binary_path is not None and record["binary_path"] != expected_binary_path:
+        errors.append(
+            f"binary_path mismatch: expected {expected_binary_path!r}, got {record['binary_path']!r}"
         )
     if record["binary_sha256"] != expected_binary_sha256:
         errors.append(
@@ -318,6 +375,7 @@ def validate_pair(
     expected_iterations: int,
     expected_run_id: str,
     expected_correlation_id: str,
+    expected_binary_path: str | None = None,
     expected_binary_sha256: str,
     expected_allocator: str,
     require_gate_eligible: bool,
@@ -332,6 +390,7 @@ def validate_pair(
             expected_tool_calls=lane_calls,
             expected_run_id=expected_run_id,
             expected_correlation_id=expected_correlation_id,
+            expected_binary_path=expected_binary_path,
             expected_binary_sha256=expected_binary_sha256,
             expected_allocator=expected_allocator,
             require_gate_eligible=require_gate_eligible,
@@ -342,6 +401,10 @@ def validate_pair(
         for field in SHARED_PAIR_FIELDS:
             if records[0].get(field) != records[1].get(field):
                 errors.append(f"1-call and 10-call lanes disagree on {field!r}")
+        ts0 = parse_rfc3339_utc(records[0].get("timestamp"))
+        ts1 = parse_rfc3339_utc(records[1].get("timestamp"))
+        if ts0 is not None and ts1 is not None and abs(ts1 - ts0) > PIJS_MAX_LANE_TIMESTAMP_SPAN:
+            errors.append("1-call and 10-call lane timestamps exceed the 15-minute span limit")
     return errors
 
 
@@ -428,6 +491,7 @@ def run_self_test() -> int:
             fake_bin.parent.mkdir(parents=True, exist_ok=True)
             fake_bin.write_text(
                 "#!/usr/bin/env python3\n"
+                "from datetime import datetime, timedelta, timezone\n"
                 "import hashlib, json, os, sys\n"
                 "args = sys.argv[1:]\n"
                 "iters = int(args[args.index('--iterations') + 1])\n"
@@ -437,9 +501,18 @@ def run_self_test() -> int:
                 "elapsed_us_f64 = float(elapsed_us) + 0.25\n"
                 "eligible = os.environ.get('FORCE_INELIGIBLE', '0') != '1'\n"
                 "digest = '0' * 64 if os.environ.get('TAMPER_SHA', '0') == '1' else hashlib.sha256(open(__file__, 'rb').read()).hexdigest()\n"
+                "now = datetime.now(timezone.utc)\n"
+                "if os.environ.get('FUTURE_TIMESTAMP', '0') == '1':\n"
+                "    now = now + timedelta(minutes=10)\n"
+                "elif os.environ.get('SPLIT_TIMESTAMP_GAP', '0') == '1' and calls == 10:\n"
+                "    now = now - timedelta(minutes=20)\n"
+                "ts = now.strftime('%Y-%m-%dT%H:%M:%S.000Z')\n"
+                "boundary = 'in_process_preview' if os.environ.get('BAD_BOUNDARY', '0') == '1' else 'production_extension_manager'\n"
+                "disk_cache = 'enabled' if os.environ.get('BAD_DISK_CACHE', '0') == '1' else 'disabled'\n"
+                "bin_path = '/tmp/wrong/pijs_workload' if (os.environ.get('MISMATCH_BINARY_PATH', '0') == '1' and calls == 10) else os.path.realpath(__file__)\n"
                 "print(json.dumps({\n"
                 "  'schema': 'pi.perf.workload.v1',\n"
-                "  'timestamp': '2026-11-25T12:00:00.000Z',\n"
+                "  'timestamp': ts,\n"
                 "  'run_id': os.environ['PI_BENCH_RUN_ID'],\n"
                 "  'correlation_id': os.environ['PI_BENCH_CORRELATION_ID'],\n"
                 "  'source_commit': 'a' * 40,\n"
@@ -475,7 +548,12 @@ def run_self_test() -> int:
                 "  'evidence_class': 'measured',\n"
                 "  'confidence': 'high' if eligible else 'medium',\n"
                 "  'eligible_for_regression_gate': eligible,\n"
-                "  'binary_path': __file__,\n"
+                "  'measurement_method': 'wall_clock_observation',\n"
+                "  'measurement_boundary': boundary,\n"
+                "  'measurement_contract_version': 'production_extension_manager.v1',\n"
+                "  'disk_cache_policy': disk_cache,\n"
+                "  'host_page_cache_policy': 'not_applicable_measured_region',\n"
+                "  'binary_path': bin_path,\n"
                 "  'binary_sha256': digest,\n"
                 "}))\n",
                 encoding="utf-8",
@@ -500,75 +578,51 @@ def run_self_test() -> int:
             assert [row["tool_calls_per_iteration"] for row in lines] == [1, 10]
             assert all(row["schema"] == SCHEMA_RECORD for row in lines)
             assert all(row["binary_sha256"] == sha256_file(fake_bin) for row in lines)
+            assert all(row["binary_path"] == str(fake_bin.resolve()) for row in lines)
 
-            # 3. Ineligible record fails closed and does not write output.
             bad_out = root / "out/should_not_exist.jsonl"
-            old_val = os.environ.get("FORCE_INELIGIBLE")
-            os.environ["FORCE_INELIGIBLE"] = "1"
-            try:
-                rc = run_cli(
-                    [
-                        "--workdir",
-                        str(root),
-                        "--binary",
-                        str(fake_bin),
-                        "--out",
-                        str(bad_out),
-                        "--run-id",
-                        "selftest-run-2",
-                    ]
-                )
-            finally:
-                if old_val is None:
-                    os.environ.pop("FORCE_INELIGIBLE", None)
-                else:
-                    os.environ["FORCE_INELIGIBLE"] = old_val
-            assert rc == 1, f"expected rc=1 for ineligible gate pair, got {rc}"
-            assert not bad_out.exists(), "ineligible pair must not write artifact"
 
-            # 4. Tampered binary_sha256 and invalid CLI flags fail closed.
-            old_tamper = os.environ.get("TAMPER_SHA")
-            os.environ["TAMPER_SHA"] = "1"
-            try:
-                rc = run_cli(
-                    [
-                        "--workdir",
-                        str(root),
-                        "--binary",
-                        str(fake_bin),
-                        "--out",
-                        str(bad_out),
-                        "--run-id",
-                        "selftest-run-3",
-                    ]
-                )
-            finally:
-                if old_tamper is None:
-                    os.environ.pop("TAMPER_SHA", None)
-                else:
-                    os.environ["TAMPER_SHA"] = old_tamper
-            assert rc == 1, f"expected rc=1 for tampered binary_sha256, got {rc}"
-            old_cfg_hash = os.environ.get("BAD_CONFIG_HASH")
-            os.environ["BAD_CONFIG_HASH"] = "1"
-            try:
-                rc = run_cli(
-                    [
-                        "--workdir",
-                        str(root),
-                        "--binary",
-                        str(fake_bin),
-                        "--out",
-                        str(bad_out),
-                        "--run-id",
-                        "selftest-run-4",
-                    ]
-                )
-            finally:
-                if old_cfg_hash is None:
-                    os.environ.pop("BAD_CONFIG_HASH", None)
-                else:
-                    os.environ["BAD_CONFIG_HASH"] = old_cfg_hash
-            assert rc == 1, f"expected rc=1 for zeroed config_hash, got {rc}"
+            def assert_fails_with_env(env_key: str, run_id: str) -> None:
+                prev = os.environ.get(env_key)
+                os.environ[env_key] = "1"
+                try:
+                    failed_rc = run_cli(
+                        [
+                            "--workdir",
+                            str(root),
+                            "--binary",
+                            str(fake_bin),
+                            "--out",
+                            str(bad_out),
+                            "--run-id",
+                            run_id,
+                        ]
+                    )
+                finally:
+                    if prev is None:
+                        os.environ.pop(env_key, None)
+                    else:
+                        os.environ[env_key] = prev
+                assert failed_rc == 1, f"expected rc=1 for {env_key}, got {failed_rc}"
+                assert not bad_out.exists(), f"{env_key} must not write artifact"
+
+            # 3. Planted-red contract violations fail closed and do not write output.
+            for idx, env_key in enumerate(
+                (
+                    "FORCE_INELIGIBLE",
+                    "TAMPER_SHA",
+                    "BAD_CONFIG_HASH",
+                    "BAD_BOUNDARY",
+                    "BAD_DISK_CACHE",
+                    "FUTURE_TIMESTAMP",
+                    "SPLIT_TIMESTAMP_GAP",
+                    "MISMATCH_BINARY_PATH",
+                ),
+                start=2,
+            ):
+                assert_fails_with_env(env_key, f"selftest-run-{idx}")
+
+            # 4. Invalid CLI flags fail closed.
             assert run_cli(["--binary", str(fake_bin), "--iterations", "0", "--out", str(bad_out)]) == 1
             assert run_cli(["--binary", str(fake_bin), "--iterations", "10", "--out", str(bad_out)]) == 1
             assert run_cli(["--binary", str(fake_bin), "--allocator", "jemalloc", "--out", str(bad_out)]) == 1
@@ -663,6 +717,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     default_id = f"pijs-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     run_id = explicit_run_id or explicit_corr_id or default_id
     correlation_id = explicit_corr_id or run_id
+    expected_binary_path = str(binary.resolve())
     expected_binary_sha256 = sha256_file(binary)
 
     records: list[dict[str, Any]] = []
@@ -686,6 +741,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         expected_iterations=args.iterations,
         expected_run_id=run_id,
         expected_correlation_id=correlation_id,
+        expected_binary_path=expected_binary_path,
         expected_binary_sha256=expected_binary_sha256,
         expected_allocator=args.allocator,
         require_gate_eligible=not args.allow_non_gate,
