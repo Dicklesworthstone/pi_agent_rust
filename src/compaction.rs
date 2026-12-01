@@ -8061,9 +8061,8 @@ mod tests {
         ) -> Result<CompactionResult> {
             let mut request = std::pin::pin!(future);
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let max_polls = MAX_SUMMARY_STREAM_EVENTS
-                .div_ceil(crate::text_completion::READY_EVENT_BATCH)
-                + 2;
+            let max_polls =
+                MAX_SUMMARY_STREAM_EVENTS.div_ceil(crate::text_completion::READY_EVENT_BATCH) + 2;
             for _ in 0..max_polls {
                 if let Poll::Ready(result) = request.as_mut().poll(&mut cx) {
                     return result;
@@ -8708,7 +8707,10 @@ mod tests {
                 assert!(result.summary.starts_with(&summary));
                 assert!(!result.summary.contains("deterministic fallback"));
                 assert_eq!(result.first_kept_entry_id, "entry-9");
-                assert_eq!(provider.polls.load(Ordering::SeqCst), batches * batch_size + 2);
+                assert_eq!(
+                    provider.polls.load(Ordering::SeqCst),
+                    batches * batch_size + 2
+                );
                 assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
                 assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
             }
@@ -8780,8 +8782,7 @@ mod tests {
             for (terminal_first, failed_previews) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                for (tokens_before, ordered) in
-                    [(80_000, false), (600_000, false), (600_000, true)]
+                for (tokens_before, ordered) in [(80_000, false), (600_000, false), (600_000, true)]
                 {
                     // Finite overshoot makes a removed event bound fail the
                     // assertion instead of hanging the regression itself.

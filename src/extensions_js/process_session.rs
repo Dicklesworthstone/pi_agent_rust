@@ -118,9 +118,9 @@ struct PipeOutput {
 impl PipeOutput {
     fn waited_at(&self, now: Instant) -> Duration {
         self.waited
-            + self
-                .waiting_since
-                .map_or(Duration::ZERO, |started| now.saturating_duration_since(started))
+            + self.waiting_since.map_or(Duration::ZERO, |started| {
+                now.saturating_duration_since(started)
+            })
     }
 
     fn end_wait(&mut self) {
@@ -572,11 +572,9 @@ impl ProcessSessions {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
-        let pipes = crate::mcp::transport::cancellable_stdio::prepare_command(
-            &mut builder,
-            &state.alive,
-        )
-        .map_err(|error| format!("Persistent process pipe setup: {error}"))?;
+        let pipes =
+            crate::mcp::transport::cancellable_stdio::prepare_command(&mut builder, &state.alive)
+                .map_err(|error| format!("Persistent process pipe setup: {error}"))?;
         crate::tools::isolate_command_process_group(&mut builder);
         let child = crate::tools::spawn_command_with_job_discipline(&mut builder)
             .map_err(|error| format!("Persistent process spawn: {error}"))?;
@@ -807,8 +805,8 @@ impl ProcessSessions {
             }
             // Failure/cancellation must settle even when neither output has
             // demand. The monitor has already joined all workers at terminal.
-            let interrupted = output.terminal.is_some()
-                && session.state.stopping.load(Ordering::Acquire);
+            let interrupted =
+                output.terminal.is_some() && session.state.stopping.load(Ordering::Acquire);
             if interrupted {
                 for pipe in &mut output.pipes {
                     pipe.discard();
@@ -1102,10 +1100,7 @@ fn drain_readers(
     let (drain_started, initial_waited) = {
         let output = lock(&state.output);
         let now = Instant::now();
-        (
-            now,
-            output.pipes.each_ref().map(|pipe| pipe.waited_at(now)),
-        )
+        (now, output.pipes.each_ref().map(|pipe| pipe.waited_at(now)))
     };
     while !(workers[0].is_finished() && workers[1].is_finished()) {
         if state.stopping.load(Ordering::Acquire) || !state.alive.load(Ordering::Acquire) {
@@ -1414,11 +1409,7 @@ mod tests {
         assert_eq!(lock(&state.output).pipes[0].bytes, MAX_OUTPUT_BYTES);
         state.finish_stream(OutputStream::Stdout, true);
         let paused = sessions
-            .poll_with_options(
-                Some("owner"),
-                "handle",
-                PollOptions::parse("{}").unwrap(),
-            )
+            .poll_with_options(Some("owner"), "handle", PollOptions::parse("{}").unwrap())
             .unwrap();
         assert_eq!(paused["eof"]["stdout"], false, "queued bytes precede EOF");
         let discarded = sessions
@@ -1464,11 +1455,7 @@ mod tests {
             } else {
                 lock(&state.output).terminal = Some(json!({"error":"interrupted"}));
                 let batch = sessions
-                    .poll_with_options(
-                        Some("owner"),
-                        "handle",
-                        PollOptions::parse("{}").unwrap(),
-                    )
+                    .poll_with_options(Some("owner"), "handle", PollOptions::parse("{}").unwrap())
                     .unwrap();
                 assert!(batch["frames"].as_array().unwrap().is_empty());
                 assert_eq!(batch["terminal"]["error"], "interrupted");
@@ -1522,7 +1509,9 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        let error = lock(&state.error).clone().expect("retained stderr must fail");
+        let error = lock(&state.error)
+            .clone()
+            .expect("retained stderr must fail");
         assert!(error.contains("stderr did not reach EOF"), "{error}");
         assert!(lock(&state.output).pipes[0].waited >= TERMINATE_GRACE);
     }
@@ -1826,11 +1815,7 @@ mod tests {
             let pause_until = Instant::now() + TERMINATE_GRACE + Duration::from_millis(200);
             while Instant::now() < pause_until {
                 let batch = sessions
-                    .poll_with_options(
-                        Some("owner"),
-                        &handle,
-                        PollOptions::parse("{}").unwrap(),
-                    )
+                    .poll_with_options(Some("owner"), &handle, PollOptions::parse("{}").unwrap())
                     .unwrap();
                 assert!(
                     batch["terminal"].is_null(),
@@ -1905,11 +1890,7 @@ mod tests {
             }
             let terminal = loop {
                 let batch = sessions
-                    .poll_with_options(
-                        Some("owner"),
-                        &handle,
-                        PollOptions::parse("{}").unwrap(),
-                    )
+                    .poll_with_options(Some("owner"), &handle, PollOptions::parse("{}").unwrap())
                     .expect("poll cancellation without demand");
                 assert!(batch["frames"].as_array().unwrap().is_empty());
                 if !batch["terminal"].is_null() {
@@ -1918,7 +1899,9 @@ mod tests {
                 assert!(Instant::now() < deadline, "cancelled output never settled");
                 std::thread::sleep(WORKER_POLL);
             };
-            let error = terminal["error"].as_str().expect("interruption is explicit");
+            let error = terminal["error"]
+                .as_str()
+                .expect("interruption is explicit");
             if timeout == 15000 {
                 assert_eq!(terminal["signal"], "SIGKILL", "{terminal}");
                 assert!(error.contains("interrupted"), "{terminal}");

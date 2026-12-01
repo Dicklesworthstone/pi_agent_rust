@@ -574,7 +574,10 @@ mod tests {
         assert_eq!(state.mode(), PlanMode::PendingApproval);
         assert!(review.same_submission(&state.pending_review().unwrap()));
         assert!(!state.allows_effects(ToolEffects::write()));
-        assert_eq!(state.approve_review(&review).as_deref(), Some(review.text()));
+        assert_eq!(
+            state.approve_review(&review).as_deref(),
+            Some(review.text())
+        );
 
         shared.retire_model_role_ownership();
         assert!(!state.accepts_context_origin(&current));

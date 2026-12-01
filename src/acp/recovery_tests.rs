@@ -3501,39 +3501,107 @@ fn dispatcher_plan_launch_applies_to_cold_sessions_and_preserves_live_mode_choic
             let (output, outgoing) = std::sync::mpsc::sync_channel(128);
             let editor = async {
                 let mut transcript = Vec::new();
-                discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-                let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+                discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": 1}),
+                )
+                .await;
+                let created = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    2,
+                    "session/new",
+                    json!({"cwd": cwd}),
+                )
+                .await;
                 assert!(created.get("error").is_none(), "{created}");
                 assert_eq!(created["result"]["modes"]["currentModeId"], "plan");
                 assert_eq!(
-                    created["result"]["configOptions"].as_array().unwrap().iter()
-                        .find(|option| option["id"] == "mode").unwrap()["currentValue"],
+                    created["result"]["configOptions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|option| option["id"] == "mode")
+                        .unwrap()["currentValue"],
                     "plan",
                 );
                 let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
-                let selected = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_mode", json!({
-                    "sessionId": session_id, "modeId": "code",
-                })).await;
+                let selected = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    3,
+                    "session/set_mode",
+                    json!({
+                        "sessionId": session_id, "modeId": "code",
+                    }),
+                )
+                .await;
                 assert!(selected.get("error").is_none(), "{selected}");
-                let attached = discovery_request(&input, &outgoing, &mut transcript, 4, method, json!({
-                    "sessionId": session_id, "cwd": cwd,
-                })).await;
+                let attached = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    4,
+                    method,
+                    json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    }),
+                )
+                .await;
                 assert!(attached.get("error").is_none(), "{attached}");
-                assert_eq!(attached["result"]["modes"]["currentModeId"], "code", "live reattachment preserves the editor's newer selection");
-                let forked = discovery_request(&input, &outgoing, &mut transcript, 5, "session/fork", json!({
-                    "sessionId": session_id, "cwd": cwd,
-                })).await;
+                assert_eq!(
+                    attached["result"]["modes"]["currentModeId"], "code",
+                    "live reattachment preserves the editor's newer selection"
+                );
+                let forked = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    5,
+                    "session/fork",
+                    json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    }),
+                )
+                .await;
                 assert!(forked.get("error").is_none(), "{forked}");
-                assert_eq!(forked["result"]["modes"]["currentModeId"], "plan", "a newly constructed fork honors launch intent");
+                assert_eq!(
+                    forked["result"]["modes"]["currentModeId"], "plan",
+                    "a newly constructed fork honors launch intent"
+                );
                 let fork_id = forked["result"]["sessionId"].as_str().unwrap();
                 let index = crate::session_index::SessionIndex::for_sessions_root(&sessions_root);
                 index.reindex_all().unwrap();
                 let rows = index.list_sessions(None).unwrap();
-                let source_path = rows.iter().find(|row| row.id == session_id).unwrap().path.clone();
-                let fork_path = rows.iter().find(|row| row.id == fork_id).unwrap().path.clone();
-                assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::Off);
-                assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()), crate::plan::PlanMode::Planning);
-                input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+                let source_path = rows
+                    .iter()
+                    .find(|row| row.id == session_id)
+                    .unwrap()
+                    .path
+                    .clone();
+                let fork_path = rows
+                    .iter()
+                    .find(|row| row.id == fork_id)
+                    .unwrap()
+                    .path
+                    .clone();
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()),
+                    crate::plan::PlanMode::Off
+                );
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()),
+                    crate::plan::PlanMode::Planning
+                );
+                input
+                    .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                    .unwrap();
                 (session_id, source_path)
             };
             let (served, result) = futures::join!(
@@ -3552,28 +3620,78 @@ fn dispatcher_plan_launch_applies_to_cold_sessions_and_preserves_live_mode_choic
                 let (output, outgoing) = std::sync::mpsc::sync_channel(128);
                 let editor = async {
                     let mut transcript = Vec::new();
-                    discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
+                    discovery_request(
+                        &input,
+                        &outgoing,
+                        &mut transcript,
+                        1,
+                        "initialize",
+                        json!({"protocolVersion": 1}),
+                    )
+                    .await;
                     if disabled_tools {
-                        let rejected = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+                        let rejected = discovery_request(
+                            &input,
+                            &outgoing,
+                            &mut transcript,
+                            2,
+                            "session/new",
+                            json!({"cwd": cwd}),
+                        )
+                        .await;
                         assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
-                        assert!(rejected["error"]["message"].as_str().unwrap().contains("built-in tools are disabled"));
+                        assert!(
+                            rejected["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("built-in tools are disabled")
+                        );
                         assert!(rejected.get("result").is_none());
                     }
-                    let reopened = discovery_request(&input, &outgoing, &mut transcript, 3, method, json!({
-                        "sessionId": session_id, "cwd": cwd,
-                    })).await;
+                    let reopened = discovery_request(
+                        &input,
+                        &outgoing,
+                        &mut transcript,
+                        3,
+                        method,
+                        json!({
+                            "sessionId": session_id, "cwd": cwd,
+                        }),
+                    )
+                    .await;
                     if disabled_tools {
                         assert_eq!(reopened["error"]["code"], INVALID_PARAMS);
-                        assert!(reopened["error"]["message"].as_str().unwrap().contains("built-in tools are disabled"));
+                        assert!(
+                            reopened["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("built-in tools are disabled")
+                        );
                         assert!(reopened.get("result").is_none());
-                        assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::Off);
+                        assert_eq!(
+                            crate::plan::replayed_plan_mode(
+                                &Session::open(&source_path).await.unwrap()
+                            ),
+                            crate::plan::PlanMode::Off
+                        );
                     } else {
                         assert!(reopened.get("error").is_none(), "{reopened}");
                         assert_eq!(reopened["result"]["modes"]["currentModeId"], "plan");
-                        assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::Planning, "launch auto-approval never grants approval during load");
+                        assert_eq!(
+                            crate::plan::replayed_plan_mode(
+                                &Session::open(&source_path).await.unwrap()
+                            ),
+                            crate::plan::PlanMode::Planning,
+                            "launch auto-approval never grants approval during load"
+                        );
                     }
-                    assert!(provider.requests.lock().unwrap().is_empty(), "initialization and history admission never start implementation");
-                    input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+                    assert!(
+                        provider.requests.lock().unwrap().is_empty(),
+                        "initialization and history admission never start implementation"
+                    );
+                    input
+                        .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                        .unwrap();
                 };
                 let (served, ()) = futures::join!(
                     Box::pin(run(options, incoming, AcpOutput::new(output))),
@@ -3589,7 +3707,13 @@ fn dispatcher_plan_launch_applies_to_cold_sessions_and_preserves_live_mode_choic
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dispatcher_plan_model_roles_preserve_explicit_editor_choices() {
-    for choice in ["same_model", "same_effort", "other_model", "missing_model", "invalid_effort"] {
+    for choice in [
+        "same_model",
+        "same_effort",
+        "other_model",
+        "missing_model",
+        "invalid_effort",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let mut provider = ProviderFixture::new(vec![200]);
@@ -3727,14 +3851,26 @@ fn unconfigured_plan_role_does_not_apply_the_default_role_to_an_explicit_model()
             default: Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")),
             ..crate::config::ModelRoleSettings::default()
         });
-        let (_, mut state) = handle_session_new(&json!({"cwd": root.path()}), &options, None).unwrap();
+        let (_, mut state) =
+            handle_session_new(&json!({"cwd": root.path()}), &options, None).unwrap();
         let cx = AgentCx::for_current_or_request();
-        planning::initialize_launch(&mut state, &options, &cx).await.unwrap();
+        planning::initialize_launch(&mut state, &options, &cx)
+            .await
+            .unwrap();
         planning::initialize_models(&mut state, &cx).await.unwrap();
         let handle = state.agent_session.as_ref().unwrap();
-        assert_eq!(handle.model(), (PRIMARY_PROVIDER.to_string(), PRIMARY_MODEL.to_string()));
-        assert_eq!(handle.thinking_level(), Some(crate::model::ThinkingLevel::High));
-        assert_eq!(handle.session().agent.plan_state().mode(), crate::plan::PlanMode::Planning);
+        assert_eq!(
+            handle.model(),
+            (PRIMARY_PROVIDER.to_string(), PRIMARY_MODEL.to_string())
+        );
+        assert_eq!(
+            handle.thinking_level(),
+            Some(crate::model::ThinkingLevel::High)
+        );
+        assert_eq!(
+            handle.session().agent.plan_state().mode(),
+            crate::plan::PlanMode::Planning
+        );
     }));
     provider.finish(0);
 }
@@ -3752,8 +3888,12 @@ fn prompt_cancellation_retires_a_blocked_plan_model_restore_without_losing_its_o
         let (id, state) = new_state(root.path(), &options);
         let cx = AgentCx::for_current_or_request();
         let admission = {
-            let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx).await.unwrap();
-            planning::initialize_launch(&mut guard, &options, &cx).await.unwrap();
+            let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx)
+                .await
+                .unwrap();
+            planning::initialize_launch(&mut guard, &options, &cx)
+                .await
+                .unwrap();
             planning::initialize_models(&mut guard, &cx).await.unwrap();
             let handle = guard.agent_session.as_mut().unwrap();
             handle.exit_plan_mode(&cx).await.unwrap();
@@ -3787,20 +3927,38 @@ fn prompt_cancellation_retires_a_blocked_plan_model_restore_without_losing_its_o
             timeout(wall_now(), Duration::from_secs(2), Box::pin(work)),
             cancel
         );
-        assert_eq!(stopped.expect("cancel must not wait for model admission"), ACP_STOP_REASON_CANCELLED);
-        assert!(state.lock(&cx).await.unwrap().agent_session.is_some(), "the cancelled prompt returns its SDK owner before admission is released");
+        assert_eq!(
+            stopped.expect("cancel must not wait for model admission"),
+            ACP_STOP_REASON_CANCELLED
+        );
+        assert!(
+            state.lock(&cx).await.unwrap().agent_session.is_some(),
+            "the cancelled prompt returns its SDK owner before admission is released"
+        );
         assert!(provider.requests.lock().unwrap().is_empty());
         admission.ensure_allowed().unwrap();
         reservation.settled = true;
         drop(reservation);
         drop(held);
-        let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx).await.unwrap();
-        let AcpSessionState { agent_session, plan_models, .. } = &mut *guard;
+        let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx)
+            .await
+            .unwrap();
+        let AcpSessionState {
+            agent_session,
+            plan_models,
+            ..
+        } = &mut *guard;
         let handle = agent_session.as_mut().unwrap();
         assert_eq!(handle.model().1, FALLBACK_MODEL);
-        plan_models.synchronize(handle, &options.config, root.path(), &cx, false).await.unwrap();
+        plan_models
+            .synchronize(handle, &options.config, root.path(), &cx, false)
+            .await
+            .unwrap();
         assert_eq!(handle.model().1, PRIMARY_MODEL);
-        assert_eq!(handle.thinking_level(), Some(crate::model::ThinkingLevel::High));
+        assert_eq!(
+            handle.thinking_level(),
+            Some(crate::model::ThinkingLevel::High)
+        );
     }));
     provider.finish(0);
 }
@@ -3857,7 +4015,11 @@ fn dispatcher_plan_model_errors_keep_readonly_state_until_explicit_recovery() {
         }));
         let requests = provider.finish(1);
         assert_eq!(requests[0].1["model"], PRIMARY_MODEL);
-        assert!(requests[0].1["messages"].to_string().contains("ACP session mode: Plan."));
+        assert!(
+            requests[0].1["messages"]
+                .to_string()
+                .contains("ACP session mode: Plan.")
+        );
     }
 }
 
@@ -3932,14 +4094,38 @@ fn dispatcher_cold_plan_restore_does_not_invent_an_execution_model() {
         let (output, outgoing) = std::sync::mpsc::sync_channel(128);
         let editor = async {
             let mut transcript = Vec::new();
-            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-            let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
-            assert_eq!(created["result"]["models"]["currentModelId"], format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"));
+            discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                1,
+                "initialize",
+                json!({"protocolVersion": 1}),
+            )
+            .await;
+            let created = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                2,
+                "session/new",
+                json!({"cwd": cwd}),
+            )
+            .await;
+            assert_eq!(
+                created["result"]["models"]["currentModelId"],
+                format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")
+            );
             let id = created["result"]["sessionId"].as_str().unwrap().to_string();
-            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+            input
+                .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                .unwrap();
             id
         };
-        let (served, id) = futures::join!(Box::pin(run(base.clone(), incoming, AcpOutput::new(output))), editor);
+        let (served, id) = futures::join!(
+            Box::pin(run(base.clone(), incoming, AcpOutput::new(output))),
+            editor
+        );
         served.unwrap();
         id
     }));
@@ -3948,20 +4134,62 @@ fn dispatcher_cold_plan_restore_does_not_invent_an_execution_model() {
         let (output, outgoing) = std::sync::mpsc::sync_channel(128);
         let editor = async {
             let mut transcript = Vec::new();
-            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-            let resumed = discovery_request(&input, &outgoing, &mut transcript, 2, "session/resume", json!({"sessionId": id, "cwd": cwd})).await;
+            discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                1,
+                "initialize",
+                json!({"protocolVersion": 1}),
+            )
+            .await;
+            let resumed = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                2,
+                "session/resume",
+                json!({"sessionId": id, "cwd": cwd}),
+            )
+            .await;
             assert!(resumed.get("error").is_none(), "{resumed}");
             assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
-            let exited = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_config_option", json!({
-                "sessionId": id, "configId": "mode", "value": "code",
-            })).await;
+            let exited = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                3,
+                "session/set_config_option",
+                json!({
+                    "sessionId": id, "configId": "mode", "value": "code",
+                }),
+            )
+            .await;
             assert!(exited.get("error").is_none(), "{exited}");
             let config = exited["result"]["configOptions"].as_array().unwrap();
-            assert_eq!(config.iter().find(|option| option["id"] == "model").unwrap()["currentValue"], format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"), "a restart does not recreate the departed owner's execution selection");
-            assert_eq!(config.iter().find(|option| option["id"] == "thought_level").unwrap()["currentValue"], "off");
-            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+            assert_eq!(
+                config
+                    .iter()
+                    .find(|option| option["id"] == "model")
+                    .unwrap()["currentValue"],
+                format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"),
+                "a restart does not recreate the departed owner's execution selection"
+            );
+            assert_eq!(
+                config
+                    .iter()
+                    .find(|option| option["id"] == "thought_level")
+                    .unwrap()["currentValue"],
+                "off"
+            );
+            input
+                .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                .unwrap();
         };
-        let (served, ()) = futures::join!(Box::pin(run(base, incoming, AcpOutput::new(output))), editor);
+        let (served, ()) = futures::join!(
+            Box::pin(run(base, incoming, AcpOutput::new(output))),
+            editor
+        );
         served.unwrap();
     }));
     provider.finish(0);
@@ -4142,10 +4370,16 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
     }));
         let requests = provider.finish(5);
         for (_, request) in &requests[..3] {
-            assert_eq!(request["model"], FALLBACK_MODEL, "planning uses the configured planner");
+            assert_eq!(
+                request["model"], FALLBACK_MODEL,
+                "planning uses the configured planner"
+            );
         }
         for (_, request) in &requests[3..] {
-            assert_eq!(request["model"], PRIMARY_MODEL, "approval restores the owned execution model before continuation");
+            assert_eq!(
+                request["model"], PRIMARY_MODEL,
+                "approval restores the owned execution model before continuation"
+            );
         }
         assert!(
             requests[0].1["messages"]

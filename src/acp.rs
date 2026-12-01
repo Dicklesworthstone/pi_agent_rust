@@ -1388,7 +1388,8 @@ async fn run_with_input(
                                     ));
                                     continue;
                                 }
-                                if let Err(error) = planning::initialize_models(&mut state, &cx).await
+                                if let Err(error) =
+                                    planning::initialize_models(&mut state, &cx).await
                                 {
                                     let _ = out_tx.send(json_rpc_error(
                                         id,

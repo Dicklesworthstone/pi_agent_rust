@@ -151,7 +151,12 @@ impl ModelRoles {
             spec: cli
                 .plan
                 .clone()
-                .or_else(|| config.model_roles.as_ref().and_then(|roles| roles.plan.clone()))
+                .or_else(|| {
+                    config
+                        .model_roles
+                        .as_ref()
+                        .and_then(|roles| roles.plan.clone())
+                })
                 .filter(|spec| !spec.trim().is_empty()),
             ..Self::default()
         }
@@ -185,7 +190,10 @@ impl ModelRoles {
         }
         if Mode::from_native(handle.session().agent.plan_state().mode()) == Mode::Plan {
             if entering && self.spec.is_some() {
-                self.pending = Some((ModelOrigin::capture(handle), ModelSelection::current(handle)));
+                self.pending = Some((
+                    ModelOrigin::capture(handle),
+                    ModelSelection::current(handle),
+                ));
             }
             return self.select_pending(handle, config, cwd, cx).await;
         }
@@ -232,20 +240,19 @@ impl ModelRoles {
         }
         .selection_cli()?;
         let unresolved = || Error::validation(format!("Unknown configured planning model: {spec}"));
-        let resolution = crate::app::resolve_role_model(
-            crate::models::ModelRole::Plan,
-            &cli,
-            config,
-            &registry,
-        )
-        .ok_or_else(unresolved)?;
+        let resolution =
+            crate::app::resolve_role_model(crate::models::ModelRole::Plan, &cli, config, &registry)
+                .ok_or_else(unresolved)?;
         // The shared selector's warning carries a placeholder registry entry,
         // not an admitted fallback. Never send a request to that placeholder.
         if resolution.warning.is_some() {
             return Err(unresolved());
         }
         let entry = registry
-            .find(&resolution.model_entry.model.provider, &resolution.model_entry.model.id)
+            .find(
+                &resolution.model_entry.model.provider,
+                &resolution.model_entry.model.id,
+            )
             .ok_or_else(unresolved)?;
         let scope = config
             .model_scope_overrides
@@ -905,7 +912,18 @@ pub(super) async fn finish_command(
     models: &mut ModelRoles,
     on_event: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> Option<Result<AssistantMessage>> {
-    match review_pending(handle, &abort, cx, out, session_id, updates, auto_approve, models).await {
+    match review_pending(
+        handle,
+        &abort,
+        cx,
+        out,
+        session_id,
+        updates,
+        auto_approve,
+        models,
+    )
+    .await
+    {
         Ok(true) => Some(
             handle
                 .continue_turn_with_abort(abort, move |event| on_event(event))
