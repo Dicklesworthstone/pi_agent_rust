@@ -404,6 +404,37 @@ fn confirm_persistence(handle: &AgentSessionHandle, persistence: &PlanPersistenc
     Ok(())
 }
 
+/// Apply launch intent once, before admitting a newly constructed session.
+/// A saved pending proposal keeps its exact review identity; merely loading
+/// it never grants execution approval, even when auto-approval is configured.
+pub(super) async fn initialize_launch(
+    state: &mut AcpSessionState,
+    options: &AcpOptions,
+    cx: &AgentCx,
+) -> Result<()> {
+    if !options.launch.plan_mode {
+        return Ok(());
+    }
+    if cx.is_cancel_requested() {
+        return Err(Error::Aborted);
+    }
+    let handle = state
+        .agent_session
+        .as_mut()
+        .ok_or_else(|| Error::session("Cannot initialize planning without the session owner"))?;
+    if !enabled(handle) {
+        return Err(Error::validation(
+            "Cannot start in plan mode while built-in tools are disabled",
+        ));
+    }
+    handle.session().ensure_provider_reentry_allowed()?;
+    if Mode::from_native(handle.session().agent.plan_state().mode()) == Mode::Plan {
+        return Ok(());
+    }
+    let change = handle.enter_plan_mode(cx).await?;
+    confirm_persistence(handle, &change.persistence)
+}
+
 /// Restoring never imports an execution approval. SDK checkpoint recovery
 /// demotes approved plans to a fresh, session-owned pending review.
 pub(super) async fn restore(state: &mut AcpSessionState, cx: &AgentCx) -> Result<()> {
@@ -527,6 +558,7 @@ pub(super) async fn finish_turn(
     out: &AcpOutput,
     session_id: &str,
     updates: &AcpRecoveryUpdates,
+    auto_approve: bool,
     on_event: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> Result<AssistantMessage> {
     let message = initial?;
@@ -536,13 +568,23 @@ pub(super) async fn finish_turn(
     ) {
         return Ok(message);
     }
-    finish_command(handle, abort, cx, out, session_id, updates, on_event)
-        .await
-        .unwrap_or(Ok(message))
+    finish_command(
+        handle,
+        abort,
+        cx,
+        out,
+        session_id,
+        updates,
+        auto_approve,
+        on_event,
+    )
+    .await
+    .unwrap_or(Ok(message))
 }
 
 /// Extension commands can submit plans through their generated native turns.
 /// Run the same owned review after the command's persistence boundary.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_command(
     handle: &mut AgentSessionHandle,
     abort: AbortSignal,
@@ -550,9 +592,10 @@ pub(super) async fn finish_command(
     out: &AcpOutput,
     session_id: &str,
     updates: &AcpRecoveryUpdates,
+    auto_approve: bool,
     on_event: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> Option<Result<AssistantMessage>> {
-    match review_pending(handle, &abort, cx, out, session_id, updates).await {
+    match review_pending(handle, &abort, cx, out, session_id, updates, auto_approve).await {
         Ok(true) => Some(
             handle
                 .continue_turn_with_abort(abort, move |event| on_event(event))
@@ -570,6 +613,7 @@ async fn review_pending(
     out: &AcpOutput,
     session_id: &str,
     updates: &AcpRecoveryUpdates,
+    auto_approve: bool,
 ) -> Result<bool> {
     if abort.is_aborted() || cx.is_cancel_requested() {
         return Err(Error::Aborted);
@@ -581,6 +625,47 @@ async fn review_pending(
     let Some(review) = handle.pending_plan_review()? else {
         return Ok(false);
     };
+    let decision = if auto_approve {
+        Some(true)
+    } else {
+        request_review_decision(abort, cx, out, session_id, review.text()).await?
+    };
+    if abort.is_aborted() || cx.is_cancel_requested() {
+        return Err(Error::Aborted);
+    }
+    if !out.mode_change_admitted()
+        || out
+            .prompt_input(session_id)
+            .is_some_and(|input| !input.permits_tool())
+    {
+        return Ok(false);
+    }
+    let Some(approved) = decision else {
+        return Ok(false);
+    };
+    // Auto-approval skips only the separate review dialog. Both paths approve
+    // the same exact native proposal, persist it and install its execution pin;
+    // implementation tools still request their own editor permissions.
+    let change = if approved {
+        handle.approve_plan_review(cx, &review).await?
+    } else {
+        handle.reject_plan_review(cx, &review).await?
+    };
+    let persistence = confirm_persistence(handle, &change.persistence);
+    updates.finish(handle);
+    persistence?;
+    // The caller continues the approved conversation without fabricating a
+    // user message. Retry, cancellation, budgets and saving remain SDK-owned.
+    Ok(approved)
+}
+
+async fn request_review_decision(
+    abort: &AbortSignal,
+    cx: &AgentCx,
+    out: &AcpOutput,
+    session_id: &str,
+    text: &str,
+) -> Result<Option<bool>> {
     let request_id = json!(format!("pi-plan-permission-{}", uuid::Uuid::new_v4()));
     let key = json_rpc_id_key(&request_id);
     let (sender, mut receiver) = oneshot::channel();
@@ -590,14 +675,14 @@ async fn review_pending(
             session_id,
             request_id.clone(),
             sender,
-            review_request(&request_id, session_id, review.text()),
+            review_request(&request_id, session_id, text),
         )
         .is_err()
     {
         return if abort.is_aborted() {
             Err(Error::Aborted)
         } else {
-            Ok(false)
+            Ok(None)
         };
     }
     let pending = PendingPermissionGuard {
@@ -614,19 +699,12 @@ async fn review_pending(
     if abort.is_aborted() || cx.is_cancel_requested() {
         return Err(Error::Aborted);
     }
-    if !out.mode_change_admitted()
-        || out
-            .prompt_input(session_id)
-            .is_some_and(|input| !input.permits_tool())
-    {
-        return Ok(false);
-    }
     let Ok(Ok(response)) = response else {
         let _ = out.send(json_rpc_notification(
             "$/cancel_request",
             json!({"requestId": request_id}),
         ));
-        return Ok(false);
+        return Ok(None);
     };
     let approved = matches!(
         permission_response_to_decision(&response),
@@ -636,19 +714,9 @@ async fn review_pending(
         && response["outcome"]["outcome"] == "selected"
         && response["outcome"]["optionId"] == ACP_PERMISSION_REJECT_ONCE;
     if !approved && !rejected {
-        return Ok(false);
+        return Ok(None);
     }
-    let change = if approved {
-        handle.approve_plan_review(cx, &review).await?
-    } else {
-        handle.reject_plan_review(cx, &review).await?
-    };
-    let persistence = confirm_persistence(handle, &change.persistence);
-    updates.finish(handle);
-    persistence?;
-    // The caller continues the approved conversation without fabricating a
-    // user message. Retry, cancellation, budgets and saving remain SDK-owned.
-    Ok(approved)
+    Ok(Some(approved))
 }
 
 #[cfg(test)]

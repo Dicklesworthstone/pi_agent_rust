@@ -866,6 +866,7 @@ mod tests {
                     cwd: root.path().into(), mcp: Some(Arc::clone(&mcp)),
                     available_models: Vec::new(),
                     config: Arc::new(crate::config::Config::default()),
+                    plan_auto_approve: false,
                     global_dir: root.path().into(),
                 }));
                 let (out, receiver) = std::sync::mpsc::sync_channel(128);

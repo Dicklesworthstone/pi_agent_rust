@@ -640,6 +640,9 @@ struct AcpSessionState {
     cwd: PathBuf,
     /// Effective settings admitted when this session was constructed.
     config: Arc<Config>,
+    /// Plan review policy from the admitted workspace and explicit host flags.
+    /// Ordinary editor tool permissions remain independent of this decision.
+    plan_auto_approve: bool,
     global_dir: PathBuf,
     /// Remains reachable during a turn so EOF/exit can close external tools.
     mcp: Option<Arc<mcp::SessionMcp>>,
@@ -690,6 +693,10 @@ pub struct AcpLaunchOptions {
     pub smol: Option<String>,
     pub slow: Option<String>,
     pub plan: Option<String>,
+    /// Explicit startup intent, applied before extensions or editor prompts.
+    pub plan_mode: bool,
+    /// Approve exact native proposals without a separate plan-review dialog.
+    pub plan_yolo: bool,
     pub advisor: Option<String>,
 }
 
@@ -728,6 +735,8 @@ impl AcpLaunchOptions {
             smol: cli.smol.clone(),
             slow: cli.slow.clone(),
             plan: cli.plan.clone(),
+            plan_mode: cli.plan_mode,
+            plan_yolo: cli.plan_yolo,
             advisor: cli.advisor.clone(),
         }
     }
@@ -781,6 +790,8 @@ impl AcpLaunchOptions {
         cli.smol.clone_from(&self.smol);
         cli.slow.clone_from(&self.slow);
         cli.plan.clone_from(&self.plan);
+        cli.plan_mode = self.plan_mode;
+        cli.plan_yolo = self.plan_yolo;
         cli.advisor.clone_from(&self.advisor);
         Ok(cli)
     }
@@ -1356,6 +1367,16 @@ async fn run_with_input(
                             Some(&permission_client),
                         ) {
                             Ok((session_id, mut state)) => {
+                                if let Err(error) =
+                                    planning::initialize_launch(&mut state, &options, &cx).await
+                                {
+                                    let _ = out_tx.send(json_rpc_error(
+                                        id,
+                                        INVALID_PARAMS,
+                                        format!("Cannot initialize session planning: {error}"),
+                                    ));
+                                    continue;
+                                }
                                 if let Err(error) = boot_acp_extensions(&mut state, &options).await
                                 {
                                     let _ = out_tx.send(json_rpc_error(
@@ -2889,6 +2910,7 @@ fn build_acp_session_with_budget(
     // Keep the exact configured AgentSession for the lifetime of the editor
     // session. The SDK owns one durable recovery driver and its cross-turn
     // fallback state; rebuilding a handle per prompt would lose that state.
+    let plan_auto_approve = cli.plan_yolo || options.config.plan_auto_approve();
     let agent_session =
         AgentSessionHandle::from_session_with_listeners(agent_session, EventListeners::default())
             .with_retry(crate::failover::RetryPolicy::from_config(&options.config))
@@ -2906,6 +2928,7 @@ fn build_acp_session_with_budget(
             available_models,
             cwd,
             config: Arc::new(options.config.clone()),
+            plan_auto_approve,
             global_dir: options.global_dir(),
             mcp: None,
         },
@@ -3876,12 +3899,13 @@ async fn run_prompt(
                     guard.available_models.clone(),
                     Arc::clone(&guard.config),
                     guard.cwd.clone(),
+                    guard.plan_auto_approve,
                 )
             })
             .ok_or_else(|| Error::session("Agent session is unavailable while a prompt is active")),
         Err(error) => Err(Error::from(error)),
     };
-    let (mut agent_session, mcp_state, available_models, config, cwd) = match taken {
+    let (mut agent_session, mcp_state, available_models, config, cwd, plan_auto_approve) = match taken {
         Ok(taken) => taken,
         Err(error) => return report_prompt_error(&out_tx, &session_id, &error).await,
     };
@@ -3974,6 +3998,7 @@ async fn run_prompt(
                 &out_tx,
                 &session_id,
                 &recovery_updates,
+                plan_auto_approve,
                 on_event,
             )
             .await
@@ -4015,6 +4040,7 @@ async fn run_prompt(
             &out_tx,
             &session_id,
             &recovery_updates,
+            plan_auto_approve,
             on_event,
         )
         .await;
@@ -5070,6 +5096,7 @@ mod tests {
             available_models: Vec::new(),
             cwd: root.to_path_buf(),
             config: Arc::new(Config::default()),
+            plan_auto_approve: false,
             global_dir: root.to_path_buf(),
             mcp: None,
         }));
@@ -6530,6 +6557,72 @@ mod tests {
                     Some("Original editor prompt\nExtension-owned addition")
                 );
             }
+        });
+    }
+
+    #[test]
+    fn acp_plan_launch_flags_survive_cli_projection() {
+        use clap::Parser as _;
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "pi",
+            "--acp",
+            "--plan-mode",
+            "--plan-yolo",
+            "--plan",
+            "openai/gpt-5.5:high",
+        ])
+        .expect("planning launch CLI");
+        let round_trip = AcpLaunchOptions::from_cli(&cli)
+            .selection_cli()
+            .expect("planning launch projection");
+        assert!(round_trip.plan_mode);
+        assert!(round_trip.plan_yolo);
+        assert_eq!(round_trip.plan, cli.plan);
+        let defaults = AcpLaunchOptions::default().selection_cli().unwrap();
+        assert!(!defaults.plan_mode);
+        assert!(!defaults.plan_yolo);
+    }
+
+    #[test]
+    fn acp_plan_launch_save_failure_fences_the_retained_owner() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let (state, provider, stored) =
+                prompt_test_state(root.path(), PromptTestOutcome::Complete, false).await;
+            let original = stored.try_lock().unwrap().path.clone();
+            stored.try_lock().unwrap().path = Some(root.path().to_path_buf());
+            let mut options = selection_options(Config::default(), Vec::new(), runtime.handle());
+            options.launch.plan_mode = true;
+            options.launch.plan_yolo = true;
+            let cx = AgentCx::for_current_or_request();
+            {
+                let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx)
+                    .await
+                    .unwrap();
+                let error = planning::initialize_launch(&mut guard, &options, &cx)
+                    .await
+                    .expect_err("an undurable launch must not be admitted");
+                assert!(error.is_session_persistence());
+                let handle = guard.agent_session.as_ref().unwrap();
+                assert_eq!(
+                    handle.session().agent.plan_state().mode(),
+                    crate::plan::PlanMode::Planning
+                );
+                assert!(
+                    handle
+                        .session()
+                        .ensure_provider_reentry_allowed()
+                        .unwrap_err()
+                        .is_session_persistence()
+                );
+            }
+            stored.try_lock().unwrap().path = original;
+            let (_, signal) = AbortHandle::new();
+            let (reason, _) = drive_test_prompt(state, signal).await;
+            assert_eq!(reason, ACP_STOP_REASON_ERROR);
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         });
     }
 
@@ -8871,6 +8964,7 @@ mod tests {
             available_models: registry.get_available(),
             cwd: PathBuf::from("."),
             config: Arc::new(Config::default()),
+            plan_auto_approve: false,
             global_dir: PathBuf::from("."),
             mcp: None,
         }));

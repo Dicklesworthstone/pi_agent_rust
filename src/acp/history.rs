@@ -236,15 +236,20 @@ pub(super) async fn load(
             super::mcp::mount(agent.session_mut(), mcp_state);
         }
         state.mcp = mcp_state;
-        super::boot_acp_extensions(&mut state, options)
-            .await
-            .map_err(|error| {
-                HistoryError::internal(format!("Cannot load ACP extensions: {error}"))
-            })?;
         super::planning::restore(&mut state, cx)
             .await
             .map_err(|error| {
                 HistoryError::internal(format!("Cannot restore session planning state: {error}"))
+            })?;
+        super::planning::initialize_launch(&mut state, options, cx)
+            .await
+            .map_err(|error| {
+                HistoryError::invalid(format!("Cannot initialize session planning: {error}"))
+            })?;
+        super::boot_acp_extensions(&mut state, options)
+            .await
+            .map_err(|error| {
+                HistoryError::internal(format!("Cannot load ACP extensions: {error}"))
             })?;
         super::arm_acp_prewalk(&mut state, options)
             .await
@@ -497,15 +502,20 @@ pub(super) async fn fork(
     if let (Some(agent), Some(mcp)) = (state.agent_session.as_mut(), state.mcp.as_ref()) {
         super::mcp::mount(agent.session_mut(), mcp);
     }
-    super::boot_acp_extensions(&mut state, &options)
-        .await
-        .map_err(|error| {
-            HistoryError::internal(format!("Cannot load fork ACP extensions: {error}"))
-        })?;
     super::planning::restore(&mut state, cx)
         .await
         .map_err(|error| {
             HistoryError::internal(format!("Cannot restore fork planning state: {error}"))
+        })?;
+    super::planning::initialize_launch(&mut state, &options, cx)
+        .await
+        .map_err(|error| {
+            HistoryError::invalid(format!("Cannot initialize fork planning: {error}"))
+        })?;
+    super::boot_acp_extensions(&mut state, &options)
+        .await
+        .map_err(|error| {
+            HistoryError::internal(format!("Cannot load fork ACP extensions: {error}"))
         })?;
     super::arm_acp_prewalk(&mut state, &options)
         .await
@@ -1934,6 +1944,7 @@ mod tests {
                     agent_session: None,
                     cwd: cwd.clone(),
                     config: Arc::new(crate::config::Config::default()),
+                    plan_auto_approve: false,
                     global_dir: root.path().to_path_buf(),
                     mcp: None,
                     available_models: Vec::new(),

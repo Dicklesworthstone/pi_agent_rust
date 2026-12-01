@@ -3482,8 +3482,120 @@ fn answer_planning_permission(
 
 #[test]
 #[allow(clippy::too_many_lines)]
+fn dispatcher_plan_launch_applies_to_cold_sessions_and_preserves_live_mode_choices() {
+    for method in ["session/load", "session/resume"] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let sessions_root = root.path().join("sessions");
+        let mut provider = ProviderFixture::new(vec![200]);
+        let runtime = runtime();
+        let mut base = options(root.path(), &provider.url, runtime.handle(), 0);
+        base.session_dir = Some(sessions_root.clone());
+        base.launch.no_mcp = true;
+        base.launch.no_context_files = true;
+        base.launch.plan_mode = true;
+        base.launch.plan_yolo = true;
+
+        let (session_id, source_path) = runtime.block_on(bounded_launch_controls(async {
+            let (input, incoming) = asupersync::channel::mpsc::channel(16);
+            let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+            let editor = async {
+                let mut transcript = Vec::new();
+                discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
+                let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+                assert!(created.get("error").is_none(), "{created}");
+                assert_eq!(created["result"]["modes"]["currentModeId"], "plan");
+                assert_eq!(
+                    created["result"]["configOptions"].as_array().unwrap().iter()
+                        .find(|option| option["id"] == "mode").unwrap()["currentValue"],
+                    "plan",
+                );
+                let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
+                let selected = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_mode", json!({
+                    "sessionId": session_id, "modeId": "code",
+                })).await;
+                assert!(selected.get("error").is_none(), "{selected}");
+                let attached = discovery_request(&input, &outgoing, &mut transcript, 4, method, json!({
+                    "sessionId": session_id, "cwd": cwd,
+                })).await;
+                assert!(attached.get("error").is_none(), "{attached}");
+                assert_eq!(attached["result"]["modes"]["currentModeId"], "code", "live reattachment preserves the editor's newer selection");
+                let forked = discovery_request(&input, &outgoing, &mut transcript, 5, "session/fork", json!({
+                    "sessionId": session_id, "cwd": cwd,
+                })).await;
+                assert!(forked.get("error").is_none(), "{forked}");
+                assert_eq!(forked["result"]["modes"]["currentModeId"], "plan", "a newly constructed fork honors launch intent");
+                let fork_id = forked["result"]["sessionId"].as_str().unwrap();
+                let index = crate::session_index::SessionIndex::for_sessions_root(&sessions_root);
+                index.reindex_all().unwrap();
+                let rows = index.list_sessions(None).unwrap();
+                let source_path = rows.iter().find(|row| row.id == session_id).unwrap().path.clone();
+                let fork_path = rows.iter().find(|row| row.id == fork_id).unwrap().path.clone();
+                assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::Off);
+                assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()), crate::plan::PlanMode::Planning);
+                input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+                (session_id, source_path)
+            };
+            let (served, result) = futures::join!(
+                Box::pin(run(base.clone(), incoming, AcpOutput::new(output))),
+                editor
+            );
+            served.unwrap();
+            result
+        }));
+
+        for disabled_tools in [true, false] {
+            runtime.block_on(bounded_launch_controls(async {
+                let mut options = base.clone();
+                options.launch.no_tools = disabled_tools;
+                let (input, incoming) = asupersync::channel::mpsc::channel(16);
+                let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+                let editor = async {
+                    let mut transcript = Vec::new();
+                    discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
+                    if disabled_tools {
+                        let rejected = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+                        assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+                        assert!(rejected["error"]["message"].as_str().unwrap().contains("built-in tools are disabled"));
+                        assert!(rejected.get("result").is_none());
+                    }
+                    let reopened = discovery_request(&input, &outgoing, &mut transcript, 3, method, json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    })).await;
+                    if disabled_tools {
+                        assert_eq!(reopened["error"]["code"], INVALID_PARAMS);
+                        assert!(reopened["error"]["message"].as_str().unwrap().contains("built-in tools are disabled"));
+                        assert!(reopened.get("result").is_none());
+                        assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::Off);
+                    } else {
+                        assert!(reopened.get("error").is_none(), "{reopened}");
+                        assert_eq!(reopened["result"]["modes"]["currentModeId"], "plan");
+                        assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::Planning, "launch auto-approval never grants approval during load");
+                    }
+                    assert!(provider.requests.lock().unwrap().is_empty(), "initialization and history admission never start implementation");
+                    input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+                };
+                let (served, ()) = futures::join!(
+                    Box::pin(run(options, incoming, AcpOutput::new(output))),
+                    editor
+                );
+                served.unwrap();
+            }));
+        }
+        provider.finish(0);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
 fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_message() {
-    for extension_command in [false, true] {
+    for (extension_command, launch_plan, auto_approve) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let sessions_root = root.path().join("sessions");
@@ -3532,6 +3644,8 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
         options.launch.tools = Some("read,write".into());
         options.launch.no_mcp = true;
         options.launch.no_context_files = true;
+        options.launch.plan_mode = launch_plan;
+        options.launch.plan_yolo = auto_approve;
         if extension_command {
             options.settings_source = Some(AcpSettingsSource {
                 global_dir: global_dir.clone(),
@@ -3547,7 +3661,7 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
             discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
             let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
             let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
-            assert_eq!(created["result"]["modes"]["currentModeId"], "code");
+            assert_eq!(created["result"]["modes"]["currentModeId"], if launch_plan { "plan" } else { "code" });
             let selected = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_config_option", json!({
                 "sessionId": session_id, "configId": "mode", "value": "plan",
             })).await;
@@ -3588,7 +3702,7 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
                         }
                         Some("edit") => {
                             write_permissions += 1;
-                            assert_eq!(review_permissions, 1, "implementation permission follows plan approval");
+                            assert_eq!(review_permissions, usize::from(!auto_approve), "implementation still requires its own permission after plan approval");
                             assert_eq!(frame["params"]["toolCall"]["rawInput"]["path"], "approved.txt");
                             assert!(!cwd.join("approved.txt").exists(), "plan approval is not tool approval");
                         }
@@ -3604,7 +3718,7 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
                 }
                 transcript.push(frame);
             }
-            assert_eq!((submission_permissions, review_permissions, write_permissions), (1, 1, 1));
+            assert_eq!((submission_permissions, review_permissions, write_permissions), (1, usize::from(!auto_approve), 1));
             assert!(!cwd.join("blocked.txt").exists(), "planning writes must fail before permission is requested");
             assert_eq!(std::fs::read_to_string(cwd.join("approved.txt")).unwrap(), "reviewed content");
             assert!(transcript.iter().any(|frame|
@@ -3665,6 +3779,8 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
             options.session_dir = Some(sessions_root.clone());
             options.launch.no_mcp = true;
             options.launch.no_context_files = true;
+            options.launch.plan_mode = launch_plan;
+            options.launch.plan_yolo = auto_approve;
             let (input, incoming) = asupersync::channel::mpsc::channel(8);
             let (output, outgoing) = std::sync::mpsc::sync_channel(128);
             let editor = async {
