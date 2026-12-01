@@ -16,10 +16,20 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **Morse inference provider and public model discovery (`#291`).**
+  Added the `morse` OpenAI-compatible provider preset (`MORSE_API_KEY`, `https://inference.trymorse.ai/v1`), restricted `/v1/models` discovery for Morse to executable `chat` models, parsed Morse top-level `reasoning_efforts`, and forwarded plain `reasoning_effort` on Chat Completions requests for reasoning-capable models.
+- **Complete JSON provider endpoints, OpenRouter tool-turn reasoning, and Copilot routing.**
+  Added support for non-streaming / complete JSON Chat Completions and Responses endpoints (including Azure non-streaming deployments), preserved OpenRouter reasoning through tool turns, routed GitHub Copilot models through their catalog-declared Responses or Chat API with conversation-derived vision/turn attribution headers, and preserved cumulative provider snapshots end to end across ACP and terminal clients.
+- **TUI prompt keyboard navigation, mobile focus handling, and concurrent prompt queueing (`#289`).**
+  Added keyboard navigation across extension dialogs in classic TUI and FrankenTUI, modal Enter submission independent of editor keymaps, Enter-target choice highlighting in multiline prompts, mobile prompt key handling and focus restoration, non-consuming `ask` reply validation, and concurrent prompt queueing without dropping approvals.
+- **ACP native plan review, code mode, clarification editor forms, and context maintenance.**
+  Added native ACP plan review and code-mode workflows, clarification prompts via editor forms, native context maintenance commands, and workspace-confined no-follow file I/O with bounded editor input.
+- **Extension Web Streams pipelines, bounded filesystem/chokidar watching, and Fetch multipart bodies.**
+  Implemented Web Streams `pipeTo`/`pipeThrough`/`TransformStream` pipelines, `AbortSignal` stream pipelines, sync/async iterable streaming on consumer demand, bounded recursive `chokidar` watching, real filesystem metadata (`stat`/`lstat`/`fstat`) with bounded `watchFile` polling, deferred file-descriptor callbacks, and bounded Fetch file/multipart bodies.
 - **Persistent `defaultTools` setting across session hosts.**
   `tools.defaultTools` persists default built-in tool selection across CLI, TUI, RPC, and SDK hosts.
-- **Bounded `tool.batch` and grouped/keyed workpools in `eval` and `subagent`.**
-  Exposed bounded native `tool.batch` with mutation barriers in Python and JavaScript `eval` cells, added keyed batches and streaming grouped item yields for reusable subagent workpools, and inherited revocable workspace roots across native delegation.
+- **Bounded `tool.batch`, grouped/keyed workpools, and pre-first-commit subagent worktrees.**
+  Exposed bounded native `tool.batch` with mutation barriers in Python and JavaScript `eval` cells, added keyed batches and streaming grouped item yields for reusable subagent workpools, inherited revocable workspace roots across native delegation, isolated subagent worktrees in repositories before the first commit, and streamed all native subagent tasks through bounded private stdin.
 - **Python `eval` JPEG, GIF, and WebP image returns.**
   Python `eval` cells now return JPEG, GIF, and WebP images alongside PNG.
 - **Durable RPC plan review and FrankenTUI manual compaction modes.**
@@ -29,18 +39,28 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Changed
 
+- **Startup and idle-memory deferral.**
+  Deferred extension model JSON serialization, TLS client initialization, and the interactive-only `/btw` HTTP client off the non-interactive startup path.
 - **Package-qualified extension IDs (`npm:` and `package:`, `#288`).**
   Extensions declared in `pi.extensions` now receive `npm:<package>:<filename>` (when installed under matching `node_modules`) or `package:<package>:<filename>` (for local/Git packages) IDs so unrelated packages declaring `./src/index.ts` load side by side while preserving legacy denies and lower quotas.
 - **Hostcall dispatch and superinstruction fast paths.**
   Activated Tier-2 trace-JIT compilation on live support counts, eliminated redundant superinstruction recompilations with exact snapshot guards and a unified FNV-1a motif table, wired the calibrated e-graph cost model, and skipped reactor mesh overhead when no mesh is active.
+- **208/208 (100%) must-pass extension conformance.**
+  Scoped bundled monorepo manifest scanning (`tests/ext_conformance/VALIDATED_MANIFEST.json`) and aligned `scripts/report_swarm_claim_readiness.py` so retired historical drop-in verdicts no longer mask live extension/full-suite status.
 - **Workspace MSRV raised to Rust 1.97** alongside updated `fsqlite` and `asupersync` floors.
 
 ### Fixed
 
 - **Shared TypeScript Pi settings warnings (`#287`).**
   Stopped reporting settings belonging to Pi's TypeScript implementation (`cacheWarming`, `defaultProjectTrust`, `enableInstallTelemetry`, `extensionChangelogVersions`, `showCacheMissNotices`, `terminal.showTerminalProgress`, `warnings`, etc.) as unrecognised settings while still warning on typos.
-- **Cancellation, admission, and durability hardening.**
-  Revalidated tool effects for top-level parallel tool batches after secret restoration and approval callbacks (`TOOL_BATCH_EFFECTS_CHANGED`), made native job/subagent/worker/pool/model-job admission asynchronous and owned across final session checks, fenced interrupted session replacement saves, honored owner cancellation and explicit aborts across provider waits and SDK retry backoff, and rejected blocking FIFO/special-file host reads in the QuickJS filesystem shim.
+- **Node/Web stream backpressure, decoding, corking, and file-stream lifecycle.**
+  Honored `Readable` producer demand and `Transform` backpressure, made HTTP `IncomingMessage` response bodies demand-driven readable streams, preserved multi-chunk UTF-8/UTF-16/base64 text via per-readable `StringDecoder`, delivered vectored writes and writable corking, preserved whole `Buffer`/string sources while rejecting null iterable chunks, propagated cloned `tee()` failures and cancellation ownership, bound `createReadStream` byte ranges and open descriptors, and accepted JS `undefined` in host `readdirSync`/`readFileSync` bridges.
+- **Session history recovery, branch-scoped plan revocation, and compaction safety.**
+  Resumed full session histories with alternate-copy recovery, replayed native retry content after durable classic-session rewinds, retired branch-scoped plan approval across classic TUI, FrankenTUI, SDK, and RPC navigation/retry, honored cancellation before compaction provider work and durable installation, kept context-excluded shell commands out of summary inputs, preserved retained turns across repeated overflow recovery, and propagated `session_dir` across RPC `switch_session`.
+- **Provider selection, model scoping, and malformed JSON/SSE guards.**
+  Preserved registered namespaced model IDs and extension provider ownership across CLI, ACP, scope, and roles, committed model and reasoning selections atomically, persisted auth recovery before resuming interactive input, retained incomplete SSE lines across transport fragments, suppressed ambiguous OpenAI tool-argument streaming previews, and rejected ambiguous Bedrock tool/billing JSON and interrupted Responses streams before tool completion.
+- **Cancellation, admission, durability, LSP/MCP, and OS process-race hardening.**
+  Fenced native agent reuse after abandoned tool effects, retired native subagent children with their live parent/SDK scopes, repaired subagent schema output without replaying task effects, revalidated parallel tool-batch effects (`TOOL_BATCH_EFFECTS_CHANGED`), made native job/subagent/worker/pool/model-job admission asynchronous and owned, streamed large-file `grep` context, refreshed LSP peer documents and rejected stale diagnostic reports, recovered MCP notification streams after session renewal, explicitly unlocked job `flock(2)` descriptors before close, retried transient Unix `ETXTBSY` spawns under `OPENPTY_CLOEXEC_GATE`, and accepted RCH 2.1.37 `tree=<oid>` clean-overlay receipts in `scripts/perf/orchestrate.sh` and perf gates.
 - **Extension isolation, MCP SSE recovery, and interactive fixes.**
   Isolated extension model catalogs and timer controls across activation lifetimes, preserved the first session-operation veto, supported atomic virtual directory renames, honored runtime `HOME`/`USERPROFILE` in `node:os` `homedir()`, retired expired TUI extension dialogs, kept interactive RPC session hooks responsive to control replies, and hardened MCP SSE reconnection and framing checks.
 
