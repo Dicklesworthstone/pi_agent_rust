@@ -1402,7 +1402,7 @@ mod tests {
                         replacement[1] = ContentBlock::ToolCall(ToolCall {
                             name: "read".into(),
                             ..call()
-                        })
+                        });
                     }
                     1 => replacement[2] = text("retyped opaque content"),
                     2 => {

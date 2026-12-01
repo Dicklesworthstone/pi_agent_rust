@@ -20458,34 +20458,35 @@ mod abort_tests {
             .expect("cancelled hook must release the extension actor")
             .expect("actor barrier");
             assert!(dropped.load(Ordering::SeqCst));
-            let events = events.lock().expect("captured events");
-            if matches!(request, CompactionCancellationRequest::Manual) {
-                assert!(matches!(
-                    events.as_slice(),
-                    [
-                        AgentEvent::ManualCompactionStart { .. },
-                        AgentEvent::ManualCompactionEnd {
-                            result: None,
-                            aborted: true,
-                            ..
-                        }
-                    ]
-                ));
-            } else {
-                assert!(matches!(
-                    events.as_slice(),
-                    [
-                        AgentEvent::AutoCompactionStart { .. },
-                        AgentEvent::AutoCompactionEnd {
-                            result: None,
-                            aborted: true,
-                            will_retry: false,
-                            ..
-                        }
-                    ]
-                ));
+            {
+                let events = events.lock().expect("captured events");
+                if matches!(request, CompactionCancellationRequest::Manual) {
+                    assert!(matches!(
+                        events.as_slice(),
+                        [
+                            AgentEvent::ManualCompactionStart { .. },
+                            AgentEvent::ManualCompactionEnd {
+                                result: None,
+                                aborted: true,
+                                ..
+                            }
+                        ]
+                    ));
+                } else {
+                    assert!(matches!(
+                        events.as_slice(),
+                        [
+                            AgentEvent::AutoCompactionStart { .. },
+                            AgentEvent::AutoCompactionEnd {
+                                result: None,
+                                aborted: true,
+                                will_retry: false,
+                                ..
+                            }
+                        ]
+                    ));
+                }
             }
-            drop(events);
             assert!(manager.shutdown(Duration::from_secs(5)).await);
         });
     }

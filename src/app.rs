@@ -3708,8 +3708,12 @@ mod tests {
                 let spec = format!("{declared}/shared:high");
                 for allow_missing_keys in [false, true] {
                     assert!(
-                        resolve_model_scope(&[spec.clone()], &registry, allow_missing_keys)
-                            .is_empty()
+                        resolve_model_scope(
+                            std::slice::from_ref(&spec),
+                            &registry,
+                            allow_missing_keys
+                        )
+                        .is_empty()
                     );
                 }
                 assert!(resolve_role_spec(&spec, &registry).is_none());
@@ -3750,7 +3754,7 @@ mod tests {
                 registry
                     .merge_extension_entries(vec![restored])
                     .expect("restore the extension provider");
-                let scoped = resolve_model_scope(&[spec.clone()], &registry, false);
+                let scoped = resolve_model_scope(std::slice::from_ref(&spec), &registry, false);
                 assert_eq!(scoped.len(), 1);
                 assert_eq!(scoped[0].model.model.provider, declared);
                 assert_eq!(scoped[0].thinking_level, Some(model::ThinkingLevel::High));

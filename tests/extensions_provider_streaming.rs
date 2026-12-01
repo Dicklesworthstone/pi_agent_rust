@@ -911,7 +911,7 @@ fn seeded_start_tool_identity_is_checked_before_native_execution() {
             let captured = Arc::clone(&events);
             let result = agent
                 .run("Update target.txt", move |event| {
-                    captured.lock().unwrap().push(event);
+                    captured.lock().expect("captured events").push(event);
                 })
                 .await
                 .unwrap();
@@ -1040,7 +1040,7 @@ fn sparse_snapshots_reach_live_events_and_failed_history_without_executing_previ
             let captured = Arc::clone(&events);
             let result = agent
                 .run("Update target.txt", move |event| {
-                    captured.lock().unwrap().push(event)
+                    captured.lock().expect("captured events").push(event);
                 })
                 .await
                 .unwrap();
