@@ -1115,6 +1115,62 @@ impl PiApp {
         result
     }
 
+    fn apply_confirmed_conversation_reset(
+        &mut self,
+        session_id: String,
+        messages: Vec<ConversationMessage>,
+        usage: Usage,
+        status: Option<String>,
+    ) {
+        let is_replacement = self.displayed_session_id.as_deref() != Some(session_id.as_str());
+        if is_replacement {
+            self.park_fork_draft();
+            self.active_fork_submission = None;
+            // A draft captured before an old-session card belongs to
+            // that session. Prevent the generic card drain below from
+            // restoring it into the replacement session's editor.
+            self.card_draft_snapshot = None;
+        }
+        // Compaction, fork, and session replacement are all terminal
+        // boundaries for UI requests admitted by the previous turn.
+        self.invalidate_input_cards_for_turn_end();
+        self.displayed_session_id = Some(session_id);
+        self.messages = messages;
+        self.total_usage = usage;
+        self.current_response.clear();
+        self.current_thinking.clear();
+        self.agent_state = AgentState::Idle;
+        self.current_tool = None;
+        self.current_tool_id = None;
+        self.current_tool_summary.clear();
+        self.abort_handle = None;
+        if is_replacement {
+            self.handoff_request_id = None;
+            self.mcp_auth_request_id = None;
+            self.model_selection = None;
+            self.title_cancellation = None;
+            self.plan_request = None;
+            self.pending_inputs_paused_by_time_cap = false;
+            self.pending_inputs_paused_by_model_selection = false;
+            self.pending_inputs_paused_by_plan_control = false;
+            self.title_requested = !self.messages.is_empty();
+            self.todo_summary = None;
+            self.retire_login();
+            self.role_model_overrides.clear();
+            self.tree_ui = None;
+            self.extension_custom_active = false;
+            self.extension_custom_key_queue.clear();
+            self.extension_custom_overlay = None;
+        }
+        self.status_message = status;
+        self.message_render_cache.clear();
+        if let Err(message) = self.sync_runtime_selection_from_session_header() {
+            self.status_message = Some(message);
+        }
+        self.scroll_to_bottom();
+        self.input.focus();
+    }
+
     fn finish_handoff_ui(&mut self) {
         self.handoff_request_id = None;
         self.abort_handle = None;
@@ -1231,7 +1287,9 @@ impl PiApp {
         if (self.goal_invocation.is_some() || self.plan_request.is_some())
             && matches!(
                 &msg,
-                PiMsg::ConversationReset { .. } | PiMsg::BashResult { .. }
+                PiMsg::ConversationReset { .. }
+                    | PiMsg::RetryContentCommitted { .. }
+                    | PiMsg::BashResult { .. }
             )
         {
             return None;
@@ -2255,38 +2313,45 @@ After approving access in the browser, press Enter in Pi to complete login."
                 text,
                 status,
             } => {
+                return self.handle_pi_message_with_session_retry(
+                    PiMsg::RetryContentCommitted {
+                        session_id,
+                        messages,
+                        usage,
+                        content: UserContent::Text(text),
+                        status,
+                    },
+                    attempts_remaining,
+                );
+            }
+            PiMsg::RetryContentCommitted {
+                session_id,
+                messages,
+                usage,
+                content,
+                status,
+            } => {
                 match self.session_event_ownership(&session_id) {
                     SessionEventOwnership::Current => {}
                     SessionEventOwnership::Stale => return None,
                     SessionEventOwnership::Busy => {
                         return self.retry_busy_session_event(
-                            PiMsg::RetryCommitted {
+                            PiMsg::RetryContentCommitted {
                                 session_id,
                                 messages,
                                 usage,
-                                text,
+                                content,
                                 status,
                             },
                             attempts_remaining,
                         );
                     }
                 }
-                let reset_cmd = self.handle_pi_message_with_session_retry(
-                    PiMsg::ConversationReset {
-                        session_id,
-                        messages,
-                        usage,
-                        status,
-                    },
-                    attempts_remaining,
-                );
-                if reset_cmd.is_some() {
-                    return reset_cmd;
-                }
-                if self.agent_state != AgentState::Idle {
-                    return None;
-                }
-                let retry_input = PendingInput::GeneratedText(text);
+                self.apply_confirmed_conversation_reset(session_id, messages, usage, status);
+                let retry_input = match content {
+                    UserContent::Text(text) => PendingInput::GeneratedText(text),
+                    UserContent::Blocks(blocks) => PendingInput::RetryBlocks(blocks),
+                };
                 if self.pending_inputs_paused_by_time_cap
                     || self.pending_inputs_paused_by_model_selection
                     || self.pending_inputs_paused_by_plan_control
@@ -2344,54 +2409,7 @@ After approving access in the browser, press Enter in Pi to complete login."
                 if handoff_completion.is_some() {
                     self.finish_handoff_ui();
                 }
-                let is_replacement =
-                    self.displayed_session_id.as_deref() != Some(session_id.as_str());
-                if is_replacement {
-                    self.park_fork_draft();
-                    self.active_fork_submission = None;
-                    // A draft captured before an old-session card belongs to
-                    // that session. Prevent the generic card drain below from
-                    // restoring it into the replacement session's editor.
-                    self.card_draft_snapshot = None;
-                }
-                // Compaction, fork, and session replacement are all terminal
-                // boundaries for UI requests admitted by the previous turn.
-                self.invalidate_input_cards_for_turn_end();
-                self.displayed_session_id = Some(session_id);
-                self.messages = messages;
-                self.total_usage = usage;
-                self.current_response.clear();
-                self.current_thinking.clear();
-                self.agent_state = AgentState::Idle;
-                self.current_tool = None;
-                self.current_tool_id = None;
-                self.current_tool_summary.clear();
-                self.abort_handle = None;
-                if is_replacement {
-                    self.handoff_request_id = None;
-                    self.mcp_auth_request_id = None;
-                    self.model_selection = None;
-                    self.title_cancellation = None;
-                    self.plan_request = None;
-                    self.pending_inputs_paused_by_time_cap = false;
-                    self.pending_inputs_paused_by_model_selection = false;
-                    self.pending_inputs_paused_by_plan_control = false;
-                    self.title_requested = !self.messages.is_empty();
-                    self.todo_summary = None;
-                    self.retire_login();
-                    self.role_model_overrides.clear();
-                    self.tree_ui = None;
-                    self.extension_custom_active = false;
-                    self.extension_custom_key_queue.clear();
-                    self.extension_custom_overlay = None;
-                }
-                self.status_message = status;
-                self.message_render_cache.clear();
-                if let Err(message) = self.sync_runtime_selection_from_session_header() {
-                    self.status_message = Some(message);
-                }
-                self.scroll_to_bottom();
-                self.input.focus();
+                self.apply_confirmed_conversation_reset(session_id, messages, usage, status);
             }
             PiMsg::SetEditorText {
                 owner_session_id,
@@ -4112,6 +4130,27 @@ After approving access in the browser, press Enter in Pi to complete login."
                         &text,
                         Some(String::new()),
                     ),
+                PendingInput::RetryBlocks(blocks) => {
+                    if let Err(error) = self.sync_runtime_selection_from_session_header() {
+                        self.pending_inputs
+                            .push_front(PendingInput::RetryBlocks(blocks));
+                        self.status_message = Some(error);
+                        return None;
+                    }
+                    self.park_fork_draft();
+                    self.messages.push(ConversationMessage {
+                        role: MessageRole::User,
+                        content: content_blocks_to_text(&blocks),
+                        thinking: None,
+                        collapsed: false,
+                    });
+                    self.spawn_recoverable_turn(
+                        Some(UserContent::Blocks(blocks)),
+                        Some(String::new()),
+                        None,
+                    );
+                    None
+                }
                 PendingInput::Content(content) => self.submit_content(content),
                 PendingInput::ContentWithKeywordSource {
                     content,
@@ -10991,7 +11030,7 @@ mod stream_delta_batcher_tests {
                 loop {
                     match event_rx.recv(&recv_cx).await {
                         Ok(
-                            msg @ (PiMsg::RetryCommitted { .. }
+                            msg @ (PiMsg::RetryContentCommitted { .. }
                             | PiMsg::AgentError(_)
                             | PiMsg::System(_)),
                         ) => break msg,
@@ -11030,16 +11069,16 @@ mod stream_delta_batcher_tests {
 
         let _ = app.submit_message("/retry");
         let terminal = wait_for_retry_terminal(&mut event_rx);
-        let PiMsg::RetryCommitted {
+        let PiMsg::RetryContentCommitted {
             session_id: committed_id,
-            text,
+            content,
             ..
         } = terminal.clone()
         else {
             panic!("expected RetryCommitted, got {terminal:?}");
         };
         assert_eq!(committed_id, session_id);
-        assert_eq!(text, "second question");
+        assert!(matches!(content, UserContent::Text(text) if text == "second question"));
 
         {
             let session_guard = app.session.try_lock().expect("lock session");
@@ -11118,7 +11157,107 @@ mod stream_delta_batcher_tests {
     }
 
     #[test]
-    fn slash_retry_refuses_user_blocks_barrier_without_provider_calls() {
+    fn slash_retry_replays_native_blocks_as_a_sibling_without_reparsing() {
+        let signed = ContentBlock::Text(TextContent {
+            text: "/new".into(),
+            text_signature: Some("original signature".into()),
+        });
+        for blocks in [
+            vec![signed.clone()],
+            vec![
+                signed,
+                ContentBlock::Image(ImageContent {
+                    data: "aW1hZ2U=".into(),
+                    mime_type: "image/png".into(),
+                }),
+                ContentBlock::Text(TextContent::new("after the image")),
+            ],
+        ] {
+            let state = Arc::new(ContinueProbeState::default());
+            let (mut app, mut receiver) =
+                build_test_app_with_provider(Arc::new(ContinueProbeProvider {
+                    state: Arc::clone(&state),
+                }));
+            let (parent, abandoned, session_id) = {
+                let mut vision = app.model_entry.clone();
+                vision.model.input.push(InputType::Image);
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .session_mut()
+                    .set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(
+                        vec![vision],
+                    ));
+                let mut session = app.session.try_lock().unwrap();
+                let parent = session.append_message(session_user("older prompt"));
+                let abandoned = session.append_message(crate::session::SessionMessage::User {
+                    content: UserContent::Blocks(blocks.clone()),
+                    timestamp: Some(0),
+                });
+                session.append_message(session_assistant("abandoned answer"));
+                (parent, abandoned, session.header.id.clone())
+            };
+
+            let _ = app.submit_message("/retry");
+            let terminal = wait_for_retry_terminal(&mut receiver);
+            assert!(matches!(
+                &terminal,
+                PiMsg::RetryContentCommitted { content: UserContent::Blocks(stored), .. }
+                    if stored == &blocks
+            ));
+            // A busy store delays the reset and its native replay together.
+            let store = Arc::clone(&app.session);
+            let held = store.try_lock().unwrap();
+            let delayed = app
+                .handle_pi_message(terminal)
+                .expect("retry completion must survive lock contention")
+                .execute()
+                .unwrap()
+                .downcast::<PiMsg>()
+                .unwrap();
+            assert!(matches!(&delayed, PiMsg::SessionEventRetry { event, .. }
+                if matches!(event.as_ref(), PiMsg::RetryContentCommitted {
+                    content: UserContent::Blocks(stored), ..
+                } if stored == &blocks)));
+            assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+            drop(held);
+            let _ = app.handle_pi_message(delayed);
+            let events = drive_turn(&mut app, &mut receiver);
+            assert!(matches!(
+                events.last(),
+                Some(PiMsg::AgentDone {
+                    stop_reason: StopReason::Stop,
+                    ..
+                })
+            ));
+            assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+            assert!(app.agent.try_lock().unwrap().model_accepts_images());
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(session.header.id, session_id);
+            assert!(session.get_entry(&abandoned).is_some());
+            let path = session.entries_for_current_path();
+            let replay = path
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    crate::session::SessionEntry::Message(entry) => match &entry.message {
+                        crate::session::SessionMessage::User { content, .. } => {
+                            Some((&entry.base, content))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("retried user entry");
+            assert!(matches!(replay.1, UserContent::Blocks(stored) if stored == &blocks));
+            assert_ne!(replay.0.id.as_deref(), Some(abandoned.as_str()));
+            assert_eq!(replay.0.parent_id.as_deref(), Some(parent.as_str()));
+        }
+    }
+
+    #[test]
+    fn slash_retry_refuses_invalid_native_blocks_without_rewinding() {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(CountingProvider {
             calls: Arc::clone(&calls),
@@ -11133,9 +11272,7 @@ mod stream_delta_batcher_tests {
                     .expect("lock session");
             session_guard.append_message(session_user("older prompt"));
             session_guard.append_message(crate::session::SessionMessage::User {
-                content: crate::model::UserContent::Blocks(vec![ContentBlock::Text(
-                    TextContent::new("image prompt"),
-                )]),
+                content: UserContent::Blocks(Vec::new()),
                 timestamp: Some(0),
             });
         });
@@ -11146,7 +11283,10 @@ mod stream_delta_batcher_tests {
             .leaf_id()
             .map(str::to_string);
         let _ = app.submit_message("/retry");
-        assert_eq!(app.status_message.as_deref(), Some("No user turn to retry"));
+        let terminal = wait_for_retry_terminal(&mut event_rx);
+        assert!(
+            matches!(terminal, PiMsg::AgentError(ref error) if error.contains("PI_INPUT_CONTENT"))
+        );
         assert_eq!(
             app.session
                 .try_lock()

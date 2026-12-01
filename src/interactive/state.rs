@@ -254,6 +254,9 @@ pub enum InputMode {
 pub enum PendingInput {
     Text(String),
     GeneratedText(String),
+    /// Persisted native retry input keeps its block representation and has
+    /// no freshly authored keyword-scan source, even for a single text block.
+    RetryBlocks(Vec<ContentBlock>),
     Content(Vec<ContentBlock>),
     ContentWithKeywordSource {
         content: Vec<ContentBlock>,

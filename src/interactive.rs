@@ -2509,6 +2509,15 @@ pub enum PiMsg {
         text: String,
         status: Option<String>,
     },
+    /// The classic UI owns resubmission, so it receives the exact retry
+    /// payload. The FTUI driver owns its payload and sends a display projection.
+    RetryContentCommitted {
+        session_id: String,
+        messages: Vec<ConversationMessage>,
+        usage: Usage,
+        content: UserContent,
+        status: Option<String>,
+    },
     /// Set the editor contents (used by /tree selection of user/custom messages).
     SetEditorText {
         owner_session_id: String,

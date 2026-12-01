@@ -9,10 +9,10 @@ use super::{
     AgentState, Cmd, ConversationMessage, EXTENSION_EVENT_TIMEOUT_MS, InteractiveAgent, PiApp,
     PiMsg, conversation_from_session,
 };
-use crate::checkpoint::RetryPlan;
+use crate::checkpoint::RetryContentPlan;
 use crate::extension_events::{SessionBeforeCompactOutcome, apply_session_before_compact_response};
 use crate::extensions::ExtensionEventName;
-use crate::model::{Message, Usage};
+use crate::model::{Message, Usage, UserContent};
 use crate::session::{CompactionEntry, Session, SessionEntry};
 
 async fn deliver_compaction_terminal_event(
@@ -179,7 +179,7 @@ enum RetryPersistenceOutcome {
 struct RetrySessionCommit {
     messages_for_ui: Vec<ConversationMessage>,
     usage: Usage,
-    plan: RetryPlan,
+    plan: RetryContentPlan,
     persistence: RetryPersistenceOutcome,
 }
 
@@ -201,11 +201,14 @@ async fn stage_and_commit_retry(
             "Session changed while retry was preparing; retry was not applied".to_string(),
         ));
     }
-    let plan = crate::checkpoint::plan_retry(&live)
+    let plan = crate::checkpoint::plan_retry_content(&live)
         .ok_or_else(|| crate::error::Error::session("No user turn to retry".to_string()))?;
+    if let UserContent::Blocks(blocks) = &plan.content {
+        crate::agent::AgentSession::validate_user_content_blocks(blocks)?;
+    }
     let mut candidate = live.clone();
     candidate.ensure_full_v2_hydration_before_save()?;
-    crate::checkpoint::apply_retry_plan(&mut candidate, &plan).map_err(|err| {
+    crate::checkpoint::apply_retry_content_plan(&mut candidate, &plan).map_err(|err| {
         crate::error::Error::session(format!("Retry plan could not be applied: {err}"))
     })?;
 
@@ -1158,7 +1161,7 @@ impl PiApp {
     /// `/retry` (bd-cv653.3.7, durable branching bd-r7icz): re-issue the last
     /// user turn as a SIBLING branch. Staging clones the Session, persists the
     /// rewound leaf, then swaps Session/Agent only after that save. The prompt
-    /// is emitted as one `RetryCommitted` event so slash-command reparse cannot
+    /// is emitted as one `RetryContentCommitted` event so slash-command reparse cannot
     /// steal the sibling parent.
     #[allow(clippy::too_many_lines)]
     pub(super) fn handle_slash_retry(&mut self) -> Option<Cmd> {
@@ -1177,7 +1180,7 @@ impl PiApp {
                 self.status_message = Some("Session busy; try again".to_string());
                 return None;
             };
-            if crate::checkpoint::plan_retry(&session_guard).is_none() {
+            if crate::checkpoint::plan_retry_content(&session_guard).is_none() {
                 self.status_message = Some("No user turn to retry".to_string());
                 return None;
             }
@@ -1262,11 +1265,11 @@ impl PiApp {
             let _ = crate::interactive::enqueue_pi_event(
                 &event_tx,
                 &cx,
-                PiMsg::RetryCommitted {
+                PiMsg::RetryContentCommitted {
                     session_id,
                     messages: commit.messages_for_ui,
                     usage: commit.usage,
-                    text: commit.plan.text,
+                    content: commit.plan.content,
                     status,
                 },
             )
@@ -2339,7 +2342,9 @@ mod tests {
             ))
             .expect("memory-only retry");
         assert_eq!(commit.plan.abandoned_entry_id, abandoned);
-        assert_eq!(commit.plan.text, "second question");
+        assert!(
+            matches!(&commit.plan.content, UserContent::Text(text) if text == "second question")
+        );
         assert_eq!(commit.persistence, RetryPersistenceOutcome::Disabled);
         assert_eq!(
             commit.plan.expected_parent_id.as_deref(),
@@ -2463,7 +2468,9 @@ mod tests {
                     &Cx::for_testing(),
                 ))
                 .unwrap();
-            assert_eq!(commit.plan.text, "second question");
+            assert!(
+                matches!(&commit.plan.content, UserContent::Text(text) if text == "second question")
+            );
             assert_eq!(session.try_lock().unwrap().leaf_id(), Some(parent.as_str()));
             assert_eq!(agent.plan_state().mode(), crate::plan::PlanMode::Off);
             assert_eq!(agent.system_prompt(), Some("Independent instructions"));
