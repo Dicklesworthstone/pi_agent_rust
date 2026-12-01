@@ -9,7 +9,7 @@
 //! Send future. The synchronous plan-state guard never crosses an await.
 
 use super::{PlanMode, PlanReview, PlanState, PlanStateInner};
-use crate::agent::AgentSession;
+use crate::agent::{AgentSession, ProviderAdmissionGate};
 use crate::agent_cx::AgentCx;
 use crate::error::{Error, Result};
 use crate::sdk::AgentSessionHandle;
@@ -372,7 +372,13 @@ pub(super) async fn change(
     }
     handle.invalidate_background_compaction();
     // The mode and checkpoint were appended together under the decision lock.
-    let persistence = persist(&mut session, owner, save_enabled).await;
+    let persistence = persist(
+        &mut session,
+        owner,
+        save_enabled,
+        &handle.provider_admission_gate(),
+    )
+    .await;
     Ok(PlanChange {
         mode,
         changed: true,
@@ -407,6 +413,7 @@ fn apply_change(
     // before the live transition; no error after it masquerades as a rollback.
     check_owner(owner, handle.save_enabled())?;
     let save_enabled = handle.save_enabled();
+    let admission = handle.provider_admission_gate();
     let agent = &mut handle.agent;
     let result = match action {
         Change::Approve(review) => {
@@ -448,7 +455,7 @@ fn apply_change(
             // tools. Bind the actual live helper and invalidate cached schemas
             // through the agent's normal registry publication path. Explicit
             // manual review must not inherit a foreign/auto-approving helper.
-            install_checkpointed_submit(agent, state, store, session, save_enabled);
+            install_checkpointed_submit(agent, state, store, session, save_enabled, admission);
             inner.session_pin = None;
             inner.mode = PlanMode::Planning;
             (PlanMode::Planning, changed.then_some("planning"))
@@ -475,7 +482,12 @@ fn apply_change(
     Ok(result)
 }
 
-async fn persist(session: &mut Session, owner: &AgentCx, enabled: bool) -> PlanPersistence {
+async fn persist(
+    session: &mut Session,
+    owner: &AgentCx,
+    enabled: bool,
+    admission: &ProviderAdmissionGate,
+) -> PlanPersistence {
     if !enabled {
         return PlanPersistence::MemoryOnly;
     }
@@ -484,7 +496,19 @@ async fn persist(session: &mut Session, owner: &AgentCx, enabled: bool) -> PlanP
             reason: error.to_string(),
         };
     }
-    match owner.with_current(session.save()).await {
+    // A blocking writer may outlive this future. Use the same interruption
+    // guard as native turns, even though an observed failure remains a live
+    // plan transition with an Unconfirmed result. No successful checkpoint
+    // clears a quarantine owned by an earlier interrupted operation.
+    match owner
+        .with_current(crate::agent::flush_turn_autosave(
+            session,
+            admission,
+            crate::session::AutosaveFlushTrigger::Manual,
+            None,
+        ))
+        .await
+    {
         Ok(()) => PlanPersistence::Saved,
         Err(error) => PlanPersistence::Unconfirmed {
             reason: error.to_string(),
@@ -757,7 +781,13 @@ pub(super) async fn checkpoint_plan(
         }
         drop(inner);
     }
-    Ok(persist(&mut session, owner, save_enabled).await)
+    Ok(persist(
+        &mut session,
+        owner,
+        save_enabled,
+        &handle.provider_admission_gate(),
+    )
+    .await)
 }
 
 pub(super) async fn restore_plan_checkpoint(
@@ -784,7 +814,13 @@ pub(super) async fn restore_plan_checkpoint(
     let mode =
         restore_checkpoint_in_memory(handle, &state, &store, &mut session, owner, checkpoint)?;
     handle.invalidate_background_compaction();
-    let persistence = persist(&mut session, owner, save_enabled).await;
+    let persistence = persist(
+        &mut session,
+        owner,
+        save_enabled,
+        &handle.provider_admission_gate(),
+    )
+    .await;
     Ok(PlanChange {
         mode,
         changed: true,
@@ -817,7 +853,15 @@ fn restore_checkpoint_in_memory(
         PlanMode::PendingApproval | PlanMode::Approved => PlanMode::PendingApproval,
         PlanMode::Off | PlanMode::Planning => checkpoint.mode,
     };
-    install_checkpointed_submit(&mut handle.agent, state, store, session, save_enabled);
+    let admission = handle.provider_admission_gate();
+    install_checkpointed_submit(
+        &mut handle.agent,
+        state,
+        store,
+        session,
+        save_enabled,
+        admission,
+    );
     inner.mode = mode;
     // Decoding allocated new text; persisted data cannot reconstruct a live
     // PlanReview capability even when resuming through the very same store.
@@ -834,6 +878,7 @@ fn install_checkpointed_submit(
     store: &Arc<Store>,
     session: &Session,
     save_enabled: bool,
+    admission: ProviderAdmissionGate,
 ) {
     let tool = CheckpointedSubmitPlan {
         native: super::SubmitPlanTool::new(state.clone(), false),
@@ -841,6 +886,7 @@ fn install_checkpointed_submit(
         store: Arc::downgrade(store),
         session_id: session.header.id.clone(),
         save_enabled,
+        admission,
     };
     agent.extend_tools(std::iter::once(Box::new(tool) as Box<dyn Tool>));
 }
@@ -853,6 +899,7 @@ struct CheckpointedSubmitPlan {
     store: Weak<Store>,
     session_id: String,
     save_enabled: bool,
+    admission: ProviderAdmissionGate,
 }
 
 #[async_trait::async_trait]
@@ -909,7 +956,7 @@ impl Tool for CheckpointedSubmitPlan {
         // first save await. Cancellation cannot remove its in-memory journal.
         let captured = record_submitted_checkpoint(&mut session, &store, &self.state);
         let persistence = match captured {
-            Ok(()) => persist(&mut session, &owner, self.save_enabled).await,
+            Ok(()) => persist(&mut session, &owner, self.save_enabled, &self.admission).await,
             Err(error) => PlanPersistence::Unconfirmed {
                 reason: error.to_string(),
             },
@@ -1025,6 +1072,7 @@ mod checkpoint_tests {
             store: Arc::downgrade(&store),
             session_id,
             save_enabled: handle.session().save_enabled(),
+            admission: handle.session().provider_admission_gate(),
         }
     }
 
@@ -1094,6 +1142,63 @@ mod checkpoint_tests {
             resumed.session().agent.system_prompt(),
             Some("fresh session instructions")
         );
+    }
+
+    #[test]
+    fn interrupted_submission_checkpoint_fences_its_live_session() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .blocking_threads(1, 1)
+            .build()
+            .unwrap();
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("interrupted-submission.jsonl");
+            let mut live = persistent(&path);
+            let owner = AgentCx::for_request();
+            let _ = live.enter_plan_mode(&owner).await.unwrap();
+            let tool = submission_tool(&live);
+            let store = live.session_store();
+            let admission = live.session().provider_admission_gate();
+            let before_disk = std::fs::read(&path).unwrap();
+            let disk_lock = crate::session::lock_session_persistence(&path).unwrap();
+            let mut submitting = Box::pin(tool.execute("submit", json!({"plan": TEXT}), None));
+            assert!(futures::poll!(submitting.as_mut()).is_pending());
+            assert!(store.try_lock().is_err());
+            drop(submitting);
+            let review = live.pending_plan_review().unwrap().unwrap();
+            assert_eq!(review.text(), TEXT);
+            assert_eq!(
+                live.session().agent.plan_state().mode(),
+                PlanMode::PendingApproval
+            );
+            assert!(
+                admission
+                    .ensure_allowed()
+                    .is_err_and(|error| error.is_session_persistence())
+            );
+            {
+                let stored = store.try_lock().expect("drop releases the store");
+                let checkpoint = latest_plan_checkpoint(&stored).unwrap().unwrap();
+                assert_eq!(checkpoint.mode, PlanMode::PendingApproval);
+                assert_eq!(checkpoint.plan.as_deref(), Some(TEXT));
+                assert!(stored.autosave_metrics().pending_mutations > 0);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before_disk);
+            assert!(
+                live.prompt("must not dispatch after interrupted submission", |_| {})
+                    .await
+                    .is_err_and(|error| error.is_session_persistence())
+            );
+            drop(disk_lock);
+            asupersync::runtime::spawn_blocking(|| {}).await;
+            assert_eq!(
+                live.checkpoint_plan(&owner).await.unwrap(),
+                PlanPersistence::Saved
+            );
+            assert!(review.same_submission(&live.pending_plan_review().unwrap().unwrap()));
+            assert!(admission.ensure_allowed().is_err());
+        }));
     }
 
     #[test]

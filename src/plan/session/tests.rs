@@ -878,6 +878,7 @@ fn a_failed_save_is_a_committed_live_change_not_an_error_or_rollback() {
     assert!(run(handle.approve_plan_review(&owner, &review)).is_err());
     assert_eq!(modes(&handle), ["planning", "approved"]);
     assert_eq!(std::fs::read(&blocker).unwrap(), b"sentinel");
+    assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
 }
 
 #[test]
@@ -892,6 +893,7 @@ fn successful_save_contains_the_existing_transition_journal_shape() {
     let (mut handle, _) = fixture(stored, true);
     let change = run(handle.enter_plan_mode(&AgentCx::for_request())).unwrap();
     assert_eq!(change.persistence, PlanPersistence::Saved);
+    assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
     let lines = std::fs::read_to_string(&path).unwrap();
     let rows: Vec<Value> = lines
         .lines()
@@ -918,6 +920,141 @@ fn cancelled_controls_and_unpolled_controls_leave_no_transition() {
         PlanMode::PendingApproval
     );
     assert_eq!(modes(&handle), ["planning"]);
+    assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
+}
+
+#[test]
+fn interrupted_plan_saves_keep_live_decisions_and_fence_provider_reentry() {
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        Enter,
+        Approve,
+        Reject,
+        Exit,
+        Checkpoint,
+        Restore,
+    }
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .blocking_threads(1, 1)
+        .build()
+        .unwrap();
+    runtime.block_on(Box::pin(async {
+        for (action, expected_mode) in [
+            (Action::Enter, PlanMode::Planning),
+            (Action::Approve, PlanMode::Approved),
+            (Action::Reject, PlanMode::Planning),
+            (Action::Exit, PlanMode::Off),
+            (Action::Checkpoint, PlanMode::PendingApproval),
+            (Action::Restore, PlanMode::PendingApproval),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("interrupted-plan.jsonl");
+            let mut stored = Session::in_memory();
+            stored.path = Some(path.clone());
+            let (mut handle, _) = fixture(stored, true);
+            let owner = AgentCx::for_request();
+            let state = handle.session().agent.plan_state();
+            handle.session_mut().persist_session().await.unwrap();
+            let review = if matches!(action, Action::Enter) {
+                None
+            } else {
+                assert_eq!(
+                    handle.enter_plan_mode(&owner).await.unwrap().persistence,
+                    PlanPersistence::Saved
+                );
+                assert!(state.submit_plan(PLAN.to_string()));
+                assert_eq!(
+                    handle.checkpoint_plan(&owner).await.unwrap(),
+                    PlanPersistence::Saved
+                );
+                handle.pending_plan_review().unwrap()
+            };
+            if matches!(action, Action::Exit) {
+                let _ = handle
+                    .approve_plan_review(&owner, review.as_ref().unwrap())
+                    .await
+                    .unwrap();
+            } else if matches!(action, Action::Restore) {
+                state.reset_for_session(PlanMode::Planning);
+            }
+            let store = handle.session_store();
+            let admission = handle.session().provider_admission_gate();
+            assert!(admission.ensure_allowed().is_ok());
+            store
+                .try_lock()
+                .unwrap()
+                .append_session_info(Some("retained during plan save".to_string()));
+            let before_disk = std::fs::read(&path).unwrap();
+            // The real blocking writer cannot finish while this lock is held.
+            // Polling then dropping exercises cancellation after live mutation.
+            let disk_lock = crate::session::lock_session_persistence(&path).unwrap();
+            let mut saving = Box::pin(async {
+                match action {
+                    Action::Enter => handle.enter_plan_mode(&owner).await.map(|c| c.persistence),
+                    Action::Approve => handle
+                        .approve_plan_review(&owner, review.as_ref().unwrap())
+                        .await
+                        .map(|c| c.persistence),
+                    Action::Reject => handle
+                        .reject_plan_review(&owner, review.as_ref().unwrap())
+                        .await
+                        .map(|c| c.persistence),
+                    Action::Exit => handle.exit_plan_mode(&owner).await.map(|c| c.persistence),
+                    Action::Checkpoint => handle.checkpoint_plan(&owner).await,
+                    Action::Restore => handle
+                        .restore_plan_checkpoint(&owner)
+                        .await
+                        .map(|c| c.persistence),
+                }
+            });
+            assert!(futures::poll!(saving.as_mut()).is_pending(), "{action:?}");
+            assert!(store.try_lock().is_err(), "{action:?}: save owns the store");
+            drop(saving);
+            assert!(
+                admission
+                    .ensure_allowed()
+                    .is_err_and(|error| error.is_session_persistence()),
+                "{action:?}: an unobserved write must fence provider admission"
+            );
+            assert_eq!(state.mode(), expected_mode, "{action:?}");
+            let prompt = handle.session().agent.system_prompt().unwrap();
+            if matches!(action, Action::Approve) {
+                assert!(prompt.contains(PLAN));
+            } else {
+                assert_eq!(prompt, "original instructions");
+            }
+            {
+                let stored = store.try_lock().expect("drop releases the store");
+                assert_eq!(
+                    stored.get_name().as_deref(),
+                    Some("retained during plan save")
+                );
+                assert!(stored.autosave_metrics().pending_mutations > 0);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before_disk);
+            assert!(
+                handle
+                    .prompt("must not dispatch after an interrupted plan save", |_| {})
+                    .await
+                    .is_err_and(|error| error.is_session_persistence()),
+                "{action:?}"
+            );
+            drop(disk_lock);
+            // Drain the single worker before retiring its temporary store.
+            asupersync::runtime::spawn_blocking(|| {}).await;
+            assert!(admission.ensure_allowed().is_err());
+            assert_eq!(
+                handle.checkpoint_plan(&owner).await.unwrap(),
+                PlanPersistence::Saved
+            );
+            assert!(
+                admission.ensure_allowed().is_err(),
+                "{action:?}: a later checkpoint must not clear another operation's fence"
+            );
+        }
+    }));
 }
 
 #[test]
@@ -944,16 +1081,18 @@ fn persistent_transition_cannot_borrow_the_polling_callers_authority() {
 fn cancellation_before_save_reports_unconfirmed_not_saved() {
     let owner = AgentCx::for_request();
     let mut session = Session::in_memory();
+    let admission = ProviderAdmissionGate::default();
     session.append_custom_entry("plan_mode".to_string(), Some(json!({"mode":"approved"})));
     owner.cancel_with(
         asupersync::types::CancelKind::User,
         Some("after live transition"),
     );
     assert!(matches!(
-        run(persist(&mut session, &owner, true)),
+        run(persist(&mut session, &owner, true, &admission)),
         PlanPersistence::Unconfirmed { .. }
     ));
     assert_eq!(session.entries.len(), 1);
+    assert!(admission.ensure_allowed().is_ok());
 }
 
 #[test]
