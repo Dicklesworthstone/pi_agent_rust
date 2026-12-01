@@ -959,7 +959,9 @@ mod tests {
             ))],
             provider: "test-provider".into(),
             stop_reason: StopReason::Error,
-            error_message: Some("503 service unavailable PRIVATE-CREDENTIAL PRIVATE-PROMPT".into()),
+            error_message: Some(
+                "HTTP 503 service unavailable PRIVATE-CREDENTIAL PRIVATE-PROMPT".into(),
+            ),
             ..AssistantMessage::default()
         });
         handler(AgentEvent::MessageStart {

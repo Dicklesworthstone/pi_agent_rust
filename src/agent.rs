@@ -20283,6 +20283,7 @@ mod abort_tests {
             let mut stored = Session::create_with_dir(Some(directory.path().to_path_buf()));
             stored.header.provider = Some("test-provider".to_string());
             stored.header.model_id = Some("test-model".to_string());
+            stored.header.thinking_level = Some("off".to_string());
             stored.append_message(SessionMessage::User {
                 content: UserContent::Text("old request".to_string()),
                 timestamp: Some(0),

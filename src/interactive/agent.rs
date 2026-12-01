@@ -11190,6 +11190,11 @@ mod stream_delta_batcher_tests {
                         vec![vision],
                     ));
                 let mut session = app.session.try_lock().unwrap();
+                session.set_model_header(
+                    Some(app.model_entry.model.provider.clone()),
+                    Some(app.model_entry.model.id.clone()),
+                    Some(crate::model::ThinkingLevel::Off.to_string()),
+                );
                 let parent = session.append_message(session_user("older prompt"));
                 let abandoned = session.append_message(crate::session::SessionMessage::User {
                     content: UserContent::Blocks(blocks.clone()),
