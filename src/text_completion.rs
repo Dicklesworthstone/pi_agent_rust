@@ -20,7 +20,7 @@ const MAX_STREAM_EVENTS: usize = 65_536;
 /// A ready stream must return control to its deadline/owner, not consume the
 /// entire event budget in one poll. This is a scheduling bound, independent
 /// of the request-wide event and output bounds.
-pub(crate) const READY_EVENT_BATCH: usize = 64;
+pub const READY_EVENT_BATCH: usize = 64;
 /// Bound the raw input before cloning or applying the detector. A projection
 /// that cannot inspect a field must omit it, never send an unscreened prefix.
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
@@ -367,7 +367,7 @@ fn text_preview_bytes(message: &crate::model::AssistantMessage, max_bytes: usize
 
 /// Yield exactly once after real progress. An idle provider is never
 /// self-woken: its next() future continues to own readiness notification.
-pub(crate) async fn yield_ready_batch() {
+pub async fn yield_ready_batch() {
     let mut yielded = false;
     std::future::poll_fn(|cx| {
         if yielded {
