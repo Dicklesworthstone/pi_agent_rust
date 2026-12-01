@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rquickjs::prelude::Func;
+use rquickjs::prelude::{Func, Opt};
 use rquickjs::{Ctx, Exception};
 use serde_json::{Value, json};
 
@@ -25,6 +25,7 @@ const MAX_INPUT_BYTES: usize = 256 * 1024;
 const INPUT_QUEUE_CAP: usize = 16;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT_FRAMES: usize = 2048;
+const MAX_CONTROL_FRAMES: usize = INPUT_QUEUE_CAP * 2;
 const MAX_POLL_FRAMES: usize = 64;
 const MAX_ENV_BYTES: usize = 128 * 1024;
 const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
@@ -80,19 +81,145 @@ impl Drop for SessionSlot {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutputStream {
+    const fn index(self) -> usize {
+        match self {
+            Self::Stdout => 0,
+            Self::Stderr => 1,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+#[derive(Default)]
+struct PipeOutput {
+    chunks: VecDeque<Vec<u8>>,
+    offset: usize,
+    bytes: usize,
+    finished: bool,
+    eof: bool,
+    discarded: bool,
+    waiting_since: Option<Instant>,
+    waited: Duration,
+}
+
+impl PipeOutput {
+    fn waited_at(&self, now: Instant) -> Duration {
+        self.waited
+            + self
+                .waiting_since
+                .map_or(Duration::ZERO, |started| now.saturating_duration_since(started))
+    }
+
+    fn end_wait(&mut self) {
+        if let Some(started) = self.waiting_since.take() {
+            self.waited += started.elapsed();
+        }
+    }
+
+    fn discard(&mut self) {
+        self.discarded = true;
+        self.chunks.clear();
+        self.offset = 0;
+        self.bytes = 0;
+    }
+
+    fn take_frame(&mut self, stream: OutputStream, allowance: &mut usize) -> Option<Value> {
+        if *allowance == 0 {
+            return None;
+        }
+        let chunk = self.chunks.front()?;
+        let count = (chunk.len() - self.offset).min(*allowance);
+        let data = BASE64.encode(&chunk[self.offset..self.offset + count]);
+        self.offset += count;
+        self.bytes -= count;
+        *allowance -= count;
+        if self.offset == chunk.len() {
+            self.chunks.pop_front();
+            self.offset = 0;
+        }
+        Some(json!({"stream": stream.name(), "data": data}))
+    }
+}
+
 #[derive(Default)]
 struct Output {
-    frames: VecDeque<(Value, usize)>,
-    bytes: usize,
+    pipes: [PipeOutput; 2],
+    controls: VecDeque<Value>,
+    exit: Option<Value>,
     terminal: Option<Value>,
+    truncated: bool,
+}
+
+struct PollOptions {
+    allowance: [usize; 2],
+    discard: [bool; 2],
+}
+
+impl Default for PollOptions {
+    fn default() -> Self {
+        Self {
+            allowance: [usize::MAX; 2],
+            discard: [false; 2],
+        }
+    }
+}
+
+impl PollOptions {
+    fn parse(encoded: &str) -> Result<Self, String> {
+        if encoded.len() > 1024 {
+            return Err("Persistent process poll options exceed their size limit".to_string());
+        }
+        let value: Value = serde_json::from_str(encoded)
+            .map_err(|error| format!("Invalid persistent process poll options: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or("Persistent process poll options must be an object")?;
+        let mut options = Self {
+            allowance: [0; 2],
+            discard: [false; 2],
+        };
+        for (index, name) in ["stdout", "stderr"].into_iter().enumerate() {
+            if let Some(value) = object.get(name) {
+                let count = value
+                    .as_u64()
+                    .ok_or("Persistent process output allowances must be nonnegative integers")?;
+                options.allowance[index] = usize::try_from(count)
+                    .unwrap_or(usize::MAX)
+                    .min(MAX_OUTPUT_BYTES);
+            }
+        }
+        for (index, name) in ["discardStdout", "discardStderr"].into_iter().enumerate() {
+            if let Some(value) = object.get(name) {
+                options.discard[index] = value
+                    .as_bool()
+                    .ok_or("Persistent process discard options must be booleans")?;
+            }
+        }
+        Ok(options)
+    }
 }
 
 struct SessionState {
     alive: Arc<AtomicBool>,
     stopping: AtomicBool,
+    root_exited: AtomicBool,
     signal: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
     output: Mutex<Output>,
+    capacity: Condvar,
 }
 
 impl SessionState {
@@ -100,9 +227,11 @@ impl SessionState {
         Self {
             alive: Arc::new(AtomicBool::new(true)),
             stopping: AtomicBool::new(false),
+            root_exited: AtomicBool::new(false),
             signal: Mutex::new(None),
             error: Mutex::new(None),
             output: Mutex::new(Output::default()),
+            capacity: Condvar::new(),
         }
     }
 
@@ -112,25 +241,66 @@ impl SessionState {
             *error = Some(message.into());
         }
         self.stopping.store(true, Ordering::Release);
+        self.capacity.notify_all();
     }
 
-    fn emit(&self, frame: Value, bytes: usize) -> bool {
-        let accepted = {
-            let mut output = lock(&self.output);
-            if output.frames.len() >= MAX_OUTPUT_FRAMES
-                || output.bytes.saturating_add(bytes) > MAX_OUTPUT_BYTES
-            {
-                false
-            } else {
-                output.bytes += bytes;
-                output.frames.push_back((frame, bytes));
-                true
+    fn emit_data(&self, stream: OutputStream, bytes: &[u8]) -> bool {
+        let mut output = lock(&self.output);
+        loop {
+            let pipe = &mut output.pipes[stream.index()];
+            if pipe.discarded {
+                pipe.end_wait();
+                return true;
             }
-        };
-        if !accepted {
-            self.fail("Persistent process output exceeded the bounded receive queue");
+            if self.stopping.load(Ordering::Acquire) || !self.alive.load(Ordering::Acquire) {
+                pipe.end_wait();
+                output.truncated |= !bytes.is_empty();
+                return false;
+            }
+            if pipe.chunks.len() < MAX_OUTPUT_FRAMES
+                && pipe.bytes.saturating_add(bytes.len()) <= MAX_OUTPUT_BYTES
+            {
+                pipe.end_wait();
+                pipe.bytes += bytes.len();
+                pipe.chunks.push_back(bytes.to_vec());
+                return true;
+            }
+            // One reader owns each pipe. Keep the whole capacity-wait interval
+            // visible to the monitor, including spurious/timed wakeups.
+            pipe.waiting_since.get_or_insert_with(Instant::now);
+            output = self
+                .capacity
+                .wait_timeout(output, WORKER_POLL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
-        accepted
+    }
+
+    fn emit_control(&self, frame: Value) -> bool {
+        let mut output = lock(&self.output);
+        loop {
+            if output.controls.len() < MAX_CONTROL_FRAMES {
+                output.controls.push_back(frame);
+                return true;
+            }
+            if self.stopping.load(Ordering::Acquire) || !self.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            output = self
+                .capacity
+                .wait_timeout(output, WORKER_POLL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn finish_stream(&self, stream: OutputStream, eof: bool) {
+        let mut output = lock(&self.output);
+        let pipe = &mut output.pipes[stream.index()];
+        pipe.end_wait();
+        pipe.finished = true;
+        pipe.eof = eof;
+        self.capacity.notify_all();
     }
 }
 
@@ -149,6 +319,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.state.stopping.store(true, Ordering::Release);
         self.state.alive.store(false, Ordering::Release);
+        self.state.capacity.notify_all();
     }
 }
 
@@ -220,9 +391,19 @@ impl ProcessSessions {
             "__pi_process_session_poll_native",
             Func::from({
                 let sessions = self.clone();
-                move |ctx: Ctx<'_>, handle: String| -> rquickjs::Result<String> {
-                    sessions
-                        .poll(super::current_extension_id(&ctx).as_deref(), &handle)
+                move |ctx: Ctx<'_>,
+                      handle: String,
+                      options: Opt<String>|
+                      -> rquickjs::Result<String> {
+                    let owner = super::current_extension_id(&ctx);
+                    let result = if let Some(encoded) = options.0 {
+                        PollOptions::parse(&encoded).and_then(|options| {
+                            sessions.poll_with_options(owner.as_deref(), &handle, options)
+                        })
+                    } else {
+                        sessions.poll(owner.as_deref(), &handle)
+                    };
+                    result
                         .map(|value| value.to_string())
                         .map_err(|message| Exception::throw_message(&ctx, &message))
                 }
@@ -374,6 +555,7 @@ impl ProcessSessions {
             active: Arc::clone(&self.0.active_sessions),
             _completion: completion,
         });
+        let state = Arc::new(SessionState::new());
         let mut builder = crate::tools::command_with_default_sigpipe_in_dir(
             executable
                 .to_str()
@@ -389,30 +571,45 @@ impl ProcessSessions {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        let pipes = crate::mcp::transport::cancellable_stdio::prepare_command(
+            &mut builder,
+            &state.alive,
+        )
+        .map_err(|error| format!("Persistent process pipe setup: {error}"))?;
         crate::tools::isolate_command_process_group(&mut builder);
         let child = crate::tools::spawn_command_with_job_discipline(&mut builder)
             .map_err(|error| format!("Persistent process spawn: {error}"))?;
+        // In particular, Windows Command retains child-side pipe handles.
+        // Its copies must not prevent EOF after the real child exits.
+        drop(builder);
         let pid = child.id();
-        let mut process = OwnedProcess {
+        let process = OwnedProcess {
             child: crate::tools::ProcessGuard::new(
                 child,
                 crate::tools::ProcessCleanupMode::ProcessGroupTree,
             ),
             _slot: Arc::clone(&slot),
         };
-        let stdin = process
-            .child
-            .take_stdin()
-            .ok_or("Persistent process has no stdin")?;
-        let stdout = process
-            .child
-            .take_stdout()
-            .ok_or("Persistent process has no stdout")?;
-        let stderr = process
-            .child
-            .take_stderr()
-            .ok_or("Persistent process has no stderr")?;
-        let state = Arc::new(SessionState::new());
+        #[cfg(not(windows))]
+        let mut process = process;
+        #[cfg(not(windows))]
+        let (stdin, stdout, stderr) = (
+            process
+                .child
+                .take_stdin()
+                .ok_or("Persistent process has no stdin")?,
+            process
+                .child
+                .take_stdout()
+                .ok_or("Persistent process has no stdout")?,
+            process
+                .child
+                .take_stderr()
+                .ok_or("Persistent process has no stderr")?,
+        );
+        #[cfg(windows)]
+        let (stdin, stdout, stderr) = (pipes.stdin, pipes.stdout, pipes.stderr);
         let (input, receiver) = sync_channel(INPUT_QUEUE_CAP);
         let session = Session {
             owner: owner.map(ToString::to_string),
@@ -433,14 +630,14 @@ impl ProcessSessions {
         let stdout_worker = start_reader(
             stdout,
             Arc::clone(&state),
-            "stdout",
+            OutputStream::Stdout,
             stdio[1] == "pipe",
             Arc::clone(&slot),
         )?;
         let stderr_worker = start_reader(
             stderr,
             Arc::clone(&state),
-            "stderr",
+            OutputStream::Stderr,
             stdio[2] == "pipe",
             Arc::clone(&slot),
         )?;
@@ -575,7 +772,10 @@ impl ProcessSessions {
 
     fn enqueue(&self, owner: Option<&str>, handle: &str, input: Input) -> Result<bool, String> {
         self.with_session(owner, handle, |session| {
-            if !session.state.alive.load(Ordering::Acquire) {
+            if !session.state.alive.load(Ordering::Acquire)
+                || session.state.stopping.load(Ordering::Acquire)
+                || session.state.root_exited.load(Ordering::Acquire)
+            {
                 return Err("EPIPE: persistent process stdin is closed".to_string());
             }
             match session.input.try_send(input) {
@@ -589,22 +789,69 @@ impl ProcessSessions {
     }
 
     fn poll(&self, owner: Option<&str>, handle: &str) -> Result<Value, String> {
+        self.poll_with_options(owner, handle, PollOptions::default())
+    }
+
+    fn poll_with_options(
+        &self,
+        owner: Option<&str>,
+        handle: &str,
+        mut options: PollOptions,
+    ) -> Result<Value, String> {
         let result = self.with_session(owner, handle, |session| {
             let mut output = lock(&session.state.output);
+            for (pipe, discard) in output.pipes.iter_mut().zip(options.discard) {
+                if discard {
+                    pipe.discard();
+                }
+            }
+            // Failure/cancellation must settle even when neither output has
+            // demand. The monitor has already joined all workers at terminal.
+            let interrupted = output.terminal.is_some()
+                && session.state.stopping.load(Ordering::Acquire);
+            if interrupted {
+                for pipe in &mut output.pipes {
+                    pipe.discard();
+                }
+            }
             let mut frames = Vec::new();
             for _ in 0..MAX_POLL_FRAMES {
-                let Some((frame, bytes)) = output.frames.pop_front() else {
+                let Some(frame) = output.controls.pop_front() else {
                     break;
                 };
-                output.bytes = output.bytes.saturating_sub(bytes);
                 frames.push(frame);
             }
-            let terminal = if output.frames.is_empty() {
+            loop {
+                let previous = frames.len();
+                for stream in [OutputStream::Stdout, OutputStream::Stderr] {
+                    if frames.len() == MAX_POLL_FRAMES {
+                        break;
+                    }
+                    if let Some(frame) = output.pipes[stream.index()]
+                        .take_frame(stream, &mut options.allowance[stream.index()])
+                    {
+                        frames.push(frame);
+                    }
+                }
+                if frames.len() == previous || frames.len() == MAX_POLL_FRAMES {
+                    break;
+                }
+            }
+            let terminal = if interrupted
+                || (output.controls.is_empty() && output.pipes.iter().all(|pipe| pipe.bytes == 0))
+            {
                 output.terminal.take()
             } else {
                 None
             };
-            Ok(json!({"frames": frames, "terminal": terminal}))
+            let exit = output.exit.take();
+            let clean_output = !session.state.stopping.load(Ordering::Acquire);
+            let eof = json!({
+                "stdout": clean_output && output.pipes[0].eof && output.pipes[0].bytes == 0,
+                "stderr": clean_output && output.pipes[1].eof && output.pipes[1].bytes == 0,
+            });
+            session.state.capacity.notify_all();
+            Ok(json!({"frames": frames, "terminal": terminal, "exit": exit, "eof": eof}))
         })?;
         if !result["terminal"].is_null() {
             lock(&self.0.sessions).remove(handle);
@@ -617,11 +864,17 @@ impl ProcessSessions {
             return Err("Persistent processes support SIGTERM and SIGKILL".to_string());
         }
         self.with_session(owner, handle, |session| {
-            if !session.state.alive.load(Ordering::Acquire) {
+            // Serialize this check with publishing exit, so a reaped root
+            // cannot be turned into a cancelled output-drain operation.
+            let _output = lock(&session.state.output);
+            if !session.state.alive.load(Ordering::Acquire)
+                || session.state.root_exited.load(Ordering::Acquire)
+            {
                 return Ok(false);
             }
             *lock(&session.state.signal) = Some(signal.to_string());
             session.state.stopping.store(true, Ordering::Release);
+            session.state.capacity.notify_all();
             Ok(true)
         })
     }
@@ -779,59 +1032,112 @@ fn resolve_executable(
 fn start_reader(
     mut reader: impl Read + Send + 'static,
     state: Arc<SessionState>,
-    stream: &'static str,
+    stream: OutputStream,
     visible: bool,
     slot: Arc<SessionSlot>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
+    let name = stream.name();
+    if !visible {
+        lock(&state.output).pipes[stream.index()].discard();
+    }
     std::thread::Builder::new()
-        .name(format!("pi-ext-{stream}"))
+        .name(format!("pi-ext-{name}"))
         .spawn(move || {
             let _slot = slot;
             let mut buffer = [0u8; 8192];
+            let mut eof = false;
             loop {
                 match reader.read(&mut buffer) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
                     Ok(count) => {
-                        if visible
-                            && !state.emit(
-                                json!({"stream": stream, "data": BASE64.encode(&buffer[..count])}),
-                                count,
-                            )
-                        {
+                        if !state.emit_data(stream, &buffer[..count]) {
                             break;
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         if state.alive.load(Ordering::Acquire) {
-                            state.fail(format!("Persistent process {stream}: {error}"));
+                            state.fail(format!("Persistent process {name}: {error}"));
                         }
                         break;
                     }
                 }
             }
+            state.finish_stream(stream, eof);
         })
-        .map_err(|error| format!("Persistent process {stream} worker: {error}"))
+        .map_err(|error| format!("Persistent process {name} worker: {error}"))
 }
 
 fn write_input(mut stdin: impl Write, receiver: Receiver<Input>, state: &SessionState) {
-    while state.alive.load(Ordering::Acquire) {
+    while state.alive.load(Ordering::Acquire) && !state.root_exited.load(Ordering::Acquire) {
         match receiver.recv_timeout(WORKER_POLL) {
             Ok(Input::Write { id, data }) => {
                 let error = stdin.write_all(&data).and_then(|()| stdin.flush()).err();
                 let message = error.as_ref().map(ToString::to_string);
-                if !state.emit(json!({"writeId": id, "error": message}), 128) || error.is_some() {
+                if !state.emit_control(json!({"writeId": id, "error": message})) || error.is_some()
+                {
                     break;
                 }
             }
             Ok(Input::End { id }) => {
                 drop(stdin);
-                state.emit(json!({"writeId": id, "end": true}), 128);
+                state.emit_control(json!({"writeId": id, "end": true}));
                 return;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+fn drain_readers(
+    state: &SessionState,
+    started: Instant,
+    lifetime: Duration,
+    workers: &[std::thread::JoinHandle<()>; 3],
+) {
+    let (drain_started, initial_waited) = {
+        let output = lock(&state.output);
+        let now = Instant::now();
+        (
+            now,
+            output.pipes.each_ref().map(|pipe| pipe.waited_at(now)),
+        )
+    };
+    while !(workers[0].is_finished() && workers[1].is_finished()) {
+        if state.stopping.load(Ordering::Acquire) || !state.alive.load(Ordering::Acquire) {
+            break;
+        }
+        if started.elapsed() >= lifetime {
+            state.fail("Persistent process lifetime exceeded while draining output");
+            break;
+        }
+        let expired = {
+            let output = lock(&state.output);
+            let now = Instant::now();
+            [OutputStream::Stdout, OutputStream::Stderr]
+                .into_iter()
+                .find(|stream| {
+                    let index = stream.index();
+                    let pipe = &output.pipes[index];
+                    let paused = pipe.waited_at(now).saturating_sub(initial_waited[index]);
+                    !pipe.finished
+                        && !workers[index].is_finished()
+                        && now.duration_since(drain_started).saturating_sub(paused)
+                            >= TERMINATE_GRACE
+                })
+        };
+        if let Some(stream) = expired {
+            state.fail(format!(
+                "Persistent process {} did not reach EOF after root exit; output was interrupted",
+                stream.name()
+            ));
+            break;
+        }
+        std::thread::sleep(WORKER_POLL);
     }
 }
 
@@ -869,28 +1175,6 @@ fn monitor(
         }
         std::thread::sleep(WORKER_POLL);
     };
-    // Preserve buffered stdout/stderr on ordinary exit; cancellation of all
-    // endpoints is bounded even when a descendant retained a pipe descriptor.
-    let drain_started = Instant::now();
-    while !(workers[0].is_finished() && workers[1].is_finished())
-        && drain_started.elapsed() < TERMINATE_GRACE
-    {
-        std::thread::sleep(WORKER_POLL);
-    }
-    state.alive.store(false, Ordering::Release);
-    if status.is_err() {
-        let _ = child.kill();
-    } else {
-        // A normally exiting root can leave descendants in its owned group.
-        // Retire that group before releasing I/O or admission accounting;
-        // terminate_and_wait handles a reaped root without walking its PID.
-        let _ = child.terminate_and_wait();
-    }
-    for worker in workers {
-        // Unix endpoints use the shared cancellation-aware pipe wrapper;
-        // Windows endpoints close when the ProcessGuard-owned Job is reaped.
-        let _ = worker.join();
-    }
     let requested_signal = lock(&state.signal).clone();
     let (code, signal) = match status {
         Ok(status) => {
@@ -913,6 +1197,42 @@ fn monitor(
             (None, requested_signal)
         }
     };
+    {
+        let mut output = lock(&state.output);
+        if signal.is_some() {
+            state.stopping.store(true, Ordering::Release);
+        }
+        state.root_exited.store(true, Ordering::Release);
+        output.exit = Some(json!({"code": code, "signal": signal}));
+    }
+    state.capacity.notify_all();
+    // A normally exiting root can leave descendants in its owned group.
+    // Retire that group now, without discarding already-buffered output;
+    // the guard handles a reaped root without walking its PID.
+    let _ = child.terminate_and_wait();
+    // Natural nonzero exits drain just like zero exits. Only actual capacity
+    // waits extend each reader's grace; escaped writers cannot keep it alive
+    // indefinitely by making progress on an otherwise unblocked pipe.
+    drain_readers(state, started, lifetime, &workers);
+    state.alive.store(false, Ordering::Release);
+    state.capacity.notify_all();
+    for worker in workers {
+        // Both Unix and Windows use cancellation-aware native pipe endpoints.
+        if worker.join().is_err() {
+            state.fail("Persistent process I/O worker failed");
+        }
+    }
+    let interrupted_output = {
+        let output = lock(&state.output);
+        output.truncated
+            || output
+                .pipes
+                .iter()
+                .any(|pipe| !pipe.discarded && (pipe.bytes != 0 || !pipe.eof))
+    };
+    if state.stopping.load(Ordering::Acquire) && interrupted_output {
+        state.fail("Persistent process output was interrupted before it could be drained");
+    }
     let error = lock(&state.error).clone();
     lock(&state.output).terminal = Some(json!({"code": code, "signal": signal, "error": error}));
 }
@@ -998,6 +1318,213 @@ mod tests {
         );
         sessions.close_all();
         assert!(sessions.poll(Some("owner"), "handle").is_err());
+    }
+
+    fn queued_session() -> (ProcessSessions, Arc<SessionState>) {
+        let sessions =
+            ProcessSessions::new(".".into(), HashMap::new(), false, Some(Arc::from("owner")));
+        let state = Arc::new(SessionState::new());
+        let (sender, _receiver) = sync_channel(1);
+        lock(&sessions.0.sessions).insert(
+            "handle".into(),
+            Session {
+                owner: Some("owner".into()),
+                input: sender,
+                state: Arc::clone(&state),
+            },
+        );
+        (sessions, state)
+    }
+
+    fn wait_for_capacity_wait(state: &SessionState, deadline: Instant) {
+        while lock(&state.output).pipes[0].waiting_since.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "stdout never reached backpressure"
+            );
+            assert!(
+                lock(&state.error).is_none(),
+                "queue pressure must not fail the child"
+            );
+            std::thread::sleep(WORKER_POLL);
+        }
+    }
+
+    fn output_bytes(batch: &Value, stream: &str) -> Vec<u8> {
+        batch["frames"]
+            .as_array()
+            .expect("frames")
+            .iter()
+            .filter(|frame| frame["stream"].as_str() == Some(stream))
+            .flat_map(|frame| {
+                BASE64
+                    .decode(frame["data"].as_str().expect("encoded output"))
+                    .expect("base64 output")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paused_output_preserves_bytes_without_blocking_other_output_or_acknowledgements() {
+        let (sessions, state) = queued_session();
+        let mut bytes = vec![0xa5; MAX_OUTPUT_BYTES];
+        bytes[..8].copy_from_slice(&[0, 255, 0xe2, 0x82, 0xac, 13, 10, 0]);
+        assert!(state.emit_data(OutputStream::Stdout, &bytes));
+        let worker_state = Arc::clone(&state);
+        let (finished, receive) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let accepted = worker_state.emit_data(OutputStream::Stdout, b"taildata");
+            finished.send(accepted).expect("reader result");
+        });
+        wait_for_capacity_wait(&state, Instant::now() + Duration::from_secs(5));
+        assert!(state.emit_data(OutputStream::Stderr, b"diagnostic"));
+        assert!(state.emit_control(json!({"writeId": 7, "error": null})));
+        let batch = sessions
+            .poll_with_options(
+                Some("owner"),
+                "handle",
+                PollOptions::parse(r#"{"stdout":0,"stderr":64}"#).unwrap(),
+            )
+            .unwrap();
+        assert!(output_bytes(&batch, "stdout").is_empty());
+        assert_eq!(output_bytes(&batch, "stderr"), b"diagnostic");
+        assert_eq!(batch["frames"][0]["writeId"], 7);
+        assert_eq!(batch["eof"]["stdout"], false);
+        assert!(receive.try_recv().is_err());
+
+        let mut prefix = Vec::new();
+        for count in [3, 5] {
+            let batch = sessions
+                .poll_with_options(
+                    Some("owner"),
+                    "handle",
+                    PollOptions {
+                        allowance: [count, 0],
+                        discard: [false; 2],
+                    },
+                )
+                .unwrap();
+            let chunk = output_bytes(&batch, "stdout");
+            assert_eq!(chunk.len(), count);
+            prefix.extend(chunk);
+        }
+        assert_eq!(prefix, bytes[..8]);
+        assert!(receive.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+        assert_eq!(lock(&state.output).pipes[0].bytes, MAX_OUTPUT_BYTES);
+        state.finish_stream(OutputStream::Stdout, true);
+        let paused = sessions
+            .poll_with_options(
+                Some("owner"),
+                "handle",
+                PollOptions::parse("{}").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(paused["eof"]["stdout"], false, "queued bytes precede EOF");
+        let discarded = sessions
+            .poll_with_options(
+                Some("owner"),
+                "handle",
+                PollOptions::parse(r#"{"discardStdout":true}"#).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(discarded["eof"]["stdout"], true);
+        assert_eq!(discarded["eof"]["stderr"], false);
+        assert!(state.emit_data(OutputStream::Stdout, b"discard stays enabled"));
+        assert_eq!(lock(&state.output).pipes[0].bytes, 0);
+        assert!(lock(&state.error).is_none());
+    }
+
+    #[test]
+    fn cancellation_wakes_full_output_queues_and_terminal_bypasses_zero_demand() {
+        for action in ["kill", "release", "failure"] {
+            let (sessions, state) = queued_session();
+            assert!(state.emit_data(OutputStream::Stdout, &vec![b'x'; MAX_OUTPUT_BYTES]));
+            let worker_state = Arc::clone(&state);
+            let (finished, receive) = sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let accepted = worker_state.emit_data(OutputStream::Stdout, b"pending");
+                worker_state.finish_stream(OutputStream::Stdout, false);
+                finished.send(accepted).expect("reader result");
+            });
+            wait_for_capacity_wait(&state, Instant::now() + Duration::from_secs(5));
+            match action {
+                "kill" => assert!(sessions.kill(Some("owner"), "handle", "SIGKILL").unwrap()),
+                "release" => assert!(sessions.release(Some("owner"), "handle").unwrap()),
+                _ => state.fail("fixture failure"),
+            }
+            assert!(
+                !receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+                "{action}"
+            );
+            worker.join().unwrap();
+            assert!(lock(&state.output).truncated);
+            if action == "release" {
+                assert!(sessions.poll(Some("owner"), "handle").is_err());
+            } else {
+                lock(&state.output).terminal = Some(json!({"error":"interrupted"}));
+                let batch = sessions
+                    .poll_with_options(
+                        Some("owner"),
+                        "handle",
+                        PollOptions::parse("{}").unwrap(),
+                    )
+                    .unwrap();
+                assert!(batch["frames"].as_array().unwrap().is_empty());
+                assert_eq!(batch["terminal"]["error"], "interrupted");
+                assert_eq!(batch["eof"]["stdout"], false);
+                assert!(sessions.poll(Some("owner"), "handle").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_streams_do_not_publish_clean_eof_before_the_failure_terminal() {
+        let (sessions, state) = queued_session();
+        assert!(state.emit_data(OutputStream::Stdout, &[0xe2, 0x82]));
+        state.finish_stream(OutputStream::Stdout, true);
+        state.finish_stream(OutputStream::Stderr, true);
+        assert!(sessions.kill(Some("owner"), "handle", "SIGKILL").unwrap());
+        let draining = sessions.poll(Some("owner"), "handle").unwrap();
+        assert_eq!(output_bytes(&draining, "stdout"), [0xe2, 0x82]);
+        assert!(draining["terminal"].is_null());
+        assert_eq!(draining["eof"]["stdout"], false);
+        assert_eq!(draining["eof"]["stderr"], false);
+        lock(&state.output).terminal = Some(json!({"error":"interrupted"}));
+        let failed = sessions.poll(Some("owner"), "handle").unwrap();
+        assert_eq!(failed["terminal"]["error"], "interrupted");
+        assert_eq!(failed["eof"]["stdout"], false);
+        assert_eq!(failed["eof"]["stderr"], false);
+    }
+
+    #[test]
+    fn one_paused_pipe_does_not_extend_an_unrelated_unclosed_pipe_grace() {
+        let (_sessions, state) = queued_session();
+        assert!(state.emit_data(OutputStream::Stdout, &vec![b'x'; MAX_OUTPUT_BYTES]));
+        let stdout_state = Arc::clone(&state);
+        let stdout = std::thread::spawn(move || {
+            assert!(!stdout_state.emit_data(OutputStream::Stdout, b"pending"));
+            stdout_state.finish_stream(OutputStream::Stdout, false);
+        });
+        let stderr_state = Arc::clone(&state);
+        let stderr = std::thread::spawn(move || {
+            // Model a retained pipe descriptor without consumer backpressure.
+            while stderr_state.alive.load(Ordering::Acquire) {
+                std::thread::sleep(WORKER_POLL);
+            }
+            stderr_state.finish_stream(OutputStream::Stderr, false);
+        });
+        let workers = [stdout, stderr, std::thread::spawn(|| {})];
+        wait_for_capacity_wait(&state, Instant::now() + Duration::from_secs(5));
+        drain_readers(&state, Instant::now(), Duration::from_secs(5), &workers);
+        state.alive.store(false, Ordering::Release);
+        state.capacity.notify_all();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let error = lock(&state.error).clone().expect("retained stderr must fail");
+        assert!(error.contains("stderr did not reach EOF"), "{error}");
+        assert!(lock(&state.output).pipes[0].waited >= TERMINATE_GRACE);
     }
 
     #[test]
@@ -1169,7 +1696,28 @@ mod tests {
     /// with this exact test selected and an explicit, nonsensitive environment.
     #[test]
     fn stdio_peer() {
-        if std::env::var("PIJS_PROCESS_PEER").as_deref() != Ok("json-rpc") {
+        let mode = std::env::var("PIJS_PROCESS_PEER").unwrap_or_default();
+        if matches!(mode.as_str(), "flood-zero" | "flood-nonzero" | "flood-live") {
+            let count = if mode == "flood-live" {
+                MAX_OUTPUT_BYTES * 4
+            } else {
+                MAX_OUTPUT_BYTES + 512
+            };
+            let buffer = [0xa5; 8192];
+            let mut stdout = std::io::stdout().lock();
+            let mut remaining = count;
+            while remaining != 0 {
+                let chunk = remaining.min(buffer.len());
+                stdout.write_all(&buffer[..chunk]).expect("peer output");
+                remaining -= chunk;
+            }
+            stdout.flush().expect("peer output flush");
+            eprintln!("persistent-output-peer-written");
+            // Only this explicitly selected child fixture exits the harness.
+            // No harness suffix is mixed into the byte-fidelity payload.
+            std::process::exit(i32::from(mode == "flood-nonzero") * 7);
+        }
+        if mode != "json-rpc" {
             return;
         }
         for line in std::io::stdin().lock().lines() {
@@ -1194,6 +1742,196 @@ mod tests {
             std::io::stdout().flush().expect("peer flush");
         }
         eprintln!("persistent-stdio-peer-closed");
+    }
+
+    fn spawn_output_peer(mode: &str, timeout: u64) -> (ProcessSessions, String, Arc<AtomicUsize>) {
+        let root = std::env::current_dir().expect("cwd");
+        let executable = std::env::current_exe().expect("test executable");
+        let name = format!(
+            "{}::stdio_peer",
+            module_path!().split_once("::").expect("crate module").1
+        );
+        let sessions = ProcessSessions::new(
+            root.display().to_string(),
+            HashMap::new(),
+            true,
+            Some(Arc::from("owner")),
+        );
+        let finished = Arc::new(AtomicUsize::new(0));
+        let marker = Arc::clone(&finished);
+        let mut environment = serde_json::Map::new();
+        for &key in crate::lsp::jsonrpc::MCP_ENV_ALLOWLIST {
+            if let Ok(value) = std::env::var(key) {
+                environment.insert(key.to_string(), Value::String(value));
+            }
+        }
+        environment.insert("PIJS_PROCESS_PEER".into(), json!(mode));
+        let spawned = sessions
+            .spawn(
+                Some("owner"),
+                &executable.display().to_string(),
+                &[
+                    "--exact".into(),
+                    name,
+                    "--nocapture".into(),
+                    "--quiet".into(),
+                ],
+                &json!({"env":environment, "timeout":timeout}),
+                Box::new(move || {
+                    marker.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("spawn portable output peer");
+        let handle = spawned["session"].as_str().expect("handle").to_string();
+        (sessions, handle, finished)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn real_process_output_survives_pauses_beyond_the_exit_drain_grace() {
+        for (mode, code) in [("flood-zero", 0), ("flood-nonzero", 7)] {
+            let (sessions, handle, finished) = spawn_output_peer(mode, 15000);
+            let state = sessions
+                .with_session(Some("owner"), &handle, |session| {
+                    Ok(Arc::clone(&session.state))
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut stderr = Vec::new();
+            loop {
+                let batch = sessions
+                    .poll_with_options(
+                        Some("owner"),
+                        &handle,
+                        PollOptions {
+                            allowance: [0, 64 * 1024],
+                            discard: [false; 2],
+                        },
+                    )
+                    .expect("poll paused output");
+                assert!(output_bytes(&batch, "stdout").is_empty());
+                stderr.extend(output_bytes(&batch, "stderr"));
+                assert!(
+                    batch["terminal"].is_null(),
+                    "paused bytes must survive: {batch}"
+                );
+                if !batch["exit"].is_null() {
+                    assert_eq!(batch["exit"]["code"], code, "{batch}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "child root never exited");
+                std::thread::sleep(WORKER_POLL);
+            }
+            wait_for_capacity_wait(&state, deadline);
+            let pause_until = Instant::now() + TERMINATE_GRACE + Duration::from_millis(200);
+            while Instant::now() < pause_until {
+                let batch = sessions
+                    .poll_with_options(
+                        Some("owner"),
+                        &handle,
+                        PollOptions::parse("{}").unwrap(),
+                    )
+                    .unwrap();
+                assert!(
+                    batch["terminal"].is_null(),
+                    "a pause is not failed output: {batch}"
+                );
+                assert_eq!(batch["eof"]["stdout"], false);
+                assert!(lock(&state.error).is_none());
+                std::thread::sleep(WORKER_POLL);
+            }
+            assert_eq!(sessions.0.active_sessions.load(Ordering::Acquire), 1);
+            assert_eq!(finished.load(Ordering::SeqCst), 0);
+            assert!(!sessions.kill(Some("owner"), &handle, "SIGKILL").unwrap());
+            assert!(
+                sessions
+                    .write(Some("owner"), &handle, 1, "eA==")
+                    .unwrap_err()
+                    .contains("EPIPE")
+            );
+            let mut stdout = Vec::new();
+            let terminal = loop {
+                let batch = sessions
+                    .poll_with_options(
+                        Some("owner"),
+                        &handle,
+                        PollOptions {
+                            allowance: [64 * 1024; 2],
+                            discard: [false; 2],
+                        },
+                    )
+                    .expect("resume output");
+                stdout.extend(output_bytes(&batch, "stdout"));
+                stderr.extend(output_bytes(&batch, "stderr"));
+                if !batch["terminal"].is_null() {
+                    assert_eq!(batch["eof"]["stdout"], true);
+                    assert_eq!(batch["eof"]["stderr"], true);
+                    break batch["terminal"].clone();
+                }
+                assert!(Instant::now() < deadline, "resumed child did not finish");
+                std::thread::sleep(WORKER_POLL);
+            };
+            assert_eq!(terminal["code"], code, "{terminal}");
+            assert!(terminal["error"].is_null(), "{terminal}");
+            let payload = stdout
+                .iter()
+                .position(|byte| *byte == 0xa5)
+                .expect("payload");
+            assert_eq!(stdout.len() - payload, MAX_OUTPUT_BYTES + 512);
+            assert!(stdout[payload..].iter().all(|byte| *byte == 0xa5));
+            assert!(String::from_utf8_lossy(&stderr).contains("persistent-output-peer-written"));
+            while finished.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(finished.load(Ordering::SeqCst), 1);
+            assert_eq!(sessions.0.active_sessions.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn live_process_cancellation_and_lifetime_settle_without_output_demand() {
+        for timeout in [15000, 5000] {
+            let (sessions, handle, finished) = spawn_output_peer("flood-live", timeout);
+            let state = sessions
+                .with_session(Some("owner"), &handle, |session| {
+                    Ok(Arc::clone(&session.state))
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            wait_for_capacity_wait(&state, deadline);
+            assert!(!state.root_exited.load(Ordering::Acquire));
+            if timeout == 15000 {
+                assert!(sessions.kill(Some("owner"), &handle, "SIGKILL").unwrap());
+            }
+            let terminal = loop {
+                let batch = sessions
+                    .poll_with_options(
+                        Some("owner"),
+                        &handle,
+                        PollOptions::parse("{}").unwrap(),
+                    )
+                    .expect("poll cancellation without demand");
+                assert!(batch["frames"].as_array().unwrap().is_empty());
+                if !batch["terminal"].is_null() {
+                    break batch["terminal"].clone();
+                }
+                assert!(Instant::now() < deadline, "cancelled output never settled");
+                std::thread::sleep(WORKER_POLL);
+            };
+            let error = terminal["error"].as_str().expect("interruption is explicit");
+            if timeout == 15000 {
+                assert_eq!(terminal["signal"], "SIGKILL", "{terminal}");
+                assert!(error.contains("interrupted"), "{terminal}");
+            } else {
+                assert!(error.contains("lifetime exceeded"), "{terminal}");
+            }
+            while finished.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(finished.load(Ordering::SeqCst), 1);
+            assert_eq!(sessions.0.active_sessions.load(Ordering::Acquire), 0);
+            assert!(sessions.poll(Some("owner"), &handle).is_err());
+        }
     }
 
     #[test]

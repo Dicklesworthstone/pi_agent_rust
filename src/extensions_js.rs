@@ -11949,7 +11949,7 @@ export default nativePath;
     modules.insert(
         "node:child_process".to_string(),
         compressed_js_literal!(r#"
-import { StringDecoder } from "node:string_decoder";
+import { Readable } from "node:stream";
 
 const __pi_child_process_state = {
   // Native process IDs are u32. Provisional handles must never collide with
@@ -12000,77 +12000,119 @@ function __makeEmitter() {
   return emitter;
 }
 
+function __emitExitOnce(child, code, signal = null) {
+  if (child.__pi_exited) return;
+  child.__pi_exited = true;
+  child.exitCode = code;
+  child.signalCode = signal;
+  child.emit("exit", code, signal);
+}
+
 function __emitCloseOnce(child, code, signal = null) {
   if (child.__pi_done) return;
   child.__pi_done = true;
-  child.exitCode = code;
-  child.signalCode = signal;
   __pi_child_process_state.children.delete(child.pid);
-  child.emit("exit", code, signal);
+  __emitExitOnce(child, code, signal);
   child.emit("close", code, signal);
 }
 
 function __makeOutputPipes(child, stdio) {
-  child.stdout = stdio[1] === "pipe" ? __makeEmitter() : null;
-  child.stderr = stdio[2] === "pipe" ? __makeEmitter() : null;
-  const streams = { stdout: child.stdout, stderr: child.stderr };
-  const decoders = new Map();
+  const pipes = new Map();
+  const MAX_PIPE_BACKLOG = 4 * 1024 * 1024;
   let closed = false;
-  for (const stream of Object.values(streams)) {
-    if (!stream) continue;
-    stream.readable = true;
-    stream.readableEnded = false;
-    stream.destroyed = false;
-    stream.closed = false;
-    stream.errored = null;
-    stream.setEncoding = (encoding) => {
-      // Validate before replacing the decoder so a rejected encoding does not
-      // discard a partially received character. Successful calls start fresh.
-      const decoder = new StringDecoder(encoding || "utf8");
-      if (!closed) decoders.set(stream, decoder);
-      stream.encoding = decoder.encoding;
-      return stream;
-    };
+  let onClosed = null;
+  let exitFlushed = false;
+  const settle = () => {
+    if (!closed || !onClosed) return;
+    for (const pipe of pipes.values()) if (!pipe.closed) return;
+    const callback = onClosed;
+    onClosed = null;
+    callback();
+  };
+  const backlogError = () => {
+    const error = new RangeError("Process output exceeds the bounded readable backlog");
+    error.code = "ERR_PI_PROCESS_OUTPUT_LIMIT";
+    return error;
+  };
+  for (const [name, index] of [["stdout", 1], ["stderr", 2]]) {
+    if (stdio[index] !== "pipe") { child[name] = null; continue; }
+    const pipe = { stream: null, ended: false, closed: false };
+    pipe.stream = new Readable({
+      // The native poll owns one outstanding pull for each output. A paused
+      // pipe cannot consume its sibling's demand or suppress write acks.
+      read() {},
+      destroy(error, callback) {
+        pipe.closed = true;
+        callback(error);
+        settle();
+      },
+    });
+    const setEncoding = pipe.stream.setEncoding.bind(pipe.stream);
+    pipe.stream.setEncoding = encoding => setEncoding(encoding || "utf8");
+    pipes.set(name, pipe);
+    child[name] = pipe.stream;
   }
-  return {
-    write(name, chunk) {
-      const stream = streams[name];
-      if (closed || !stream) return;
-      const decoder = decoders.get(stream);
-      const data = decoder
-        ? decoder.write(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk)
-        : chunk;
-      if (data.length > 0) stream.emit("data", data);
+  const output = {
+    demand() {
+      const demand = { stdout: 0, stderr: 0, discardStdout: false, discardStderr: false };
+      for (const [name, pipe] of pipes) {
+        const stream = pipe.stream;
+        if (stream.readableHighWaterMark > MAX_PIPE_BACKLOG && !stream.destroyed) {
+          stream.destroy(backlogError());
+        }
+        demand[name === "stdout" ? "discardStdout" : "discardStderr"] = stream.destroyed;
+        if (closed || pipe.ended || stream.destroyed) continue;
+        const state = stream._readableState;
+        if (state.reading || state.flowing === true || stream._readRequested || stream._readSize > state.length) {
+          demand[name] = Math.min(64 * 1024, Math.max(0, state.highWaterMark - state.length));
+        }
+      }
+      return demand;
     },
-    close(failure) {
+    write(name, chunk) {
+      const pipe = pipes.get(name);
+      if (closed || !pipe || pipe.ended || pipe.stream.destroyed) return;
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      // The legacy output-only transport pushes without native demand. Bound
+      // its retained bytes explicitly instead of dropping a delayed reader's
+      // data or letting a paused consumer retain an unbounded transcript.
+      if (pipe.stream.readableLength + bytes.length > MAX_PIPE_BACKLOG) throw backlogError();
+      pipe.stream.push(bytes);
+      if (pipe.stream.readableLength > MAX_PIPE_BACKLOG) throw backlogError();
+    },
+    end(name) {
+      const pipe = pipes.get(name);
+      if (!pipe || pipe.ended || pipe.stream.destroyed) return;
+      pipe.ended = true;
+      pipe.stream.push(null);
+    },
+    flushAfterExit() {
+      if (exitFlushed) return;
+      exitFlushed = true;
+      // Node flushes unread stdio after exit. Publish exit first so an exit
+      // listener can attach its reader; then drain untouched pipes so a caller
+      // awaiting only child.close cannot hang on an unread short response.
+      Promise.resolve().then(() => {
+        for (const pipe of pipes.values()) if (!pipe.stream.destroyed) pipe.stream.resume();
+      });
+    },
+    close(failure, callback) {
       if (closed) return;
       closed = true;
-      for (const stream of Object.values(streams)) {
-        if (!stream) continue;
-        const decoder = decoders.get(stream);
-        decoders.delete(stream);
+      onClosed = callback;
+      for (const [name, pipe] of pipes) {
         if (failure) {
-          // A failed or interrupted transport is not EOF. Readline must
-          // reject instead of accepting a truncated final protocol record.
-          stream.errored = failure;
-          stream.destroyed = true;
-          stream.readable = false;
-          stream.emit("error", failure);
+          // Failure is not EOF. Destroy drops buffered bytes and unfinished
+          // decoder state so readline cannot publish a partial protocol record.
+          pipe.stream.destroy(failure);
         } else {
-          if (decoder) {
-            const tail = decoder.end();
-            if (tail.length > 0) stream.emit("data", tail);
-          }
-          stream.readable = false;
-          stream.readableEnded = true;
-          stream.emit("end");
-          stream.destroyed = true;
+          output.end(name);
         }
-        stream.closed = true;
-        stream.emit("close");
       }
+      settle();
     },
   };
+  return output;
 }
 
 function __interruptedOutputError(signal) {
@@ -12304,6 +12346,12 @@ function __spawnPersistent(cmd, argv, opts) {
       child.stdin.emit("finish");
     }
   }
+  function publishExit(code, signal) {
+    if (!spawned || child.__pi_exited) return;
+    removeAbortListener();
+    __emitExitOnce(child, code, signal);
+    output.flushAfterExit();
+  }
   function close(code, signal, error) {
     if (child.__pi_done || closing) return;
     closing = true;
@@ -12320,23 +12368,32 @@ function __spawnPersistent(cmd, argv, opts) {
       child.stdin.destroyed = true;
       child.stdin.closed = true;
     }
-    output.close(failure || (signal ? __interruptedOutputError(signal) : null));
+    publishExit(code, signal);
+    let pipesClosed = false;
+    let errorPublished = false;
+    const finish = () => {
+      pipesClosed = true;
+      if (!errorPublished) return;
+      if (spawned) {
+        __emitCloseOnce(child, code, signal);
+      } else {
+        child.__pi_done = true;
+        child.exitCode = code;
+        child.signalCode = signal;
+        __pi_child_process_state.children.delete(child.pid);
+        child.emit("close", code, signal);
+      }
+    };
+    output.close(failure || (signal ? __interruptedOutputError(signal) : null), finish);
     if (failure && (!abortEmitted || failure !== abortFailure)) {
       if (failure === abortFailure) emitAbort();
       else child.emit("error", failure);
     }
-    if (spawned) {
-      __emitCloseOnce(child, code, signal);
-    } else {
-      child.__pi_done = true;
-      child.exitCode = code;
-      child.signalCode = signal;
-      __pi_child_process_state.children.delete(child.pid);
-      child.emit("close", code, signal);
-    }
+    errorPublished = true;
+    if (pipesClosed) finish();
   }
   function flushInput() {
-    if (!handle || child.__pi_done || abortFailure) return;
+    if (!handle || child.__pi_done || child.__pi_exited || abortFailure) return;
     while (pending.length) {
       const next = pending[0];
       const accepted = next.end
@@ -12348,9 +12405,9 @@ function __spawnPersistent(cmd, argv, opts) {
   }
   function poll() {
     timer = null;
-    if (!handle || child.__pi_done) return;
+    if (!handle || child.__pi_done || closing) return;
     try {
-      const result = JSON.parse(__pi_process_session_poll_native(handle));
+      const result = JSON.parse(__pi_process_session_poll_native(handle, JSON.stringify(output.demand())));
       for (const frame of result.frames || []) {
         if (frame.stream) {
           output.write(frame.stream, Buffer.from(frame.data, "base64"));
@@ -12369,10 +12426,17 @@ function __spawnPersistent(cmd, argv, opts) {
           }
         }
       }
+      if (child.__pi_done || closing) return;
+      if (result.exit) publishExit(result.exit.code ?? null, result.exit.signal ?? null);
       if (result.terminal) {
         const terminal = result.terminal;
         close(terminal.code ?? null, terminal.signal ?? null, terminal.error);
         return;
+      }
+      // A failed terminal must be handled before these flags: flushing a
+      // partial decoder on cancellation would fabricate a final protocol line.
+      if (!abortFailure && !child.killed && !child.signalCode) {
+        for (const name of ["stdout", "stderr"]) if (result.eof?.[name]) output.end(name);
       }
       flushInput();
       if (needsDrain && bufferedBytes < HIGH_WATER && child.stdin) {
@@ -12394,7 +12458,7 @@ function __spawnPersistent(cmd, argv, opts) {
     child.stdin.closed = false;
     child.stdin.write = (chunk, encoding, callback) => {
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
-      if (child.stdin.writableEnded || child.stdin.destroyed || child.__pi_done || abortFailure) {
+      if (child.stdin.writableEnded || child.stdin.destroyed || child.__pi_done || child.__pi_exited || abortFailure) {
         const error = pipeError("write after process stdin closed");
         if (typeof callback === "function") Promise.resolve().then(() => callback(error));
         else Promise.resolve().then(() => child.stdin.emit("error", error));
@@ -12458,13 +12522,13 @@ function __spawnPersistent(cmd, argv, opts) {
           ? rejectEnd("ERR_STREAM_ALREADY_FINISHED", "process stdin already finished")
           : rejectEnd("ERR_STREAM_DESTROYED", "process stdin is closed");
       }
-      if (child.stdin.destroyed || child.__pi_done || abortFailure) {
+      if (child.stdin.destroyed || child.__pi_done || child.__pi_exited || abortFailure) {
         return rejectEnd("ERR_STREAM_DESTROYED", "process stdin is closed");
       }
       if (hasChunk) child.stdin.write(chunk, encoding);
       // A synchronous native-write failure may have closed the child while
       // accepting the final chunk. Never enqueue EOF after its close drain.
-      if (child.stdin.destroyed || child.__pi_done || abortFailure) {
+      if (child.stdin.destroyed || child.__pi_done || child.__pi_exited || abortFailure) {
         return rejectEnd("ERR_STREAM_DESTROYED", "process stdin is closed");
       }
       child.stdin.writableEnded = true;
@@ -12478,7 +12542,7 @@ function __spawnPersistent(cmd, argv, opts) {
     };
   }
   child.kill = (signal = "SIGTERM") => {
-    if (child.__pi_done || closing) return false;
+    if (child.__pi_done || child.__pi_exited || closing) return false;
     const requested = String(signal || "SIGTERM");
     if (requested !== "SIGTERM" && requested !== "SIGKILL") throw new Error("Unsupported process signal");
     if (!handle) {
@@ -12592,9 +12656,18 @@ export function spawn(command, args = [], options = {}) {
     // A pipe listener can reenter kill(), attach another reader, or cause a
     // host callback. Fence those paths before publishing terminal events.
     closing = true;
-    output.close(failure);
+    __emitExitOnce(child, code, signal);
+    output.flushAfterExit();
+    let pipesClosed = false;
+    let errorPublished = false;
+    const finish = () => {
+      pipesClosed = true;
+      if (errorPublished) __emitCloseOnce(child, code, signal);
+    };
+    output.close(failure, finish);
     if (reportError) child.emit("error", failure);
-    __emitCloseOnce(child, code, signal);
+    errorPublished = true;
+    if (pipesClosed) finish();
   }
 
   function failed(source) {
@@ -12606,7 +12679,7 @@ export function spawn(command, args = [], options = {}) {
   }
 
   child.kill = (signal = "SIGTERM") => {
-    if (child.__pi_done || closing) return false;
+    if (child.__pi_done || child.__pi_exited || closing) return false;
     const requested = String(signal || "SIGTERM");
     if (
       child.__pi_call_id === null ||
@@ -12636,11 +12709,20 @@ export function spawn(command, args = [], options = {}) {
     if (child.__pi_done || closing || !chunk || typeof chunk !== "object") {
       return;
     }
-    if (child.stdout && chunk.stdout !== undefined && chunk.stdout !== null && chunk.stdout !== "") {
-      output.write("stdout", String(chunk.stdout));
-    }
-    if (child.stderr && chunk.stderr !== undefined && chunk.stderr !== null && chunk.stderr !== "") {
-      output.write("stderr", String(chunk.stderr));
+    try {
+      if (child.stdout && chunk.stdout !== undefined && chunk.stdout !== null && chunk.stdout !== "") {
+        output.write("stdout", String(chunk.stdout));
+      }
+      if (child.stderr && chunk.stderr !== undefined && chunk.stderr !== null && chunk.stderr !== "") {
+        output.write("stderr", String(chunk.stderr));
+      }
+    } catch (error) {
+      // This transport cannot be paused at its host boundary. Retire its
+      // existing request if a delayed reader exhausts the fixed guest budget.
+      if (child.__pi_call_id !== null && typeof __pi_cancel_hostcall_native === "function") {
+        try { child.killed = __pi_cancel_hostcall_native(child.__pi_call_id) || child.killed; } catch (_) {}
+      }
+      failed(error);
     }
   };
   const onChunk = execOptions.onChunk;
@@ -33805,10 +33887,15 @@ mod tests {
             26_951,
             "85428dcd645a499d5629be188e51d65334e07febfd50e004834088dbb701a21c",
         ),
+        // Child outputs reuse Readable demand, independent native allowances,
+        // and exit-triggered stdio drainage; legacy backlog is explicitly bounded.
+        // Added fixtures target delayed readers, pipe/iterator pressure, decoder
+        // cancellation, and terminal ownership. Exact-source Node diagnostics
+        // are supplemental and do not constitute DSR or QuickJS execution.
         (
             "node:child_process",
-            39_043,
-            "c496331afa268ea323d999aae67693ce6900c3975d89cffb1557de1f8e77ee06",
+            42_679,
+            "5ec8c53509cc6c2ded37372af9de4ecf8f163d9a3262f6c885727c4806544e70",
         ),
         // Sized reads preserve frame boundaries and demand across adapters;
         // iterators retain terminal-error ownership through asynchronous cleanup.
@@ -44138,6 +44225,373 @@ import("node:fs").then(fs => {
         });
     }
 
+    const PROCESS_OUTPUT_TEST_HOST: &str = r"
+let nextPeer = 0, nextTimer = 0, pollingHandle = null;
+const peers = new Map();
+const scheduled = new Map();
+const peer = index => peers.get('output-peer-' + index);
+export function stats(index) {
+  const state = peer(index);
+  return { polls: state.polls, reads: { ...state.reads }, demand: state.demand,
+    writes: state.writes.slice(), ends: state.ends, kills: state.kills,
+    closes: state.closes, cancelled: state.cancelled,
+    timers: [...scheduled.values()].filter(timer => timer.handle === state.handle).length };
+}
+export function queue(index, name, value) {
+  peer(index).queues[name].push(Buffer.from(value));
+}
+export function eof(index, name) { peer(index).ended[name] = true; }
+export function exited(index, code = 0, signal = null) {
+  const state = peer(index);
+  state.exit = { code, signal };
+  state.exited = true;
+}
+export function terminal(index, error = null, signal = null) {
+  const state = peer(index);
+  state.ended.stdout = state.ended.stderr = true;
+  state.terminal = { code: signal || error ? null : 0, signal, error };
+}
+export function step(index) {
+  const state = peer(index);
+  const pending = [...scheduled.entries()].find(([, timer]) => timer.handle === state.handle);
+  if (!pending) throw new Error('No scheduled output poll for ' + index);
+  scheduled.delete(pending[0]);
+  pending[1].callback();
+}
+export function legacyData(index, chunk) { peer(index).onChunk(chunk); }
+export function legacyEnd(index, result = { code: 0 }) { peer(index).resolve(result); }
+const setTimeout = callback => {
+  const id = ++nextTimer;
+  scheduled.set(id, { handle: pollingHandle, callback });
+  return id;
+};
+const clearTimeout = id => scheduled.delete(id);
+const __pi_process_session_poll_native = (handle, options) => {
+  const state = peers.get(handle);
+  pollingHandle = handle;
+  state.polls++;
+  const demand = options === undefined
+    ? { stdout: Infinity, stderr: Infinity } : JSON.parse(options);
+  state.demand = demand;
+  const frames = state.controls.splice(0);
+  const failed = state.terminal && (state.terminal.error || state.terminal.signal);
+  for (const name of ['stdout', 'stderr']) {
+    if (failed || demand[name === 'stdout' ? 'discardStdout' : 'discardStderr']) {
+      state.queues[name] = [];
+      state.discard[name] = true;
+    }
+    let remaining = demand[name];
+    while (!state.discard[name] && remaining > 0 && state.queues[name].length) {
+      const chunk = state.queues[name][0];
+      const count = Math.min(8192, remaining, chunk.length);
+      frames.push({ stream: name, data: chunk.subarray(0, count).toString('base64') });
+      state.reads[name] += count;
+      remaining -= count;
+      if (count === chunk.length) state.queues[name].shift();
+      else state.queues[name][0] = chunk.subarray(count);
+    }
+  }
+  const eof = Object.fromEntries(['stdout', 'stderr'].map(name => [name,
+    state.ended[name] && (state.discard[name] || state.queues[name].length === 0)]));
+  const exit = state.exit;
+  state.exit = null;
+  return JSON.stringify({ frames, exit, eof,
+    terminal: state.terminal && (failed || (eof.stdout && eof.stderr)) ? state.terminal : null });
+};
+const __pi_process_session_write_native = (handle, id, data) => {
+  const state = peers.get(handle);
+  state.writes.push(Buffer.from(data, 'base64').toString('utf8'));
+  state.controls.push({ writeId: id });
+  return true;
+};
+const __pi_process_session_end_native = (handle, id) => {
+  const state = peers.get(handle);
+  state.ends++;
+  state.controls.push({ writeId: id, end: true });
+  return true;
+};
+const __pi_process_session_kill_native = handle => {
+  const state = peers.get(handle);
+  if (state.exited) return false;
+  state.kills++;
+  return true;
+};
+const __pi_process_session_close_native = handle => { peers.get(handle).closes++; };
+const __pi_cancel_hostcall_native = handle => {
+  const state = peers.get(handle);
+  if (state.cancelled) return false;
+  state.cancelled++;
+  return true;
+};
+const globalThis = { pi: { exec: (_command, _args, options) => {
+  const index = nextPeer++;
+  const handle = 'output-peer-' + index;
+  const state = { handle, queues: { stdout: [], stderr: [] }, controls: [],
+    ended: { stdout: false, stderr: false }, discard: { stdout: false, stderr: false },
+    reads: { stdout: 0, stderr: 0 }, polls: 0, demand: null, writes: [], ends: 0,
+    kills: 0, closes: 0, cancelled: 0, exit: null, exited: false, terminal: null };
+  peers.set(handle, state);
+  if (options.persistent) return Promise.resolve({ session: handle, pid: index + 1 });
+  state.onChunk = options.onChunk;
+  const request = new Promise(resolve => { state.resolve = resolve; });
+  request.__pi_call_id = handle;
+  return request;
+} } };
+";
+
+    fn assert_process_output_fixture(source: &str, expected_checks: usize) {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    disk_cache_dir: None,
+                    ..PiJsRuntimeConfig::default()
+                },
+            )
+            .await
+            .expect("create process-output runtime");
+            {
+                let mut state = runtime.module_state.borrow_mut();
+                let module = state
+                    .static_virtual_modules
+                    .get("node:child_process")
+                    .expect("child-process module")
+                    .clone();
+                state.dynamic_virtual_modules.insert(
+                    "pijs://process-output-fixture".to_string(),
+                    format!("{PROCESS_OUTPUT_TEST_HOST}\n{module}"),
+                );
+            }
+            let fixture = [
+                "globalThis.processOutputFixture = { done: false };\n(async () => {\n",
+                WEB_STREAM_TEST_HELPERS,
+                source,
+                "\n})().then(checks => { globalThis.processOutputFixture = { done: true, checks }; }, error => { globalThis.processOutputFixture = { done: false, error: String(error.stack || error) }; });",
+            ]
+            .concat();
+            runtime
+                .eval(&fixture)
+                .await
+                .expect("evaluate process-output fixture");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "processOutputFixture").await;
+            assert_eq!(result["done"], serde_json::json!(true), "{result}");
+            assert_eq!(
+                result["checks"].as_array().map(Vec::len),
+                Some(expected_checks),
+                "{result}",
+            );
+        });
+    }
+
+    #[test]
+    fn pijs_child_process_output_readers_preserve_delayed_bytes_and_independent_pressure() {
+        assert_process_output_fixture(
+            r"
+const { spawn, queue, eof, exited, terminal, step, stats } = await import('pijs://process-output-fixture');
+const { Readable, Writable } = await import('node:stream');
+const child = spawn('protocol-peer');
+const trace = [];
+child.on('exit', () => trace.push('exit'));
+child.on('close', () => trace.push('close'));
+await tick();
+queue(0, 'stdout', Buffer.from('delayed €\n'));
+queue(0, 'stderr', Buffer.from('diagnostic'));
+step(0);
+check(stats(0).reads.stdout === 0 && stats(0).reads.stderr === 0, 'absent consumers do not pull native output');
+check(child.stdout instanceof Readable && child.stderr instanceof Readable, 'both output endpoints are real Readables');
+check(child.stdout.read(4) === null, 'explicit read registers demand without fabricating bytes');
+await tick();
+step(0);
+check(child.stdout.read(4).toString() === 'dela', 'a delayed framed reader receives the original bytes');
+check(child.stdout.read().toString() === 'yed €\n', 'framed reads retain the unread suffix');
+check(stats(0).reads.stderr === 0, 'stdout demand does not drain unread stderr');
+
+let releaseWrite;
+const written = [];
+const sink = new Writable({ highWaterMark: 1, write(chunk, _encoding, callback) {
+  written.push(chunk.toString()); releaseWrite = callback;
+} });
+child.stderr.pipe(sink);
+await tick();
+step(0);
+await tick();
+check(written.join('') === 'diagnostic' && child.stderr.isPaused(), 'a slow pipe receives bytes and pauses its source');
+queue(0, 'stderr', Buffer.alloc(256 * 1024, 115));
+step(0);
+const heldReads = stats(0).reads.stderr;
+for (let i = 0; i < 5; i++) { await tick(); step(0); }
+check(stats(0).reads.stderr === heldReads && child.stderr.readableLength <= child.stderr.readableHighWaterMark, 'paused output remains bounded across repeated native polls');
+let acknowledged = false;
+child.stdin.write('request\n', error => { if (error) throw error; acknowledged = true; });
+step(0);
+await tick();
+check(acknowledged && stats(0).writes.join('') === 'request\n', 'write acknowledgements survive unrelated output backpressure');
+
+const input = child.stdout[Symbol.asyncIterator]();
+const next = input.next();
+await tick();
+queue(0, 'stdout', [0, 255, 128]);
+step(0);
+const received = await success(next, 'stdout iterator read');
+check(Buffer.from(received.value).toString('hex') === '00ff80', 'async iteration preserves arbitrary output bytes');
+await success(input.return(), 'early stdout iterator exit');
+step(0);
+check(stats(0).demand.discardStdout && !stats(0).demand.discardStderr && stats(0).kills === 0, 'iterator cancellation retires only its owned output endpoint');
+check(['data', 'end', 'error', 'close'].every(name => child.stdout.listenerCount(name) === 0), 'cancelled iterator releases its stream listeners');
+
+child.stderr.unpipe(sink);
+releaseWrite();
+check(['data', 'end', 'error', 'close'].every(name => child.stderr.listenerCount(name) === 0), 'unpipe releases source listeners');
+check(['drain', 'error', 'close', 'finish'].every(name => sink.listenerCount(name) === 0), 'unpipe releases destination listeners');
+child.stderr.resume();
+eof(0, 'stdout'); eof(0, 'stderr');
+exited(0); terminal(0);
+for (let i = 0; i < 40 && trace.at(-1) !== 'close'; i++) {
+  await tick();
+  if (trace.at(-1) !== 'close') step(0);
+}
+await tick();
+check(trace.join(',') === 'exit,close' && child.stderr.readableEnded, 'exit and close settle once after remaining output drains');
+check(stats(0).closes === 1 && stats(0).timers === 0, 'terminal delivery retires the native handle and polling timer');
+return checks;
+",
+            16,
+        );
+    }
+
+    #[test]
+    fn pijs_child_process_output_exit_flush_and_failures_keep_terminal_ownership() {
+        assert_process_output_fixture(
+            r"
+const { spawn, queue, eof, exited, terminal, step, stats } = await import('pijs://process-output-fixture');
+const { createInterface } = await import('node:readline');
+const idle = spawn('close-only-peer');
+const idleEvents = [];
+idle.on('exit', () => idleEvents.push('exit'));
+idle.on('close', () => idleEvents.push('close'));
+await tick();
+queue(0, 'stdout', 'unused stdout'); queue(0, 'stderr', 'unused stderr');
+exited(0); terminal(0);
+step(0);
+check(idleEvents.join(',') === 'exit', 'root exit publishes before undrained outputs close');
+check(idle.kill() === false, 'an exited root cannot be signalled again');
+await tick();
+step(0);
+await tick();
+check(idleEvents.join(',') === 'exit,close' && idle.stdout.readableEnded && idle.stderr.readableEnded, 'close-only callers automatically drain both outputs after exit');
+check(stats(0).closes === 1 && stats(0).timers === 0, 'automatic drainage releases its process and timer');
+
+const late = spawn('exit-reader-peer');
+let reply;
+late.on('exit', () => {
+  reply = (async () => { let text = ''; for await (const chunk of late.stdout) text += chunk; return text; })();
+});
+await tick();
+queue(1, 'stdout', 'read from exit\n');
+exited(1); terminal(1);
+step(1);
+await tick();
+step(1);
+check(await success(reply, 'reader attached during exit') === 'read from exit\n', 'synchronous exit listeners can attach before automatic drainage');
+check(late.stdout.closed && late.stderr.closed, 'normal EOF closes both endpoints');
+
+const failed = spawn('failed-peer');
+const failureTrace = [];
+failed.on('error', error => failureTrace.push(error.message));
+failed.on('close', () => failureTrace.push('close'));
+failed.stdout.setEncoding('utf8');
+const lines = createInterface({ input: failed.stdout });
+const line = lines[Symbol.asyncIterator]().next();
+const outcome = line.then(value => ({ value }), error => ({ error }));
+let raw = '';
+failed.stdout.on('data', chunk => { raw += chunk; });
+await tick();
+queue(2, 'stdout', [0x34, 0x32, 0xe2, 0x82]);
+step(2);
+await tick();
+check(raw === '42', 'decoder retains incomplete UTF-8 before terminal failure');
+terminal(2, 'owned transport failed');
+step(2);
+const result = await success(outcome, 'failed protocol reader');
+check(result.error?.message === 'owned transport failed' && raw === '42', 'failed EOF rejects readers without emitting a truncated final protocol line');
+check(!failed.stdout.readableEnded && failed.stdout.destroyed && failed.stdout.closed, 'failed output preserves error state instead of clean EOF');
+check(failureTrace.join(',') === 'owned transport failed,close' && stats(2).closes === 1, 'failure and child close publish once');
+const lateFailure = failed.stdout[Symbol.asyncIterator]().next().then(() => null, error => error);
+check((await success(lateFailure, 'late failed iterator')).message === 'owned transport failed', 'late iterators retain the terminal failure');
+check(lines.closed && failed.stdout.listenerCount('end') === 0 && failed.stdout.listenerCount('close') === 0, 'failure retires readline and iterator lifecycle listeners');
+
+const cancelled = spawn('cancelled-peer');
+cancelled.stdout.setEncoding('utf8');
+const cancelledLines = createInterface({ input: cancelled.stdout });
+let cancellationSettled = false;
+const cancellation = cancelledLines[Symbol.asyncIterator]().next().then(
+  value => { cancellationSettled = true; return { value }; },
+  error => { cancellationSettled = true; return { error }; },
+);
+let cancelledRaw = '';
+cancelled.stdout.on('data', chunk => { cancelledRaw += chunk; });
+await tick();
+queue(3, 'stdout', [0x34, 0x32, 0xe2, 0x82]);
+step(3);
+await tick();
+check(cancelled.kill('SIGTERM'), 'cancellation retains the live native handle');
+eof(3, 'stdout'); eof(3, 'stderr');
+step(3);
+await tick();
+check(!cancellationSettled && !cancelled.stdout.readableEnded && cancelledRaw === '42', 'EOF racing cancellation waits for failed terminal acknowledgement');
+terminal(3, null, 'SIGTERM');
+step(3);
+const interrupted = await success(cancellation, 'cancelled protocol read');
+check(interrupted.error?.code === 'ERR_STREAM_PREMATURE_CLOSE' && cancelledRaw === '42', 'cancellation never flushes partial UTF-8 or fabricates protocol success');
+check(stats(3).kills === 1 && stats(3).closes === 1 && stats(3).timers === 0, 'cancellation owns one kill and one terminal release');
+return checks;
+",
+            16,
+        );
+    }
+
+    #[test]
+    fn pijs_child_process_legacy_readable_backlog_is_retained_and_bounded() {
+        assert_process_output_fixture(
+            r"
+const { spawn, legacyData, legacyEnd, stats } = await import('pijs://process-output-fixture');
+const child = spawn('text-peer', [], { stdio: ['ignore', 'pipe', 'pipe'] });
+const trace = [];
+child.on('exit', () => trace.push('exit'));
+child.on('close', () => trace.push('close'));
+legacyData(0, { stdout: 'delayed €\n' });
+check(child.stdout.readableLength > 0, 'legacy transport retains data before a reader attaches');
+const chunks = [];
+child.stdout.on('data', chunk => chunks.push(chunk.toString()));
+await tick();
+check(chunks.join('') === 'delayed €\n', 'delayed legacy consumer receives its complete response');
+legacyEnd(0);
+await tick();
+check(trace.join(',') === 'exit,close' && child.stdout.readableEnded, 'legacy EOF uses the same Readable lifecycle');
+
+const overflow = spawn('unconsumed-peer', [], { stdio: ['ignore', 'pipe', 'pipe'] });
+const errors = [];
+let closes = 0;
+overflow.on('error', error => errors.push(error.code));
+overflow.on('close', () => { closes++; });
+const block = 'x'.repeat(1024 * 1024);
+for (let i = 0; i < 5; i++) legacyData(1, { stdout: block });
+await tick();
+check(errors.join(',') === 'ERR_PI_PROCESS_OUTPUT_LIMIT' && closes === 1, 'push-only overflow fails explicitly and settles once');
+check(stats(1).cancelled === 1 && overflow.killed, 'overflow cancels the existing host request exactly once');
+check(overflow.stdout.readableLength === 0 && overflow.stdout.destroyed && !overflow.stdout.readableEnded, 'overflow releases buffered bytes without a successful EOF');
+legacyData(1, { stdout: 'late bytes' });
+legacyEnd(1);
+await tick();
+check(closes === 1 && errors.length === 1 && overflow.stdout.readableLength === 0, 'late legacy data and completion cannot reopen cancelled output');
+return checks;
+",
+            7,
+        );
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pijs_child_process_abort_signal_owns_cancellation_through_terminal_close() {
@@ -44290,7 +44744,9 @@ result.liveBeforeTerminal = { events: live.events.slice(), kills: counts().kills
 feed(1, { frames: [], terminal: { code: null, signal: 'SIGTERM' } });
 result.live = { events: live.events, listeners: liveSignal.listeners.size,
   killAfterClose: live.child.kill() };
+const siblingClosed = new Promise(resolve => sibling.child.once('close', resolve));
 feed(2, { frames: [], terminal: { code: 0 } });
+await siblingClosed;
 const settledKills = counts().kills.length;
 siblingSignal.controller.abort('too late');
 result.completed = { events: sibling.events, listeners: siblingSignal.listeners.size,
@@ -44548,8 +45004,10 @@ globalThis.__spawn_abort_result = result;
                         await Promise.resolve();
                         return trace;
                       }
-                      function finish(trace, frames = []) {
+                      async function finish(trace, frames = []) {
+                        const closed = new Promise(resolve => trace.child.once('close', resolve));
                         feed({ frames, terminal: { code: 0 } });
+                        await closed;
                         return {
                           stdout: trace.stdout,
                           stderr: trace.stderr,
@@ -44561,7 +45019,7 @@ globalThis.__spawn_abort_result = result;
                       const utf8 = await start('utf-8');
                       feed({ frames: [frame('stdout', [0x41, 0xe2]), frame('stderr', [0xf0, 0x9f])] });
                       feed({ frames: [frame('stdout', [0x82]), frame('stderr', [0x9a])] });
-                      result.utf8 = finish(utf8, [
+                      result.utf8 = await finish(utf8, [
                         frame('stdout', [0xac, 0x42]),
                         frame('stderr', [0x80, 0xe2]),
                       ]);
@@ -44570,45 +45028,45 @@ globalThis.__spawn_abort_result = result;
                       feed({ frames: [frame('stdout', [0x41])] });
                       feed({ frames: [frame('stdout', [0x00, 0xac, 0x20, 0x3d, 0xd8])] });
                       feed({ frames: [frame('stdout', [0x80])] });
-                      result.utf16 = finish(utf16, [frame('stdout', [0xde, 0x21, 0x00])]);
+                      result.utf16 = await finish(utf16, [frame('stdout', [0xde, 0x21, 0x00])]);
 
                       const base64 = await start('base64');
                       feed({ frames: [frame('stdout', [1])] });
                       feed({ frames: [frame('stdout', [2])] });
                       feed({ frames: [frame('stdout', [3, 4])] });
-                      result.base64 = finish(base64, [frame('stdout', [5])]);
+                      result.base64 = await finish(base64, [frame('stdout', [5])]);
 
                       const base64url = await start('base64url');
                       feed({ frames: [frame('stdout', [251])] });
                       feed({ frames: [frame('stdout', [255])] });
                       feed({ frames: [frame('stdout', [255, 251])] });
-                      result.base64url = finish(base64url, [frame('stdout', [255])]);
+                      result.base64url = await finish(base64url, [frame('stdout', [255])]);
 
                       const raw = await start(false);
-                      result.raw = finish(raw, [frame('stdout', [0, 255, 128])]);
+                      result.raw = await finish(raw, [frame('stdout', [0, 255, 128])]);
 
                       const rejected = await start('utf8');
                       feed({ frames: [frame('stdout', [0xe2])] });
                       let invalidEncoding = false;
                       try { rejected.child.stdout.setEncoding('not-an-encoding'); }
                       catch (error) { invalidEncoding = error instanceof TypeError; }
-                      result.rejected = finish(rejected, [frame('stdout', [0x82, 0xac])]);
+                      result.rejected = await finish(rejected, [frame('stdout', [0x82, 0xac])]);
                       result.rejected.invalidEncoding = invalidEncoding;
 
                       const replaced = await start('utf8');
                       feed({ frames: [frame('stdout', [0xe2])] });
                       result.sameStream = replaced.child.stdout.setEncoding('hex') === replaced.child.stdout;
-                      result.replaced = finish(replaced, [frame('stdout', [0x82, 0xac])]);
+                      result.replaced = await finish(replaced, [frame('stdout', [0x82, 0xac])]);
 
                       const reset = await start('utf8');
                       feed({ frames: [frame('stdout', [0xe2])] });
                       reset.child.stdout.setEncoding('utf8');
-                      result.reset = finish(reset, [frame('stdout', [0x82, 0xac])]);
+                      result.reset = await finish(reset, [frame('stdout', [0x82, 0xac])]);
 
                       for (const [name, encoding] of [['default', undefined], ['null', null], ['empty', '']]) {
                         const defaults = await start(encoding);
                         feed({ frames: [frame('stdout', [0xe2])] });
-                        result[name] = finish(defaults, [frame('stdout', [0x82, 0xac])]);
+                        result[name] = await finish(defaults, [frame('stdout', [0x82, 0xac])]);
                       }
                       result.closedSessions = closedSessions();
                       globalThis.__pipe_decoder_result = result;
@@ -44629,10 +45087,10 @@ globalThis.__spawn_abort_result = result;
                     ["stdout", "data", "A"],
                     ["stdout", "data", "€B"],
                     ["stderr", "data", "🚀"],
-                    ["stdout", "end"],
-                    ["stderr", "data", "\u{fffd}"],
-                    ["stderr", "end"],
                     ["exit", 0, null],
+                    ["stderr", "data", "\u{fffd}"],
+                    ["stdout", "end"],
+                    ["stderr", "end"],
                     ["close", 0, null]
                 ])
             );
@@ -44641,10 +45099,10 @@ globalThis.__spawn_abort_result = result;
                 actual["base64"]["events"],
                 serde_json::json!([
                     ["stdout", "data", "AQID"],
+                    ["exit", 0, null],
                     ["stdout", "data", "BAU="],
                     ["stdout", "end"],
                     ["stderr", "end"],
-                    ["exit", 0, null],
                     ["close", 0, null]
                 ])
             );
@@ -44657,10 +45115,9 @@ globalThis.__spawn_abort_result = result;
             assert_eq!(actual["rejected"]["stdout"], serde_json::json!(["€"]));
             assert_eq!(actual["sameStream"], true);
             assert_eq!(actual["replaced"]["stdout"], serde_json::json!(["82ac"]));
-            assert_eq!(
-                actual["reset"]["stdout"],
-                serde_json::json!(["\u{fffd}\u{fffd}"])
-            );
+            // Reapplying the current encoding must retain an incomplete
+            // character in the shared Readable decoder.
+            assert_eq!(actual["reset"]["stdout"], serde_json::json!(["€"]));
             for name in ["default", "null", "empty"] {
                 assert_eq!(actual[name]["stdout"], serde_json::json!(["€"]), "{name}");
             }
@@ -44683,9 +45140,15 @@ globalThis.__spawn_abort_result = result;
                     "{name}: {events:?}"
                 );
                 assert_eq!(
-                    &events[events.len() - 2..],
+                    events.iter().filter(|event| event[0] == "exit").count(),
+                    1,
+                    "{name}"
+                );
+                assert_eq!(
+                    &events[events.len() - 3..],
                     &[
-                        serde_json::json!(["exit", 0, null]),
+                        serde_json::json!(["stdout", "end"]),
+                        serde_json::json!(["stderr", "end"]),
                         serde_json::json!(["close", 0, null]),
                     ],
                     "{name}"
