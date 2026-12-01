@@ -466,6 +466,60 @@ fn resume_with_picker_selects_session_with_override_input() {
 }
 
 #[test]
+fn resume_and_continue_share_the_order_of_all_logical_sessions() {
+    let _lock = session_picker_lock();
+    let harness = TestHarness::new("resume_and_continue_share_the_order_of_all_logical_sessions");
+    let base_dir = harness.temp_path("sessions");
+    let cwd = harness.temp_path("project");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let _guard = CurrentDirGuard::new(&cwd);
+
+    // Force a true tie, including file sizes. Numbering must be independent
+    // of filesystem enumeration, hash map iteration and duplicate copies.
+    let tied_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for number in (0..22).rev() {
+        let name = format!("history-{number:02}.jsonl");
+        let id = format!("session-{number:02}");
+        let path = write_session_file(&base_dir, &cwd, &name, &id);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(tied_time)
+            .unwrap();
+    }
+    let duplicate = write_session_file(&base_dir, &cwd, "copy.jsonl", "session-00");
+    std::fs::File::options()
+        .write(true)
+        .open(&duplicate)
+        .unwrap()
+        .set_modified(tied_time)
+        .unwrap();
+
+    let rows = list_sessions_for_project(&cwd, Some(&base_dir));
+    assert_eq!(rows.len(), 22);
+    assert_eq!(rows[0].path, duplicate);
+    let latest = run_async(Session::recent_session_path_in_dir(Some(&base_dir)))
+        .expect("continue")
+        .expect("existing session");
+    assert_eq!(latest, PathBuf::from(&duplicate));
+
+    for (selection, expected_id) in [(1, "session-00"), (2, "session-01"), (22, "session-21")] {
+        let picked = run_async(Session::resume_with_picker(
+            Some(&base_dir),
+            &Config::default(),
+            Some(selection.to_string()),
+        ))
+        .expect("resume numbered session");
+        assert_eq!(picked.header.id, expected_id);
+        assert_eq!(
+            picked.path.as_deref(),
+            Some(Path::new(&rows[selection - 1].path))
+        );
+    }
+}
+
+#[test]
 fn session_new_resume_uses_config_session_picker_input() {
     let _lock = session_picker_lock();
     let harness = TestHarness::new("session_new_resume_uses_config_session_picker_input");

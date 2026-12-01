@@ -85,6 +85,39 @@ pub struct SessionMeta {
     pub name: Option<String>,
 }
 
+/// Pick one representative per logical session. Mixed-backend copies and
+/// alternate path spellings can carry the same header ID.
+pub(crate) fn picker_rows(
+    rows: impl Iterator<Item = SessionMeta>,
+) -> (Vec<SessionMeta>, HashMap<String, Vec<String>>) {
+    let mut result: Vec<_> = rows.collect();
+    result.sort_unstable_by(SessionMeta::resume_order);
+    let mut seen = HashSet::new();
+    let mut alternates = HashMap::<String, Vec<String>>::new();
+    result.retain(|row| {
+        if row.id.is_empty() || seen.insert(row.id.clone()) {
+            true
+        } else {
+            alternates
+                .entry(row.id.clone())
+                .or_default()
+                .push(row.path.clone());
+            false
+        }
+    });
+    (result, alternates)
+}
+
+impl SessionMeta {
+    pub(crate) fn resume_order(a: &Self, b: &Self) -> std::cmp::Ordering {
+        b.last_modified_ms
+            .cmp(&a.last_modified_ms)
+            .then_with(|| b.message_count.cmp(&a.message_count))
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionIndexRefreshSummary {
     pub scanned_files: usize,

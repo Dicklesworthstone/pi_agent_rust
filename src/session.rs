@@ -4344,6 +4344,7 @@ impl Session {
         config: &Config,
         picker_input_override: Option<String>,
     ) -> Result<Self> {
+        const PAGE_SIZE: usize = 20;
         let is_interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let mut picker_input_override = picker_input_override;
         // The interactive session picker is part of the TUI front-end. Without
@@ -4409,39 +4410,45 @@ impl Session {
             "Failed to refresh session metadata in index during picker refresh",
         );
         merge_scanned_session_entries(&mut by_path, scanned.entries);
-        let mut entries = by_path
-            .into_values()
-            .filter(|entry| workspace.matches(&entry.cwd))
-            .collect::<Vec<_>>();
+        let (mut entries, alternates) = crate::session_index::picker_rows(
+            by_path
+                .into_values()
+                .filter(|entry| workspace.matches(&entry.cwd))
+                .map(SessionPickEntry::into_meta),
+        );
 
         if entries.is_empty() {
             return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
         }
-
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_modified_ms));
-        let max_entries = 20usize.min(entries.len());
-        let mut entries = entries.into_iter().take(max_entries).collect::<Vec<_>>();
 
         let console = PiConsole::new();
         console.render_info("Select a session to resume:");
 
         let headers = ["#", "Timestamp", "Messages", "Name", "Path"];
 
-        let mut attempts = 0;
+        let mut page = 0usize;
+        let mut invalid_selections = 0;
         loop {
             if entries.is_empty() {
                 console.render_warning("No resumable sessions available. Starting a new session.");
                 return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
             }
 
+            let last_page = (entries.len() - 1) / PAGE_SIZE;
+            page = page.min(last_page);
             let mut rows: Vec<Vec<String>> = Vec::new();
-            for (idx, entry) in entries.iter().enumerate() {
+            for (idx, entry) in entries
+                .iter()
+                .enumerate()
+                .skip(page * PAGE_SIZE)
+                .take(PAGE_SIZE)
+            {
                 rows.push(vec![
                     format!("{}", idx + 1),
                     entry.timestamp.clone(),
                     entry.message_count.to_string(),
                     entry.name.clone().unwrap_or_else(|| entry.id.clone()),
-                    entry.path.display().to_string(),
+                    entry.path.clone(),
                 ]);
             }
             let row_refs: Vec<Vec<&str>> = rows
@@ -4450,14 +4457,18 @@ impl Session {
                 .collect();
             console.render_table(&headers, &row_refs);
 
-            attempts += 1;
-            if attempts > 3 {
+            if invalid_selections >= 3 {
                 console.render_warning("No selection made. Starting a new session.");
                 return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
             }
 
+            let navigation = if last_page > 0 {
+                ", n/p to change page"
+            } else {
+                ""
+            };
             print!(
-                "Enter selection (1-{}, blank to start new): ",
+                "Enter selection (1-{}{navigation}, blank to start new): ",
                 entries.len()
             );
             let _ = std::io::stdout().flush();
@@ -4475,49 +4486,72 @@ impl Session {
                 return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
             }
 
+            if input.eq_ignore_ascii_case("n") || input.eq_ignore_ascii_case("p") {
+                page = if input.eq_ignore_ascii_case("n") {
+                    (page + 1).min(last_page)
+                } else {
+                    page.saturating_sub(1)
+                };
+                continue;
+            }
             match input.parse::<usize>() {
                 Ok(selection) if selection > 0 && selection <= entries.len() => {
                     let selected = &entries[selection - 1];
-                    match Self::open(selected.path.to_string_lossy().as_ref()).await {
-                        Ok(mut session) => {
-                            session.session_dir = Some(base_dir.clone());
-                            return Ok(session);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                path = %selected.path.display(),
-                                error = %err,
-                                "Failed to open selected session while resuming"
-                            );
-                            prune_session_index_path(
-                                &session_index,
-                                &selected.path,
-                                "Failed to prune unreadable selected session after picker open failure",
-                            );
-                            entries.remove(selection - 1);
-
-                            if is_interactive {
-                                console.render_warning(
-                                    "Selected session could not be opened. Pick another session.",
-                                );
-                                continue;
-                            }
-
-                            console.render_warning(
-                                "Selected session could not be opened. Starting a new session.",
-                            );
-                            return Ok(Self::create_with_dir_and_store(
-                                Some(base_dir.clone()),
-                                store_kind,
-                            ));
-                        }
+                    if let Some(session) =
+                        Self::open_picker_choice(selected, &alternates, &base_dir).await
+                    {
+                        return Ok(session);
                     }
+                    entries.remove(selection - 1);
+                    if is_interactive {
+                        console.render_warning(
+                            "Selected session could not be opened. Pick another session.",
+                        );
+                        continue;
+                    }
+                    console.render_warning(
+                        "Selected session could not be opened. Starting a new session.",
+                    );
+                    return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
                 }
                 _ => {
+                    invalid_selections += 1;
                     console.render_warning("Invalid selection. Try again.");
                 }
             }
         }
+    }
+
+    /// Reopen the selected logical session even if a physical copy has
+    /// disappeared since discovery. A replacement file belongs to its new ID.
+    pub(crate) async fn open_picker_choice(
+        selected: &crate::session_index::SessionMeta,
+        alternates: &HashMap<String, Vec<String>>,
+        base_dir: &Path,
+    ) -> Option<Self> {
+        let index = SessionIndex::for_sessions_root(base_dir);
+        let paths = std::iter::once(&selected.path)
+            .chain(alternates.get(&selected.id).into_iter().flatten());
+        for path in paths {
+            match Self::open(path).await {
+                Ok(mut session) if selected.id.is_empty() || session.header.id == selected.id => {
+                    session.session_dir = Some(base_dir.to_path_buf());
+                    return Some(session);
+                }
+                Ok(_) => {
+                    tracing::warn!(%path, "Selected session file was replaced after discovery");
+                }
+                Err(error) => {
+                    tracing::warn!(%path, %error, "Failed to open selected session while resuming");
+                    prune_session_index_path(
+                        &index,
+                        Path::new(path),
+                        "Failed to prune unreadable selected session after picker open failure",
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// Create an in-memory (ephemeral) session.
@@ -5451,32 +5485,35 @@ impl Session {
         let mut candidates = by_path
             .into_values()
             .filter(|entry| workspace.matches(&entry.cwd))
+            .map(SessionPickEntry::into_meta)
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|entry| std::cmp::Reverse(entry.last_modified_ms));
+        // Keep every physical copy here: a read-only recovered copy must
+        // not hide another writable copy during automatic continuation.
+        candidates.sort_unstable_by(crate::session_index::SessionMeta::resume_order);
 
-        for entry in &candidates {
-            match Self::open(entry.path.to_string_lossy().as_ref()).await {
+        for entry in candidates {
+            match Self::open(&entry.path).await {
                 Ok(session) if session.source_integrity_failed => {
                     // Explicit open still permits inspection of recovered rows. Automatic
                     // continuation must choose a session whose next turn can be persisted.
                     tracing::warn!(
-                        path = %entry.path.display(),
+                        path = %entry.path,
                         "Skipping recovered read-only session while continuing"
                     );
                 }
                 Ok(mut session) => {
                     session.session_dir = Some(base_dir.clone());
-                    return Ok(Some((session, entry.path.clone())));
+                    return Ok(Some((session, PathBuf::from(entry.path))));
                 }
                 Err(err) => {
                     tracing::warn!(
-                        path = %entry.path.display(),
+                        path = %entry.path,
                         error = %err,
                         "Skipping unreadable session candidate while continuing"
                     );
                     prune_session_index_path(
                         &index,
-                        &entry.path,
+                        Path::new(&entry.path),
                         "Failed to prune unreadable session after resume candidate open failure",
                     );
                 }
@@ -7754,6 +7791,19 @@ struct SessionPickEntry {
 }
 
 impl SessionPickEntry {
+    fn into_meta(self) -> crate::session_index::SessionMeta {
+        crate::session_index::SessionMeta {
+            path: self.path.display().to_string(),
+            id: self.id,
+            cwd: self.cwd,
+            timestamp: self.timestamp,
+            message_count: self.message_count,
+            last_modified_ms: self.last_modified_ms,
+            size_bytes: self.size_bytes,
+            name: self.name,
+        }
+    }
+
     fn from_meta(meta: crate::session_index::SessionMeta) -> Self {
         Self {
             path: PathBuf::from(meta.path),
@@ -16384,6 +16434,40 @@ mod tests {
         assert!(scanned.entries.is_empty());
         assert!(scanned.refreshed_entries.is_empty());
         assert_eq!(scanned.failed_paths, vec![path]);
+    }
+
+    #[test]
+    fn picker_opens_another_copy_when_preferred_paths_disappear_or_change_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let remaining = root.path().join("remaining.jsonl");
+        let replaced = root.path().join("replaced.jsonl");
+        let missing = root.path().join("missing.jsonl");
+        for path in [&remaining, &replaced] {
+            let header = SessionHeader::new();
+            std::fs::write(
+                path,
+                format!("{}\n", serde_json::to_string(&header).unwrap()),
+            )
+            .unwrap();
+        }
+        let mut selected = crate::session_index::build_meta_from_file(&remaining).unwrap();
+        selected.path = missing.display().to_string();
+        let alternates = HashMap::from([(
+            selected.id.clone(),
+            vec![
+                replaced.display().to_string(),
+                remaining.display().to_string(),
+            ],
+        )]);
+        let opened = run_async(Session::open_picker_choice(
+            &selected,
+            &alternates,
+            root.path(),
+        ))
+        .expect("open the surviving copy with the selected ID");
+        assert_eq!(opened.header.id, selected.id);
+        assert_eq!(opened.path.as_deref(), Some(remaining.as_path()));
+        assert_eq!(opened.session_dir.as_deref(), Some(root.path()));
     }
 
     /// `--continue` on a surface that builds from a PATH must land on exactly
