@@ -67,6 +67,41 @@ struct DisplayedPlan {
     review: SessionPlanReview,
 }
 
+/// Model ownership follows both the Session incarnation and its selected
+/// plan context. Branch navigation keeps the Session and often the model,
+/// while retiring the departing branch's automatic role changes.
+struct PlanModelOrigin {
+    session: crate::extensions::SessionActionOrigin,
+    context: Option<crate::plan::PlanContextOrigin>,
+}
+
+impl PlanModelOrigin {
+    fn capture(handle: &AgentSessionHandle) -> Self {
+        Self {
+            session: handle
+                .session()
+                .session_action_admission_gate()
+                .capture_origin(),
+            context: handle.session().agent.plan_state().context_origin(),
+        }
+    }
+
+    fn is_current(&self, handle: &AgentSessionHandle) -> bool {
+        handle
+            .session()
+            .session_action_admission_gate()
+            .origin_source()
+            .accepts(&self.session)
+            && self.context.as_ref().is_some_and(|context| {
+                handle
+                    .session()
+                    .agent
+                    .plan_state()
+                    .accepts_context_origin(context)
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModelSelection {
     provider: String,
@@ -88,34 +123,20 @@ impl ModelSelection {
         format!("{}/{}:{}", self.provider, self.model, self.thinking)
     }
 
-    fn is_current(
-        &self,
-        handle: &AgentSessionHandle,
-        origin: &crate::extensions::SessionActionOrigin,
-    ) -> bool {
-        handle
-            .session()
-            .session_action_admission_gate()
-            .origin_source()
-            .accepts(origin)
-            && Self::current(handle) == *self
+    fn is_current(&self, handle: &AgentSessionHandle, origin: &PlanModelOrigin) -> bool {
+        origin.is_current(handle) && Self::current(handle) == *self
     }
 }
 
 struct PlanModelRestore {
-    origin: crate::extensions::SessionActionOrigin,
+    origin: PlanModelOrigin,
     previous: ModelSelection,
     planner: ModelSelection,
 }
 
 impl PlanModelRestore {
     async fn still_owned(&self, handle: &AgentSessionHandle) -> Result<bool> {
-        if !handle
-            .session()
-            .session_action_admission_gate()
-            .origin_source()
-            .accepts(&self.origin)
-        {
+        if !self.origin.is_current(handle) {
             return Ok(false);
         }
         let current = ModelSelection::current(handle);
@@ -160,7 +181,7 @@ pub struct PlanController {
     disabled_providers: Vec<String>,
     scope_overrides: Vec<crate::config::ModelScopeOverride>,
     model_restore: Option<PlanModelRestore>,
-    pending_model_selection: Option<(crate::extensions::SessionActionOrigin, ModelSelection)>,
+    pending_model_selection: Option<(PlanModelOrigin, ModelSelection)>,
 }
 
 impl PlanController {
@@ -315,10 +336,7 @@ impl PlanController {
         if matches!(change.persistence, PlanPersistence::Unconfirmed { .. }) {
             if entering && self.model_spec.is_some() {
                 self.pending_model_selection = Some((
-                    handle
-                        .session()
-                        .session_action_admission_gate()
-                        .capture_origin(),
+                    PlanModelOrigin::capture(handle),
                     ModelSelection::current(handle),
                 ));
             }
@@ -345,10 +363,7 @@ impl PlanController {
             || ModelSelection::current(handle),
             |restore| restore.previous.clone(),
         );
-        let origin = handle
-            .session()
-            .session_action_admission_gate()
-            .capture_origin();
+        let origin = PlanModelOrigin::capture(handle);
         let selection = resolve_plan_model(
             handle,
             spec,
@@ -357,16 +372,17 @@ impl PlanController {
         )
         .await;
         let result = match selection {
-            Ok(selection) => {
+            Ok(selection) if origin.is_current(handle) => {
                 handle
                     .set_plan_role_model(
                         &selection.provider,
                         &selection.model,
                         selection.thinking,
-                        &origin,
+                        &origin.session,
                     )
                     .await
             }
+            Ok(_) => Ok(false),
             Err(error) => Err(error),
         };
         match result {
@@ -432,7 +448,7 @@ impl PlanController {
                 &previous.provider,
                 &previous.model,
                 previous.thinking,
-                &restore.origin,
+                &restore.origin.session,
             )
             .await
         {

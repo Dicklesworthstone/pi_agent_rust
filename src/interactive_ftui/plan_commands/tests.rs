@@ -807,6 +807,115 @@ fn a_replaced_session_never_receives_the_previous_sessions_restore() {
 }
 
 #[test]
+fn branch_navigation_retry_and_user_rewind_retire_execution_model_restoration() {
+    for navigation in ["tree", "retry", "rewind"] {
+        let (mut handle, events) = role_fixture(Session::in_memory(), false);
+        let mut controller = role_controller();
+        run(controller.execute(&mut handle, "enter")).unwrap();
+        let planner = ModelSelection::current(&handle);
+        let origin = handle
+            .session()
+            .session_action_admission_gate()
+            .capture_origin();
+        let store = handle.session_store();
+        let (target, user) = {
+            let mut session = store.try_lock().unwrap();
+            let target = session.leaf_id().unwrap().to_string();
+            let user = session.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text("revise this branch".to_string()),
+                timestamp: Some(0),
+            });
+            (target, user)
+        };
+        match navigation {
+            "tree" => run(handle.switch_to_entry(&target)).unwrap(),
+            "retry" => {
+                let input = run(handle.prepare_retry_content()).unwrap();
+                assert!(
+                    matches!(input, crate::model::UserContent::Text(text) if text == "revise this branch")
+                );
+            }
+            "rewind" => {
+                let prepared = run(handle.rewind_to_user_message(&user)).unwrap();
+                assert_eq!(prepared.text, "revise this branch");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(store.try_lock().unwrap().leaf_id(), Some(target.as_str()));
+        assert_eq!(ModelSelection::current(&handle), planner);
+        assert!(
+            handle
+                .session()
+                .session_action_admission_gate()
+                .origin_source()
+                .accepts(&origin),
+            "navigation must not retire unrelated Session action origins"
+        );
+        let output = run(controller.execute(&mut handle, "off")).unwrap();
+        assert!(!output.contains("Restored execution model"), "{navigation}");
+        assert_eq!(ModelSelection::current(&handle), planner, "{navigation}");
+        assert!(controller.model_restore.is_none());
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn appends_current_leaf_navigation_and_rejected_targets_preserve_model_restoration() {
+    let (mut handle, events) = role_fixture(Session::in_memory(), false);
+    let original = ModelSelection::current(&handle);
+    let mut controller = role_controller();
+    run(controller.execute(&mut handle, "enter")).unwrap();
+    let _ = run(handle.mark_checkpoint("continuing plan", None)).unwrap();
+    let leaf = handle
+        .session_store()
+        .try_lock()
+        .unwrap()
+        .leaf_id()
+        .unwrap()
+        .to_string();
+    run(handle.switch_to_entry(&leaf)).unwrap();
+    assert!(run(handle.switch_to_entry("missing-entry")).is_err());
+    let output = run(controller.execute(&mut handle, "off")).unwrap();
+    assert!(output.contains("Restored execution model"));
+    assert_eq!(ModelSelection::current(&handle), original);
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn failed_branch_persistence_preserves_plan_model_ownership() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut stored = Session::in_memory();
+    stored.path = Some(temp.path().join("session.jsonl"));
+    let (mut handle, events) = role_fixture(stored, true);
+    let mut controller = role_controller();
+    run(controller.execute(&mut handle, "enter")).unwrap();
+    let planner = ModelSelection::current(&handle);
+    let store = handle.session_store();
+    let (target, source) = {
+        let mut session = store.try_lock().unwrap();
+        let target = session.leaf_id().unwrap().to_string();
+        let source = session.append_custom_entry("continuing plan".to_string(), None);
+        session.path = Some(temp.path().to_path_buf());
+        (target, source)
+    };
+    assert!(run(handle.switch_to_entry(&target)).is_err_and(|error| error.is_session_persistence()));
+    assert_eq!(store.try_lock().unwrap().leaf_id(), Some(source.as_str()));
+    assert_eq!(ModelSelection::current(&handle), planner);
+    let output = run(controller.execute(&mut handle, "status")).unwrap();
+    assert!(output.contains("Provider access is blocked"));
+    assert!(controller.model_restore.is_some());
+    assert!(
+        run(controller
+            .model_restore
+            .as_ref()
+            .unwrap()
+            .still_owned(&handle))
+        .unwrap()
+    );
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn an_invalid_plan_role_never_picks_an_unrelated_catalog_model() {
     let (mut handle, events) = role_fixture(Session::in_memory(), false);
     let original = ModelSelection::current(&handle);
@@ -995,6 +1104,51 @@ fn a_replaced_session_never_receives_a_deferred_planning_selection() {
     run(controller.execute(&mut second, "save")).unwrap();
     assert_eq!(second.model().0, "openai");
     assert!(controller.pending_model_selection.is_none());
+}
+
+#[test]
+fn deferred_planning_selection_survives_appends_but_not_a_branch_departure() {
+    for change_branch in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let mut stored = Session::in_memory();
+        stored.path = Some(path.clone());
+        let (mut handle, events) = role_fixture(stored, true);
+        let blocker = temp.path().join("not-a-directory");
+        std::fs::write(&blocker, b"sentinel").unwrap();
+        let store = handle.session_store();
+        store.try_lock().unwrap().path = Some(blocker.join("session.jsonl"));
+        let mut controller = role_controller();
+        run(controller.execute(&mut handle, "enter")).unwrap();
+        assert!(controller.pending_model_selection.is_some());
+        let original = ModelSelection::current(&handle);
+        let target = {
+            let mut session = store.try_lock().unwrap();
+            let target = session.leaf_id().unwrap().to_string();
+            session.append_custom_entry("continuing plan".to_string(), None);
+            session.path = Some(path);
+            target
+        };
+        if change_branch {
+            run(handle.switch_to_entry(&target)).unwrap();
+        } else {
+            let _ = run(handle.mark_checkpoint("continuing plan", None)).unwrap();
+        }
+        assert_eq!(ModelSelection::current(&handle), original);
+        assert_eq!(
+            handle.session().agent.plan_state().mode(),
+            PlanMode::Planning
+        );
+        let output = run(controller.execute(&mut handle, "save")).unwrap();
+        assert_eq!(output.contains("Planning model:"), !change_branch);
+        assert_eq!(
+            handle.model().0,
+            if change_branch { "openai" } else { "anthropic" }
+        );
+        assert!(controller.pending_model_selection.is_none());
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(blocker).unwrap(), b"sentinel");
+    }
 }
 
 #[test]
