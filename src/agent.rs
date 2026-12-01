@@ -18856,7 +18856,7 @@ mod extensions_integration_tests {
 #[cfg(test)]
 mod abort_tests {
     use super::*;
-    use crate::session::Session;
+    use crate::session::{Session, SessionMessage};
     use crate::tools::{Tool, ToolOutput, ToolRegistry, ToolUpdate};
     use asupersync::runtime::RuntimeBuilder;
     use async_trait::async_trait;

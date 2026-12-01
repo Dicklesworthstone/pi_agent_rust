@@ -112,7 +112,7 @@ pub struct AssistantMessage {
 ///
 /// Text borrows only its newly visible suffix. Media is a whole block emitted
 /// once; surfaces apply their existing media rendering and disclosure policy.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AssistantContentDelta<'a> {
     Text(&'a str),
     Thinking(&'a str),
@@ -352,7 +352,7 @@ pub struct StopDetails {
 // ============================================================================
 
 /// A content block in a message.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ContentBlock {
     /// Plain text content.
@@ -378,7 +378,7 @@ pub enum ContentBlock {
 }
 
 /// Text content block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextContent {
     pub text: String,
@@ -396,7 +396,7 @@ impl TextContent {
 }
 
 /// Thinking/reasoning content block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingContent {
     pub thinking: String,
@@ -405,7 +405,7 @@ pub struct ThinkingContent {
 }
 
 /// Image content block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageContent {
     pub data: String, // Base64 encoded
@@ -420,7 +420,7 @@ pub struct ImageContent {
 /// (usually the file name) that survives into the text placeholder providers
 /// without a media path receive. Providers serialize supported media natively;
 /// see [`MediaContent::placeholder`] for the unsupported-media representation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaContent {
     pub data: String, // Base64 encoded
@@ -531,14 +531,14 @@ pub fn format_media_size(bytes: u64) -> String {
 ///
 /// The `data` field is provider-controlled and not intended for user display;
 /// it is preserved on round-trip so cross-provider replays stay faithful.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedThinkingContent {
     pub data: String,
 }
 
 /// Tool call content block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub id: String,
