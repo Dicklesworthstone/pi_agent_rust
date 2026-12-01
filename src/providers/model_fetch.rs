@@ -2517,8 +2517,8 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         .iter()
         .filter(|row| !is_morse || row.model_type.as_str() == Some("chat"))
         .collect();
-    let models = normalize_model_ids(provider, rows.iter().map(|row| row.id.clone()))
-        .map_err(|error| {
+    let models =
+        normalize_model_ids(provider, rows.iter().map(|row| row.id.clone())).map_err(|error| {
             Error::api(format!(
                 "invalid /v1/models catalog for {provider:?}: {error}"
             ))
@@ -4054,10 +4054,7 @@ mod tests {
             {"id":"unknown-type","type":"future"}
         ]}"#;
         let morse = parse_openai_model_catalog("morse", body).expect("Morse catalog");
-        assert_eq!(
-            morse.models,
-            vec!["qwen/qwen3-coder", "z-ai/glm-5.3"]
-        );
+        assert_eq!(morse.models, vec!["qwen/qwen3-coder", "z-ai/glm-5.3"]);
         assert_eq!(
             morse.reasoning_levels["z-ai/glm-5.3"].levels,
             vec![

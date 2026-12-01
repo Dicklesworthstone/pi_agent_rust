@@ -4527,7 +4527,8 @@ mod tests {
         ] {
             let body = request(&morse, level);
             assert_eq!(
-                body.get("reasoning_effort").and_then(serde_json::Value::as_str),
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
                 expected_effort,
                 "Morse must use the plain effort field at {level:?}"
             );
@@ -4541,24 +4542,30 @@ mod tests {
             .with_provider_name("custom")
             .with_base_url("https://inference.trymorse.ai/v1")
             .with_reasoning(true);
-        assert!(request(&unrelated, ThinkingLevel::High)
-            .get("reasoning_effort")
-            .is_none());
+        assert!(
+            request(&unrelated, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
         let not_reasoning = OpenAIProvider::new("some-model")
             .with_provider_name("morse")
             .with_reasoning(false);
-        assert!(request(&not_reasoning, ThinkingLevel::High)
-            .get("reasoning_effort")
-            .is_none());
+        assert!(
+            request(&not_reasoning, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
 
         // A configured provider/model capability opt-out wins over the preset.
         let disabled = morse.with_compat(Some(CompatConfig {
             supports_reasoning_effort: Some(false),
             ..Default::default()
         }));
-        assert!(request(&disabled, ThinkingLevel::High)
-            .get("reasoning_effort")
-            .is_none());
+        assert!(
+            request(&disabled, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
     }
 
     #[test]
