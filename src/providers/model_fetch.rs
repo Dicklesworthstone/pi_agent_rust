@@ -2388,6 +2388,32 @@ where
     deserializer.deserialize_seq(RowsVisitor)
 }
 
+/// Morse exposes a public catalog at its built-in endpoint and an
+/// account-specific view when authenticated. Custom routes keep their
+/// configured authentication contract.
+fn catalog_bearer_token<'a>(
+    provider: &str,
+    api_key: &'a str,
+    route: &ModelCatalogProviderConfig,
+) -> Result<Option<&'a str>> {
+    if !route.auth_header || custom_authorization_header(route).is_some() {
+        return Ok(None);
+    }
+    if !api_key.trim().is_empty() {
+        return Ok(Some(api_key.trim()));
+    }
+    if provider.eq_ignore_ascii_case("morse")
+        && provider_routing_defaults("morse").is_some_and(|defaults| {
+            defaults.base_url == route.base_url && defaults.api == route.api
+        })
+    {
+        return Ok(None);
+    }
+    Err(Error::api(
+        "no api_key supplied; skipping live provider model fetch",
+    ))
+}
+
 async fn fetch_live_models(
     provider: &str,
     api_key: &str,
@@ -2395,13 +2421,7 @@ async fn fetch_live_models(
 ) -> Result<DiscoveredModels> {
     let provider = validate_provider_id(provider)?;
     validate_route_headers(route)?;
-    let custom_authorization = custom_authorization_header(route);
-
-    if route.auth_header && custom_authorization.is_none() && api_key.trim().is_empty() {
-        return Err(Error::api(
-            "no api_key supplied; skipping live provider model fetch",
-        ));
-    }
+    let bearer = catalog_bearer_token(provider, api_key, route)?;
 
     let url = openai_compat_models_url(&route.base_url, &route.api).ok_or_else(|| {
         Error::api(format!(
@@ -2411,8 +2431,8 @@ async fn fetch_live_models(
 
     let client = Client::new();
     let mut request = client.get(&url).header("Accept", "application/json");
-    if route.auth_header && custom_authorization.is_none() {
-        request = request.try_header("Authorization", format!("Bearer {}", api_key.trim()))?;
+    if let Some(token) = bearer {
+        request = request.try_header("Authorization", format!("Bearer {token}"))?;
     }
     for (name, value) in sorted_route_headers(route) {
         if name.eq_ignore_ascii_case("Authorization") && value.trim().is_empty() {
@@ -2656,6 +2676,30 @@ mod tests {
             headers: HashMap::new(),
             auth_header: defaults.auth_header,
         }
+    }
+
+    #[test]
+    fn morse_catalog_allows_public_and_account_specific_discovery() {
+        let mut route = built_in_route("morse");
+        assert!(
+            route.auth_header,
+            "inference still needs a bearer credential"
+        );
+        assert_eq!(
+            openai_compat_models_url(&route.base_url, &route.api).as_deref(),
+            Some("https://inference.trymorse.ai/v1/models")
+        );
+        assert_eq!(catalog_bearer_token("morse", "", &route).unwrap(), None);
+        assert_eq!(
+            catalog_bearer_token("MORSE", " account-key ", &route).unwrap(),
+            Some("account-key")
+        );
+        route.base_url = "https://custom.example/v1".to_string();
+        assert!(catalog_bearer_token("morse", "", &route).is_err());
+        route
+            .headers
+            .insert("Authorization".to_string(), "custom".to_string());
+        assert_eq!(catalog_bearer_token("morse", "", &route).unwrap(), None);
     }
 
     fn test_catalog_route(base_url: &str) -> ModelCatalogProviderConfig {

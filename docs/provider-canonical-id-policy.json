@@ -375,6 +375,11 @@
         "source": "models.dev"
       },
       {
+        "canonical_id": "morse",
+        "aliases": [],
+        "source": "Pi runtime"
+      },
+      {
         "canonical_id": "nano-gpt",
         "aliases": [
           "nanogpt"
@@ -746,7 +751,7 @@
     }
   ],
   "summary": {
-    "total_canonical_ids": 103,
+    "total_canonical_ids": 104,
     "total_aliases": 62,
     "retired_provider_ids": 1,
     "normalization": "trim + case-insensitive registered canonical-or-alias match"

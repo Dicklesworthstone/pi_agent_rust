@@ -333,6 +333,13 @@ Implementation: `src/providers/openai_deepseek.rs`, integrated by
 and source-reviewed; DSR execution was unavailable in the implementation
 environment, so a passing quality gate is not claimed.
 
+## Morse
+
+Run `pi --fetch-models morse --refresh-models` to list the public catalog.
+With `MORSE_API_KEY` configured, the same command lists models available to
+your account. Select a returned ID with `pi --provider morse --model <id>`.
+Inference uses the API key. [Morse model catalog](https://trymorse.ai/inference/docs/models)
+
 ## Bundled Provider Registry
 
 The canonical list of bundled providers, aliases, auth environment keys, and
@@ -386,6 +393,7 @@ onboarding modes, generated from `PROVIDER_METADATA` in
 | `lucidquery` | LucidQuery | - | `LUCIDQUERY_API_KEY` | openai-compatible preset |
 | `moark` | Moark | - | `MOARK_API_KEY` | openai-compatible preset |
 | `morph` | Morph | - | `MORPH_API_KEY` | openai-compatible preset |
+| `morse` | Morse | - | `MORSE_API_KEY` | openai-compatible preset |
 | `nano-gpt` | NanoGPT | nanogpt | `NANO_GPT_API_KEY` | openai-compatible preset |
 | `nova` | Nova | - | `NOVA_API_KEY` | openai-compatible preset |
 | `novita-ai` | Novita AI | novita | `NOVITA_API_KEY` | openai-compatible preset |
