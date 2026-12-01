@@ -2604,6 +2604,11 @@ fn serialize_conversation_reading(messages: &[Message], include_archive_source: 
     out
 }
 
+// Compaction retains its own generous event allowance independently of the
+// smaller auxiliary input/output caps. Empty previews and post-Done chatter
+// still consume this budget even when they add no summary text.
+const MAX_SUMMARY_STREAM_EVENTS: usize = 262_144;
+
 async fn complete_simple(
     provider: Arc<dyn Provider>,
     system_prompt: &str,
@@ -2642,73 +2647,102 @@ async fn complete_simple(
     let mut stream = provider.stream(&context, &options).await?;
     let mut final_message: Option<AssistantMessage> = None;
     let mut requested_tool = false;
+    let mut response_error = None;
+    let mut event_count = 0usize;
 
     while let Some(event) = stream.next().await {
-        let event = event?;
-        // These requests deliberately expose no tools. Even a provider that
-        // later reports a clean stop cannot turn a tool request into a summary
-        // that is safe to install in place of conversation history.
-        requested_tool |= match &event {
-            crate::model::StreamEvent::ToolCallStart { .. }
-            | crate::model::StreamEvent::ToolCallDelta { .. }
-            | crate::model::StreamEvent::ToolCallEnd { .. } => true,
-            crate::model::StreamEvent::Start { partial } => partial
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolCall(_))),
-            crate::model::StreamEvent::Snapshot { partial, update } => {
-                partial
+        let outcome = event.and_then(|event| {
+            // These requests deliberately expose no tools. Even a provider
+            // that later reports a clean stop cannot turn a tool request into
+            // a summary safe to install in place of conversation history.
+            requested_tool |= match &event {
+                crate::model::StreamEvent::ToolCallStart { .. }
+                | crate::model::StreamEvent::ToolCallDelta { .. }
+                | crate::model::StreamEvent::ToolCallEnd { .. } => true,
+                crate::model::StreamEvent::Start { partial } => partial
                     .content
                     .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
-                    || matches!(
-                        update,
-                        crate::model::StreamUpdate::ToolCallStart { .. }
-                        | crate::model::StreamUpdate::ToolCallDelta { .. }
-                        | crate::model::StreamUpdate::ToolCallEnd { .. }
-                    )
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_))),
+                crate::model::StreamEvent::Snapshot { partial, update } => {
+                    partial
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                        || matches!(
+                            update,
+                            crate::model::StreamUpdate::ToolCallStart { .. }
+                                | crate::model::StreamUpdate::ToolCallDelta { .. }
+                                | crate::model::StreamUpdate::ToolCallEnd { .. }
+                        )
+                }
+                _ => false,
+            };
+            match event {
+                crate::model::StreamEvent::Done { reason, message } => {
+                    if reason == StopReason::Aborted || message.stop_reason == StopReason::Aborted {
+                        return Err(Error::Aborted);
+                    }
+                    if reason == StopReason::Error
+                        || message.stop_reason == StopReason::Error
+                        || message.error_message.is_some()
+                    {
+                        return Err(summary_response_error(message.error_message));
+                    }
+                    // A nonempty token-limit fragment, refusal, or paused turn
+                    // is not a completed checkpoint. Both terminal fields must
+                    // agree before any caller can discard summarized history.
+                    if reason != StopReason::Stop || message.stop_reason != StopReason::Stop {
+                        return Err(Error::api(format!(
+                            "Summarization did not finish cleanly (event: {reason:?}, message: {:?})",
+                            message.stop_reason
+                        )));
+                    }
+                    requested_tool |= message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+                    final_message = Some(message);
+                }
+                crate::model::StreamEvent::Error { reason, error } => {
+                    if reason == StopReason::Aborted || error.stop_reason == StopReason::Aborted {
+                        return Err(Error::Aborted);
+                    }
+                    return Err(summary_response_error(error.error_message));
+                }
+                _ => {}
             }
-            _ => false,
-        };
-        match event {
-            crate::model::StreamEvent::Done { reason, message } => {
-                if reason == StopReason::Aborted || message.stop_reason == StopReason::Aborted {
-                    return Err(Error::Aborted);
-                }
-                if reason == StopReason::Error
-                    || message.stop_reason == StopReason::Error
-                    || message.error_message.is_some()
-                {
-                    return Err(summary_response_error(message.error_message));
-                }
-                // A nonempty token-limit fragment, refusal, or paused turn is
-                // not a completed checkpoint. Both terminal fields must agree
-                // before any caller can discard the summarized history.
-                if reason != StopReason::Stop || message.stop_reason != StopReason::Stop {
-                    return Err(Error::api(format!(
-                        "Summarization did not finish cleanly (event: {reason:?}, message: {:?})",
-                        message.stop_reason
-                    )));
-                }
-                requested_tool |= message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)));
-                final_message = Some(message);
+            Ok(())
+        });
+        if let Err(error) = outcome {
+            if !summary_fallback_allowed(&error) {
+                return Err(error);
             }
-            crate::model::StreamEvent::Error { reason, error } => {
-                if reason == StopReason::Aborted || error.stop_reason == StopReason::Aborted {
-                    return Err(Error::Aborted);
-                }
-                return Err(summary_response_error(error.error_message));
+            // A rejected terminal or raw provider error may precede a durable
+            // accounting failure. Drain before permitting local fallback, and
+            // never let a later clean Done erase the first failed response.
+            if response_error.is_none() {
+                response_error = Some(error);
             }
-            _ => {}
+        }
+        event_count += 1;
+        if event_count > MAX_SUMMARY_STREAM_EVENTS {
+            // Terminal cancellation/accounting failures above keep their
+            // classification. On this early drop accounting may still need
+            // to settle, so exhausting the budget must not authorize fallback.
+            return Err(Error::validation(
+                "PI_COMPACTION_STREAM_LIMIT: summarization exceeded stream event budget",
+            ));
+        }
+        if event_count.is_multiple_of(crate::text_completion::READY_EVENT_BATCH) {
+            crate::text_completion::yield_ready_batch().await;
         }
     }
 
-    // Keep draining after an unexpected tool preview or terminal so that
-    // durable accounting failures remain observable and cannot become local
-    // fallback authorization when the stream settles.
+    if let Some(error) = response_error {
+        return Err(error);
+    }
+    // Only a clean drain can turn a protocol violation into provider failure
+    // eligible for a source-based local fallback.
     if requested_tool {
         return Err(Error::api("Tool-free summarization requested a tool call"));
     }
@@ -7734,7 +7768,10 @@ mod tests {
         use super::*;
         use async_trait::async_trait;
         use futures::Stream;
+        use std::future::Future;
         use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
 
         struct FailingProvider;
 
@@ -7921,6 +7958,118 @@ mod tests {
                 }
                 Ok(Box::pin(futures::stream::iter(events)))
             }
+        }
+
+        struct ReadySummaryProvider {
+            preview_events: usize,
+            preview_failure: Option<fn() -> Error>,
+            terminal_first: bool,
+            terminal: crate::model::StreamEvent,
+            terminal_failure: Option<fn() -> Error>,
+            polls: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+            calls: AtomicUsize,
+        }
+
+        impl ReadySummaryProvider {
+            fn new(preview_events: usize) -> Self {
+                Self {
+                    preview_events,
+                    preview_failure: None,
+                    terminal_first: false,
+                    terminal: crate::model::StreamEvent::Done {
+                        reason: StopReason::Stop,
+                        message: AssistantMessage {
+                            content: vec![ContentBlock::Text(TextContent::new("ready summary"))],
+                            stop_reason: StopReason::Stop,
+                            ..AssistantMessage::default()
+                        },
+                    },
+                    terminal_failure: None,
+                    polls: Arc::new(AtomicUsize::new(0)),
+                    drops: Arc::new(AtomicUsize::new(0)),
+                    calls: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        struct SummaryStreamDrop(Arc<AtomicUsize>);
+
+        impl Drop for SummaryStreamDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[async_trait]
+        impl Provider for ReadySummaryProvider {
+            fn name(&self) -> &str {
+                "test-ready-summary"
+            }
+
+            fn api(&self) -> &str {
+                "test-api"
+            }
+
+            fn model_id(&self) -> &str {
+                "test-model"
+            }
+
+            async fn stream(
+                &self,
+                _context: &Context<'_>,
+                _options: &StreamOptions,
+            ) -> crate::error::Result<
+                Pin<Box<dyn Stream<Item = crate::error::Result<crate::model::StreamEvent>> + Send>>,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let polls = Arc::clone(&self.polls);
+                let drop_guard = SummaryStreamDrop(Arc::clone(&self.drops));
+                let mut remaining = self.preview_events;
+                let preview_failure = self.preview_failure;
+                let mut terminal = Some(self.terminal.clone());
+                let terminal_first = self.terminal_first;
+                let terminal_failure = self.terminal_failure;
+                Ok(Box::pin(futures::stream::poll_fn(move |_| {
+                    let _guard = &drop_guard;
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    if (terminal_first || remaining == 0)
+                        && let Some(event) = terminal.take()
+                    {
+                        return Poll::Ready(Some(
+                            terminal_failure.map_or(Ok(event), |fail| Err(fail())),
+                        ));
+                    }
+                    if remaining > 0 {
+                        remaining -= 1;
+                        let event = match preview_failure {
+                            Some(failure) => Err(failure()),
+                            None => Ok(crate::model::StreamEvent::TextDelta {
+                                content_index: 0,
+                                delta: String::new(),
+                            }),
+                        };
+                        return Poll::Ready(Some(event));
+                    }
+                    Poll::Ready(None)
+                })))
+            }
+        }
+
+        fn finish_ready_summary(
+            future: impl Future<Output = Result<CompactionResult>>,
+        ) -> Result<CompactionResult> {
+            let mut request = std::pin::pin!(future);
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            let max_polls = MAX_SUMMARY_STREAM_EVENTS
+                .div_ceil(crate::text_completion::READY_EVENT_BATCH)
+                + 2;
+            for _ in 0..max_polls {
+                if let Poll::Ready(result) = request.as_mut().poll(&mut cx) {
+                    return result;
+                }
+            }
+            panic!("a ready summary must finish within its stream budget");
         }
 
         fn summary_tool_call() -> crate::model::ToolCall {
@@ -8404,13 +8553,35 @@ mod tests {
                 },
             ];
             run_async(async {
-                for (terminal_tool, preview) in [(false, None), (true, None)]
+                for (reason, terminal_tool, preview) in [
+                    (StopReason::Stop, false, None),
+                    (StopReason::Stop, true, None),
+                ]
+                .into_iter()
+                .chain(
+                    summary_tool_previews()
+                        .into_iter()
+                        .map(|event| (StopReason::Stop, false, Some(event))),
+                )
+                .chain(
+                    [
+                        StopReason::Length,
+                        StopReason::Refusal,
+                        StopReason::PauseTurn,
+                        StopReason::ToolUse,
+                        StopReason::Error,
+                    ]
                     .into_iter()
-                    .chain(
-                        summary_tool_previews()
-                            .into_iter()
-                            .map(|event| (false, Some(event))),
-                    )
+                    .map(|reason| (reason, false, None)),
+                )
+                .chain(std::iter::once((
+                    StopReason::Stop,
+                    false,
+                    Some(crate::model::StreamEvent::Error {
+                        reason: StopReason::Error,
+                        error: AssistantMessage::default(),
+                    }),
+                )))
                 {
                     for failure in failures {
                         for ordered in [false, true] {
@@ -8418,7 +8589,7 @@ mod tests {
                                 terminal_tool,
                                 previews: preview.clone().into_iter().collect(),
                                 trailing_failure: Some(failure),
-                                ..TerminalProvider::new(StopReason::Stop, StopReason::Stop)
+                                ..TerminalProvider::new(reason, StopReason::Stop)
                             });
                             let mut preparation = make_preparation();
                             preparation.is_split_turn = true;
@@ -8500,6 +8671,268 @@ mod tests {
                 .expect("a clean branch summary remains supported");
                 assert_eq!(summary.as_deref(), Some("LLM SUMMARY"));
             });
+        }
+
+        #[test]
+        fn ready_summary_batches_yield_and_preserve_large_successful_completions() {
+            let batch_size = crate::text_completion::READY_EVENT_BATCH;
+            for batches in [0, 3] {
+                let mut provider = ReadySummaryProvider::new(batch_size * batches);
+                let summary = "summary ".repeat(crate::text_completion::MAX_TEXT_BYTES / 8 + 1);
+                if let crate::model::StreamEvent::Done { message, .. } = &mut provider.terminal {
+                    message.content = vec![ContentBlock::Text(TextContent::new(&summary))];
+                }
+                let provider = Arc::new(provider);
+                let mut preparation = make_preparation();
+                preparation.settings.reserve_tokens = 64_000;
+                preparation.messages_to_summarize.push(make_user_text(
+                    &"context ".repeat(AUXILIARY_MAX_INPUT_BYTES / 8 + 1),
+                ));
+                let options = StreamOptions::default();
+                let privacy = CompactionPrivacy::default();
+                let mut request = std::pin::pin!(compact(
+                    preparation,
+                    provider.clone(),
+                    &options,
+                    None,
+                    &privacy,
+                ));
+                let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                for batch in 1..=batches {
+                    assert!(request.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(provider.polls.load(Ordering::SeqCst), batch * batch_size);
+                    assert_eq!(provider.drops.load(Ordering::SeqCst), 0);
+                }
+                let Poll::Ready(Ok(result)) = request.as_mut().poll(&mut cx) else {
+                    panic!("a clean terminal and EOF must complete the summary");
+                };
+                assert!(result.summary.starts_with(&summary));
+                assert!(!result.summary.contains("deterministic fallback"));
+                assert_eq!(result.first_kept_entry_id, "entry-9");
+                assert_eq!(provider.polls.load(Ordering::SeqCst), batches * batch_size + 2);
+                assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[test]
+        fn ready_summary_yields_to_owner_cancellation_and_explicit_abort() {
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("build cancellation runtime");
+            runtime.block_on(async {
+                for explicit_abort in [false, true] {
+                    let owner = crate::agent_cx::AgentCx::from_cx(
+                        runtime.request_cx_with_budget(asupersync::Budget::new()),
+                    );
+                    let (abort, signal) = crate::agent::AbortHandle::new();
+                    let provider = Arc::new(ReadySummaryProvider::new(
+                        crate::text_completion::READY_EVENT_BATCH * 4,
+                    ));
+                    let options = StreamOptions::default();
+                    let privacy = CompactionPrivacy::default();
+                    let mut request = std::pin::pin!(owner.with_current(
+                        crate::text_completion::with_timeout_and_abort(
+                            std::time::Duration::from_secs(30),
+                            Some(&signal),
+                            compact(
+                                make_preparation(),
+                                provider.clone(),
+                                &options,
+                                None,
+                                &privacy,
+                            ),
+                        ),
+                    ));
+                    assert!(futures::poll!(&mut request).is_pending());
+                    assert_eq!(
+                        provider.polls.load(Ordering::SeqCst),
+                        crate::text_completion::READY_EVENT_BATCH
+                    );
+                    if explicit_abort {
+                        abort.abort();
+                    } else {
+                        owner.cancel_with(
+                            asupersync::types::CancelKind::User,
+                            Some("cancel ready compaction"),
+                        );
+                    }
+                    assert!(matches!(
+                        request.await,
+                        Err(crate::text_completion::RequestStop::Cancelled)
+                    ));
+                    assert_eq!(
+                        provider.polls.load(Ordering::SeqCst),
+                        crate::text_completion::READY_EVENT_BATCH,
+                        "cancellation must win without consuming another provider event"
+                    );
+                    assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
+                    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                    assert!(!asupersync::Cx::current().unwrap().is_cancel_requested());
+                    if explicit_abort {
+                        assert!(!owner.is_cancel_requested());
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn summary_event_exhaustion_never_authorizes_local_fallback_even_after_done() {
+            for (terminal_first, failed_previews) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                for (tokens_before, ordered) in
+                    [(80_000, false), (600_000, false), (600_000, true)]
+                {
+                    // Finite overshoot makes a removed event bound fail the
+                    // assertion instead of hanging the regression itself.
+                    let mut provider = ReadySummaryProvider::new(
+                        MAX_SUMMARY_STREAM_EVENTS + crate::text_completion::READY_EVENT_BATCH,
+                    );
+                    provider.terminal_first = terminal_first;
+                    if failed_previews {
+                        provider.preview_failure = Some(|| Error::api("repeated provider error"));
+                    }
+                    let provider = Arc::new(provider);
+                    let mut preparation = make_preparation();
+                    preparation.tokens_before = tokens_before;
+                    preparation.is_split_turn = true;
+                    preparation.turn_prefix_messages = vec![make_user_text("retain this turn")];
+                    preparation.settings.method_order = ordered
+                        .then(|| vec![AutoCompactionMethod::Soft, AutoCompactionMethod::Shake]);
+                    let error = finish_ready_summary(compact_auto(
+                        preparation,
+                        provider.clone(),
+                        &StreamOptions::default(),
+                        None,
+                        &CompactionPrivacy::default(),
+                        CompactionReader {
+                            accepts_images: false,
+                            source_text_budget: Some(8_192),
+                        },
+                    ))
+                    .expect_err("exhaustion must refuse every automatic fallback policy");
+                    assert!(matches!(error, Error::Validation(_)), "{error}");
+                    assert!(error.to_string().contains("PI_COMPACTION_STREAM_LIMIT"));
+                    assert_eq!(
+                        provider.polls.load(Ordering::SeqCst),
+                        MAX_SUMMARY_STREAM_EVENTS + 1
+                    );
+                    assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
+                    assert_eq!(
+                        provider.calls.load(Ordering::SeqCst),
+                        1,
+                        "exhaustion cannot dispatch the second split-summary request"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn summary_event_boundary_accepts_clean_eof_and_preserves_typed_failures() {
+            let provider = Arc::new(ReadySummaryProvider::new(MAX_SUMMARY_STREAM_EVENTS - 1));
+            let result = finish_ready_summary(compact(
+                make_preparation(),
+                provider.clone(),
+                &StreamOptions::default(),
+                None,
+                &CompactionPrivacy::default(),
+            ))
+            .expect("a terminal at the event limit followed by EOF is complete");
+            assert!(result.summary.starts_with("ready summary"));
+            assert_eq!(
+                provider.polls.load(Ordering::SeqCst),
+                MAX_SUMMARY_STREAM_EVENTS + 1
+            );
+            assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
+
+            let mut provider = ReadySummaryProvider::new(3);
+            provider.preview_failure = Some(|| Error::api("failure before clean Done"));
+            let provider = Arc::new(provider);
+            let mut preparation = make_preparation();
+            preparation.tokens_before = 80_000;
+            let error = finish_ready_summary(compact(
+                preparation,
+                provider.clone(),
+                &StreamOptions::default(),
+                None,
+                &CompactionPrivacy::default(),
+            ))
+            .expect_err("a later clean terminal cannot erase an earlier provider failure");
+            assert!(matches!(
+                error,
+                Error::Api(message) if message == "failure before clean Done"
+            ));
+            assert_eq!(provider.polls.load(Ordering::SeqCst), 5);
+            assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
+
+            for failure_kind in [
+                "cost",
+                "abort",
+                "persistence",
+                "terminal",
+                "transport",
+                "length",
+            ] {
+                let mut provider = ReadySummaryProvider::new(MAX_SUMMARY_STREAM_EVENTS);
+                let crate::model::StreamEvent::Done { reason, message } = &mut provider.terminal
+                else {
+                    panic!("ready provider has a Done terminal");
+                };
+                match failure_kind {
+                    "cost" => {
+                        provider.preview_failure = Some(|| Error::api("earlier provider error"));
+                        provider.terminal_failure = Some(|| Error::CostCap {
+                            spent: 2.0,
+                            cap: 1.0,
+                        });
+                    }
+                    "abort" => *reason = StopReason::Aborted,
+                    "persistence" => {
+                        message.error_message = Some(format!(
+                            "{}summary settlement failed",
+                            Error::SESSION_PERSISTENCE_PREFIX
+                        ));
+                    }
+                    "terminal" => {
+                        message.error_message = Some("provider summary failed".to_string());
+                    }
+                    "transport" => {
+                        provider.terminal_failure = Some(|| Error::api("transport failed"));
+                    }
+                    _ => *reason = StopReason::Length,
+                }
+                let provider = Arc::new(provider);
+                let error = finish_ready_summary(compact(
+                    make_preparation(),
+                    provider.clone(),
+                    &StreamOptions::default(),
+                    None,
+                    &CompactionPrivacy::default(),
+                ))
+                .expect_err("a failure beyond the event boundary must never permit fallback");
+                match failure_kind {
+                    "cost" => assert!(matches!(
+                        error,
+                        Error::CostCap {
+                            spent: 2.0,
+                            cap: 1.0
+                        }
+                    )),
+                    "abort" => assert!(matches!(error, Error::Aborted)),
+                    "persistence" => assert!(error.is_session_persistence(), "{error}"),
+                    _ => {
+                        assert!(matches!(error, Error::Validation(_)), "{error}");
+                        assert!(error.to_string().contains("PI_COMPACTION_STREAM_LIMIT"));
+                    }
+                }
+                assert_eq!(
+                    provider.polls.load(Ordering::SeqCst),
+                    MAX_SUMMARY_STREAM_EVENTS + 1
+                );
+                assert_eq!(provider.drops.load(Ordering::SeqCst), 1);
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            }
         }
 
         #[test]
