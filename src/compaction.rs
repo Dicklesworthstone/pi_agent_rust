@@ -8581,8 +8581,7 @@ mod tests {
                         reason: StopReason::Error,
                         error: AssistantMessage::default(),
                     }),
-                )))
-                {
+                ))) {
                     for failure in failures {
                         for ordered in [false, true] {
                             let provider = Arc::new(TerminalProvider {

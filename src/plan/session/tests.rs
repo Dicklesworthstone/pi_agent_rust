@@ -954,7 +954,7 @@ fn interrupted_plan_saves_keep_live_decisions_and_fence_provider_reentry() {
             let mut stored = Session::in_memory();
             stored.path = Some(path.clone());
             let (mut handle, _) = fixture(stored, true);
-            let owner = AgentCx::for_request();
+            let owner = AgentCx::for_current_or_request();
             let state = handle.session().agent.plan_state();
             handle.session_mut().persist_session().await.unwrap();
             let review = if matches!(action, Action::Enter) {

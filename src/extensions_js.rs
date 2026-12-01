@@ -53200,16 +53200,16 @@ return checks;
                     globalThis.fsStreamWriteError = { done: false };
                     (async () => {
                         const fs = await import("node:fs");
-                        const stream = fs.createWriteStream("/tmp/write-error.txt");
+                        fs.writeFileSync("/tmp/write-error.txt", "seed");
+                        const stream = fs.createWriteStream("/tmp/write-error.txt", { flags: "r" });
                         const fd = stream.fd;
+                        const fdOpened = typeof fd === "number" && fs.fstatSync(fd).size === 4;
                         stream.on("error", () => {});
 
                         const originalError = await new Promise((resolve) => {
-                          stream.write({
-                            toString() {
-                              throw new Error("injected stream conversion failure");
-                            }
-                          }, "utf8", (err) => resolve(String((err && err.message) || err || "")));
+                          stream.write("payload", "utf8", (err) => {
+                            resolve(String((err && err.message) || err || ""));
+                          });
                         });
 
                         let fdReleased = false;
@@ -53236,6 +53236,7 @@ return checks;
 
                         globalThis.fsStreamWriteError = {
                           done: true,
+                          fdOpened,
                           originalError,
                           fdReleased,
                           destroyError,
@@ -53260,10 +53261,11 @@ return checks;
                 serde_json::json!(true),
                 "write-stream error regression failed: {result}"
             );
+            assert_eq!(result["fdOpened"], serde_json::json!(true));
             assert!(
                 result["originalError"]
                     .as_str()
-                    .is_some_and(|error| error.contains("injected stream conversion failure"))
+                    .is_some_and(|error| error.contains("EBADF"))
             );
             assert_eq!(result["fdReleased"], serde_json::json!(true));
             assert!(
@@ -53647,12 +53649,11 @@ globalThis.fsWriteOwnership = { done: false };
         result.retainedContent = fs.readFileSync("/tmp/retained-fd", "utf8");
         fs.closeSync(retainedFd);
 
-        const failedFd = fs.openSync("/tmp/failed-retained", "w+");
+        fs.writeFileSync("/tmp/failed-retained", "");
+        const failedFd = fs.openSync("/tmp/failed-retained", "r");
         const failed = fs.createWriteStream(null, { fd: failedFd, autoClose: false });
         failed.on("error", () => {});
-        result.failedError = (await write(failed, {
-            toString() { throw new Error("conversion failure"); }
-        })).includes("conversion failure");
+        result.failedError = (await write(failed, "cannot-write")).includes("EBADF");
         result.failedRetained = fs.fstatSync(failedFd).size === 0;
         result.failedBytes = failed.bytesWritten;
         fs.closeSync(failedFd);

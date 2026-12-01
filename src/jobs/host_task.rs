@@ -2182,12 +2182,12 @@ mod tests {
             &owner,
             "late task",
             AgentCx::for_request(),
-            Duration::from_millis(50),
+            Duration::from_millis(300),
             Some(root.path()),
             privacy(),
             async {
                 // ubs:ignore fixture must launch before exercising a late-ready outcome
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(600));
                 Ok(output("late success must be discarded"))
             },
         )

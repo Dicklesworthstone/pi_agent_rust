@@ -1155,7 +1155,7 @@ mod checkpoint_tests {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("interrupted-submission.jsonl");
             let mut live = persistent(&path);
-            let owner = AgentCx::for_request();
+            let owner = AgentCx::for_current_or_request();
             let _ = live.enter_plan_mode(&owner).await.unwrap();
             let tool = submission_tool(&live);
             let store = live.session_store();

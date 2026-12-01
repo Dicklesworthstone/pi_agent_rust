@@ -1114,7 +1114,9 @@ fn failed_branch_persistence_preserves_plan_model_ownership() {
         session.path = Some(temp.path().to_path_buf());
         (target, source)
     };
-    assert!(run(handle.switch_to_entry(&target)).is_err_and(|error| error.is_session_persistence()));
+    assert!(
+        run(handle.switch_to_entry(&target)).is_err_and(|error| error.is_session_persistence())
+    );
     assert_eq!(store.try_lock().unwrap().leaf_id(), Some(source.as_str()));
     assert_eq!(ModelSelection::current(&handle), planner);
     let output = run(controller.execute(&mut handle, "status")).unwrap();
