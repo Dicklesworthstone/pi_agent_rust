@@ -525,8 +525,7 @@ impl LspClient {
         }
         let context_changed = !plan.evicted.is_empty()
             || docs.get(&uri).is_none_or(|prior| {
-                prior.text != plan.document.text
-                    || prior.language_id != plan.document.language_id
+                prior.text != plan.document.text || prior.language_id != plan.document.language_id
             });
         {
             let mut diagnostics = Self::lock(&self.diagnostics);
@@ -574,14 +573,7 @@ impl LspClient {
         let _lane = budget.acquire(&self.request_lane).await?;
         let mut prepared = None;
         loop {
-            match self.try_ensure_synced(
-                path,
-                language_id,
-                &budget,
-                &mut prepared,
-                None,
-                false,
-            )? {
+            match self.try_ensure_synced(path, language_id, &budget, &mut prepared, None, false)? {
                 SyncAttempt::Synced(uri) => return Ok(uri),
                 SyncAttempt::Busy(_) => budget.pause(WAIT_TICK).await?,
             }
@@ -611,14 +603,7 @@ impl LspClient {
             .ok_or_else(refactor_sync_conflict)?;
         let mut prepared = None;
         loop {
-            match self.try_ensure_synced(
-                &path,
-                &language_id,
-                &budget,
-                &mut prepared,
-                None,
-                true,
-            )? {
+            match self.try_ensure_synced(&path, &language_id, &budget, &mut prepared, None, true)? {
                 SyncAttempt::Synced(current) if current == uri => return Ok(()),
                 SyncAttempt::Synced(_) => return Err(refactor_sync_conflict()),
                 SyncAttempt::Busy(_) => budget.pause(WAIT_TICK).await?,

@@ -448,12 +448,15 @@ mod tests {
                 // The benign terminal must not erase a forbidden preview.
                 assert!(read(vec![snapshot(content), done("ok")], 3).await.is_err());
             }
-            assert!(read(
-                vec![snapshot(vec![ContentBlock::Text(TextContent::new("ok"))])],
-                3,
-            )
-            .await
-            .is_err(), "a snapshot alone is never a successful completion");
+            assert!(
+                read(
+                    vec![snapshot(vec![ContentBlock::Text(TextContent::new("ok"))])],
+                    3,
+                )
+                .await
+                .is_err(),
+                "a snapshot alone is never a successful completion"
+            );
         });
     }
 

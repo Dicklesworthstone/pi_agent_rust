@@ -4816,7 +4816,9 @@ fn apply_stream_projection_update(
         | AME::TextDelta { content_index, .. }
         | AME::TextEnd { content_index, .. } => {
             if *content_index == message.content.len() {
-                message.content.push(ContentBlock::Text(TextContent::new("")));
+                message
+                    .content
+                    .push(ContentBlock::Text(TextContent::new("")));
             }
             if let Some(ContentBlock::Text(text)) = message.content.get_mut(*content_index) {
                 match event {
@@ -4830,12 +4832,15 @@ fn apply_stream_projection_update(
         | AME::ThinkingDelta { content_index, .. }
         | AME::ThinkingEnd { content_index, .. } => {
             if *content_index == message.content.len() {
-                message.content.push(ContentBlock::Thinking(ThinkingContent {
-                    thinking: String::new(),
-                    thinking_signature: None,
-                }));
+                message
+                    .content
+                    .push(ContentBlock::Thinking(ThinkingContent {
+                        thinking: String::new(),
+                        thinking_signature: None,
+                    }));
             }
-            if let Some(ContentBlock::Thinking(thinking)) = message.content.get_mut(*content_index) {
+            if let Some(ContentBlock::Thinking(thinking)) = message.content.get_mut(*content_index)
+            {
                 match event {
                     AME::ThinkingDelta { delta, .. } => thinking.thinking.push_str(delta),
                     AME::ThinkingEnd { content, .. } => thinking.thinking.clone_from(content),
@@ -11976,7 +11981,9 @@ printf sdk-owned-command-key
             events.push(projected);
         };
 
-        message.content.push(ContentBlock::Text(TextContent::new("")));
+        message
+            .content
+            .push(ContentBlock::Text(TextContent::new("")));
         emit(StreamUpdate::TextStart { content_index: 0 }, &message);
         message.content[0] = ContentBlock::Text(TextContent::new("visible"));
         emit(
@@ -11993,10 +12000,12 @@ printf sdk-owned-command-key
             },
             &message,
         );
-        message.content.push(ContentBlock::Thinking(ThinkingContent {
-            thinking: String::new(),
-            thinking_signature: None,
-        }));
+        message
+            .content
+            .push(ContentBlock::Thinking(ThinkingContent {
+                thinking: String::new(),
+                thinking_signature: None,
+            }));
         emit(StreamUpdate::ThinkingStart { content_index: 1 }, &message);
         message.content[1] = ContentBlock::Thinking(ThinkingContent {
             thinking: "reason".to_string(),
@@ -12157,7 +12166,9 @@ printf sdk-owned-command-key
                 })
                 .is_none()
         );
-        message.content.push(ContentBlock::Text(TextContent::new("first")));
+        message
+            .content
+            .push(ContentBlock::Text(TextContent::new("first")));
         let first = StreamUpdate::TextDelta {
             content_index: 0,
             delta: "first".to_string(),
@@ -12246,7 +12257,11 @@ printf sdk-owned-command-key
             match projection.project(&update).expect("project delta") {
                 StreamEvent::Snapshot {
                     partial: actual,
-                    update: StreamUpdate::TextDelta { content_index, delta },
+                    update:
+                        StreamUpdate::TextDelta {
+                            content_index,
+                            delta,
+                        },
                 } => {
                     assert!(Arc::ptr_eq(&actual, &partial), "{changed_field}");
                     assert_eq!(content_index, 1);
@@ -12368,11 +12383,19 @@ printf sdk-owned-command-key
         });
 
         let observed = events.lock().unwrap();
-        assert_eq!(observed.len(), 6, "Start is hidden and terminals are unique");
+        assert_eq!(
+            observed.len(),
+            6,
+            "Start is hidden and terminals are unique"
+        );
         match &observed[0] {
             StreamEvent::Snapshot {
                 partial,
-                update: StreamUpdate::TextDelta { content_index, delta },
+                update:
+                    StreamUpdate::TextDelta {
+                        content_index,
+                        delta,
+                    },
             } => {
                 assert!(Arc::ptr_eq(partial, &sparse));
                 assert_eq!(*content_index, 2);
@@ -12383,7 +12406,11 @@ printf sdk-owned-command-key
         match &observed[1] {
             StreamEvent::Snapshot {
                 partial,
-                update: StreamUpdate::ToolCallDelta { content_index, delta },
+                update:
+                    StreamUpdate::ToolCallDelta {
+                        content_index,
+                        delta,
+                    },
             } => {
                 assert!(Arc::ptr_eq(partial, &continued));
                 assert_eq!(*content_index, 3);
@@ -12398,15 +12425,11 @@ printf sdk-owned-command-key
                 update: StreamUpdate::TextEnd { .. },
             } if Arc::ptr_eq(partial, &continued)
         ));
-        assert!(
-            matches!(&observed[3], StreamEvent::Done { message, .. }
-                if message == continued.as_ref())
-        );
+        assert!(matches!(&observed[3], StreamEvent::Done { message, .. }
+                if message == continued.as_ref()));
         assert!(matches!(&observed[4], StreamEvent::TextDelta { delta, .. } if delta == "next"));
-        assert!(
-            matches!(&observed[5], StreamEvent::Done { message, .. }
-                if message.content.len() == 1)
-        );
+        assert!(matches!(&observed[5], StreamEvent::Done { message, .. }
+                if message.content.len() == 1));
     }
 
     #[test]

@@ -624,11 +624,9 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(
-                matches!(&result[0], StreamEvent::Snapshot {
+            assert!(matches!(&result[0], StreamEvent::Snapshot {
                     update: StreamUpdate::TextEnd { content: actual, .. }, ..
-                } if actual == content)
-            );
+                } if actual == content));
             assert!(
                 push(
                     &mut decoder(),
@@ -674,8 +672,10 @@ mod tests {
         )
         .unwrap();
         let StreamEvent::Snapshot {
-            update: StreamUpdate::ToolCallEnd { tool_call, .. }, ..
-        } = &result[0] else {
+            update: StreamUpdate::ToolCallEnd { tool_call, .. },
+            ..
+        } = &result[0]
+        else {
             panic!("expected tool preview");
         };
         assert_eq!(
@@ -908,9 +908,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ledger.entries.len(), MAX_BLOCKS);
-        assert!(ledger.entries[..MAX_BLOCKS - 1]
-            .iter()
-            .all(|state| state.is_some_and(|state| state.phase.is_none())));
+        assert!(
+            ledger.entries[..MAX_BLOCKS - 1]
+                .iter()
+                .all(|state| state.is_some_and(|state| state.phase.is_none()))
+        );
     }
 
     fn terminal(reason: StopReason, content: Vec<ContentBlock>) -> AssistantMessageEvent {
@@ -1006,10 +1008,7 @@ mod tests {
                     content[next_index] = ContentBlock::ToolCall(duplicate.clone());
                     reject(
                         &mut decoder,
-                        with_partial(
-                            indexed_tool_preview(next_index, next, duplicate),
-                            content,
-                        ),
+                        with_partial(indexed_tool_preview(next_index, next, duplicate), content),
                     );
                 }
             }
@@ -1329,11 +1328,7 @@ mod tests {
             )
             .unwrap();
         }
-        let output = push(
-            &mut decoder,
-            terminal(StopReason::Stop, snapshot),
-        )
-        .unwrap();
+        let output = push(&mut decoder, terminal(StopReason::Stop, snapshot)).unwrap();
         assert!(matches!(&output[0], StreamEvent::Done { .. }));
     }
 
@@ -1385,10 +1380,9 @@ mod tests {
 
     #[test]
     fn unindexed_snapshot_blocks_are_bound_before_later_updates_or_terminals() {
-        let opaque: ContentBlock = serde_json::from_value(
-            json!({"type":"image", "data":"YQ==", "mimeType":"image/png"}),
-        )
-        .unwrap();
+        let opaque: ContentBlock =
+            serde_json::from_value(json!({"type":"image", "data":"YQ==", "mimeType":"image/png"}))
+                .unwrap();
         let content = vec![text("visible"), ContentBlock::ToolCall(call()), opaque];
         for terminal_update in [false, true] {
             for changed in 0..4 {
@@ -1404,10 +1398,12 @@ mod tests {
                 assert_eq!(partial.content, content);
                 let mut replacement = content.clone();
                 match changed {
-                    0 => replacement[1] = ContentBlock::ToolCall(ToolCall {
-                        name: "read".into(),
-                        ..call()
-                    }),
+                    0 => {
+                        replacement[1] = ContentBlock::ToolCall(ToolCall {
+                            name: "read".into(),
+                            ..call()
+                        })
+                    }
                     1 => replacement[2] = text("retyped opaque content"),
                     2 => {
                         replacement.pop();
@@ -1484,9 +1480,11 @@ mod tests {
             .unwrap();
         assert_eq!(ledger.text_prefixes.len(), MAX_BLOCKS);
         assert!(ledger.text_prefixes[..2].iter().all(Option::is_none));
-        assert!(ledger.text_prefixes[2..MAX_BLOCKS - 1]
-            .iter()
-            .all(|prefix| prefix.is_some_and(|prefix| prefix.bytes == 0)));
+        assert!(
+            ledger.text_prefixes[2..MAX_BLOCKS - 1]
+                .iter()
+                .all(|prefix| prefix.is_some_and(|prefix| prefix.bytes == 0))
+        );
         assert!(std::mem::size_of::<TextPrefix>() <= 40);
     }
 

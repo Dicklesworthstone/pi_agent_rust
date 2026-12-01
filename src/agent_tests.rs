@@ -10469,7 +10469,10 @@ mod tests {
                 }
                 let cx = AgentCx::for_request();
                 let admission = session.provider_admission.clone();
-                let held = admission.acquire(cx.cx()).await.expect("hold provider admission");
+                let held = admission
+                    .acquire(cx.cx())
+                    .await
+                    .expect("hold provider admission");
                 let (abort, signal) = AbortHandle::new();
                 let events = Arc::new(StdTestMutex::new(Vec::new()));
                 let captured = Arc::clone(&events);
@@ -10608,7 +10611,9 @@ mod tests {
                 .await
                 .expect("cancellation must release both installation admission waits");
                 assert!(matches!(result, Err(Error::Aborted)));
-                assert!(SessionEditSnapshot::capture(&live).expect("unchanged live source") == source);
+                assert!(
+                    SessionEditSnapshot::capture(&live).expect("unchanged live source") == source
+                );
                 drop(live);
                 drop(action);
                 assert_eq!(std::fs::read(&path).expect("unchanged saved source"), saved);

@@ -2598,7 +2598,8 @@ export default function activate(pi) {
                 if let StreamEvent::Snapshot {
                     update: crate::model::StreamUpdate::TextDelta { delta, .. },
                     ..
-                } = event.expect("stream event") {
+                } = event.expect("stream event")
+                {
                     text.push_str(&delta);
                 }
             }

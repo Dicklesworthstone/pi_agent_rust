@@ -20,8 +20,8 @@ use pi::extensions::{
 };
 use pi::extensions_js::PiJsRuntimeConfig;
 use pi::model::{
-    AssistantMessageEvent, ContentBlock, Message, StopReason, StreamEvent, StreamUpdate, UserContent,
-    UserMessage,
+    AssistantMessageEvent, ContentBlock, Message, StopReason, StreamEvent, StreamUpdate,
+    UserContent, UserMessage,
 };
 use pi::provider::{Context, Provider, StreamOptions};
 use pi::providers::create_provider;
@@ -699,20 +699,31 @@ fn stream_simple_thinking_events_translate_correctly() {
         for event in &events {
             match event.as_ref().expect("event ok") {
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ThinkingStart { content_index }, ..
+                    update: StreamUpdate::ThinkingStart { content_index },
+                    ..
                 } => {
                     assert_eq!(*content_index, 0);
                     saw_thinking_start = true;
                 }
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ThinkingDelta { content_index, delta }, ..
+                    update:
+                        StreamUpdate::ThinkingDelta {
+                            content_index,
+                            delta,
+                        },
+                    ..
                 } => {
                     assert_eq!(*content_index, 0);
                     thinking_delta_text = delta.clone();
                     saw_thinking_delta = true;
                 }
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ThinkingEnd { content_index, content }, ..
+                    update:
+                        StreamUpdate::ThinkingEnd {
+                            content_index,
+                            content,
+                        },
+                    ..
                 } => {
                     assert_eq!(*content_index, 0);
                     thinking_end_content = content.clone();
@@ -749,10 +760,12 @@ fn stream_simple_thinking_followed_by_text() {
         for event in &events {
             match event.as_ref().expect("event ok") {
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ThinkingEnd { .. }, ..
+                    update: StreamUpdate::ThinkingEnd { .. },
+                    ..
                 } => saw_thinking_end = true,
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::TextDelta { delta, .. }, ..
+                    update: StreamUpdate::TextDelta { delta, .. },
+                    ..
                 } if saw_thinking_end => {
                     assert_eq!(delta, "The answer is 42.");
                     saw_text_after_thinking = true;
@@ -792,20 +805,31 @@ fn stream_simple_tool_call_events_translate_correctly() {
         for event in &events {
             match event.as_ref().expect("event ok") {
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ToolCallStart { content_index }, ..
+                    update: StreamUpdate::ToolCallStart { content_index },
+                    ..
                 } => {
                     assert_eq!(*content_index, 0);
                     saw_toolcall_start = true;
                 }
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ToolCallDelta { content_index, delta }, ..
+                    update:
+                        StreamUpdate::ToolCallDelta {
+                            content_index,
+                            delta,
+                        },
+                    ..
                 } => {
                     assert_eq!(*content_index, 0);
                     toolcall_delta_text = delta.clone();
                     saw_toolcall_delta = true;
                 }
                 StreamEvent::Snapshot {
-                    update: StreamUpdate::ToolCallEnd { content_index, tool_call }, ..
+                    update:
+                        StreamUpdate::ToolCallEnd {
+                            content_index,
+                            tool_call,
+                        },
+                    ..
                 } => {
                     assert_eq!(*content_index, 0);
                     tool_call_name = tool_call.name.clone();
@@ -1015,7 +1039,9 @@ fn sparse_snapshots_reach_live_events_and_failed_history_without_executing_previ
             let events = Arc::new(Mutex::new(Vec::new()));
             let captured = Arc::clone(&events);
             let result = agent
-                .run("Update target.txt", move |event| captured.lock().unwrap().push(event))
+                .run("Update target.txt", move |event| {
+                    captured.lock().unwrap().push(event)
+                })
                 .await
                 .unwrap();
             let events = events.lock().unwrap();
@@ -1039,7 +1065,8 @@ fn sparse_snapshots_reach_live_events_and_failed_history_without_executing_previ
                 2,
                 "the rewritten snapshot must not be delivered"
             );
-            for (preview, text) in previews.iter().zip(["unseen 🦀", "unseen 🦀 middle world"]) {
+            for (preview, text) in previews.iter().zip(["unseen 🦀", "unseen 🦀 middle world"])
+            {
                 assert_eq!(preview.content.len(), 4);
                 assert!(matches!(&preview.content[0], ContentBlock::Text(block)
                     if block.text == "UNINDEXED_RULE_MARKER"
@@ -1051,7 +1078,9 @@ fn sparse_snapshots_reach_live_events_and_failed_history_without_executing_previ
                     if call.id == "preview-call" && call.name == "write"
                         && call.arguments["content"] == "changed"
                         && call.thought_signature.as_deref() == Some("tool-signature")));
-                assert!(matches!(&preview.content[3], ContentBlock::Text(block) if block.text == text));
+                assert!(
+                    matches!(&preview.content[3], ContentBlock::Text(block) if block.text == text)
+                );
                 assert_eq!(preview.usage.total_tokens, 18);
             }
             let executions = events
@@ -1318,8 +1347,10 @@ fn stream_simple_text_end_event_carries_full_content() {
         let mut text_end_content = String::new();
         for event in &events {
             if let Ok(StreamEvent::Snapshot {
-                update: StreamUpdate::TextEnd { content, .. }, ..
-            }) = event {
+                update: StreamUpdate::TextEnd { content, .. },
+                ..
+            }) = event
+            {
                 text_end_content = content.clone();
                 saw_text_end = true;
             }
@@ -1345,8 +1376,10 @@ fn stream_simple_text_end_preceded_by_deltas() {
         let mut deltas = Vec::new();
         for event in &events {
             if let Ok(StreamEvent::Snapshot {
-                update: StreamUpdate::TextDelta { delta, .. }, ..
-            }) = event {
+                update: StreamUpdate::TextDelta { delta, .. },
+                ..
+            }) = event
+            {
                 deltas.push(delta.clone());
             }
         }
@@ -1428,8 +1461,10 @@ fn stream_simple_context_passes_system_prompt_and_messages() {
         let mut echo_json = String::new();
         for event in &events {
             if let Ok(StreamEvent::Snapshot {
-                update: StreamUpdate::TextDelta { delta, .. }, ..
-            }) = event {
+                update: StreamUpdate::TextDelta { delta, .. },
+                ..
+            }) = event
+            {
                 echo_json = delta.clone();
             }
         }
@@ -1468,8 +1503,10 @@ fn stream_simple_context_without_system_prompt() {
         let mut echo_json = String::new();
         for event in &events {
             if let Ok(StreamEvent::Snapshot {
-                update: StreamUpdate::TextDelta { delta, .. }, ..
-            }) = event {
+                update: StreamUpdate::TextDelta { delta, .. },
+                ..
+            }) = event
+            {
                 echo_json = delta.clone();
             }
         }
@@ -1503,8 +1540,10 @@ fn stream_simple_cache_retention_passed_to_options() {
         let mut echo_json = String::new();
         for event in &events {
             if let Ok(StreamEvent::Snapshot {
-                update: StreamUpdate::TextDelta { delta, .. }, ..
-            }) = event {
+                update: StreamUpdate::TextDelta { delta, .. },
+                ..
+            }) = event
+            {
                 echo_json = delta.clone();
             }
         }

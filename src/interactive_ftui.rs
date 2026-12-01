@@ -25850,7 +25850,10 @@ mod tests {
 
         let (bridge, receiver, mut sim) = progress_ui_fixture(Some("retry-session"));
         bridge.observe(&recovery_text_delta("completed response"));
-        bridge.observe(&recovery_message_end(StopReason::Stop, "completed response"));
+        bridge.observe(&recovery_message_end(
+            StopReason::Stop,
+            "completed response",
+        ));
         bridge.observe(&E::MessageStart {
             message: crate::model::Message::Assistant(Arc::default()),
         });

@@ -1501,8 +1501,7 @@ async fn collect_live_stream_summary(
                                             .saturating_add(thinking.thinking.chars().count());
                                     }
                                     pi::model::ContentBlock::ToolCall(_) => {
-                                        summary.tool_calls =
-                                            summary.tool_calls.saturating_add(1);
+                                        summary.tool_calls = summary.tool_calls.saturating_add(1);
                                     }
                                     _ => {}
                                 }

@@ -803,10 +803,9 @@ impl Stream for CostMeteredStream {
                     StreamEvent::Start { partial } => {
                         self.accounting.observe(&mut partial.usage, false)
                     }
-                    StreamEvent::Snapshot { partial, .. } => {
-                        self.accounting
-                            .observe(&mut Arc::make_mut(partial).usage, false)
-                    }
+                    StreamEvent::Snapshot { partial, .. } => self
+                        .accounting
+                        .observe(&mut Arc::make_mut(partial).usage, false),
                     StreamEvent::Done { message, .. } => {
                         self.accounting.observe(&mut message.usage, true)
                     }

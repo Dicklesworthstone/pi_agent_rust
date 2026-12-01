@@ -20873,7 +20873,12 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for boundary in ["outer session", "stored session", "provider", "session actions"] {
+            for boundary in [
+                "outer session",
+                "stored session",
+                "provider",
+                "session actions",
+            ] {
                 let directory = tempfile::tempdir().expect("session directory");
                 let mut stored = seed_auto_compaction_session(Session::create_with_dir(Some(
                     directory.path().join("sessions"),
@@ -20983,7 +20988,10 @@ mod tests {
                     "{boundary}",
                 );
                 drop(live);
-                assert_eq!(std::fs::read(&path).expect("unchanged durable source"), saved);
+                assert_eq!(
+                    std::fs::read(&path).expect("unchanged durable source"),
+                    saved
+                );
                 provider_admission
                     .ensure_allowed()
                     .expect("cancelled preparation must not quarantine persistence");

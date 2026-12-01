@@ -86,12 +86,14 @@ impl AssistantUpdates {
         let mut updates = Vec::new();
         for addition in additions {
             let (kind, content) = match addition {
-                AssistantContentDelta::Text(text) => {
-                    ("agent_message_chunk", json!({ "type": "text", "text": text }))
-                }
-                AssistantContentDelta::Thinking(text) => {
-                    ("agent_thought_chunk", json!({ "type": "text", "text": text }))
-                }
+                AssistantContentDelta::Text(text) => (
+                    "agent_message_chunk",
+                    json!({ "type": "text", "text": text }),
+                ),
+                AssistantContentDelta::Thinking(text) => (
+                    "agent_thought_chunk",
+                    json!({ "type": "text", "text": text }),
+                ),
                 AssistantContentDelta::Media(block) => {
                     let Some(content) = display_content(block) else {
                         continue;
@@ -703,7 +705,11 @@ mod tests {
         });
 
         let updates = received_updates(&receiver);
-        assert_eq!(updates.len(), 10, "every visible addition is delivered once");
+        assert_eq!(
+            updates.len(),
+            10,
+            "every visible addition is delivered once"
+        );
         assert_eq!(updates[0]["sessionUpdate"], "agent_thought_chunk");
         assert_eq!(updates[0]["content"]["text"], "plan α");
         assert_eq!(updates[1]["content"]["text"], "prefix ");
@@ -752,10 +758,7 @@ mod tests {
         handler(AgentEvent::MessageStart {
             message: Message::Assistant(Arc::clone(&empty)),
         });
-        deliver_assistant_event(
-            &handler,
-            AssistantMessageEvent::Start { partial: empty },
-        );
+        deliver_assistant_event(&handler, AssistantMessageEvent::Start { partial: empty });
         let first = display_message(vec![ContentBlock::Text(TextContent::new("first"))]);
         deliver_assistant_event(
             &handler,
@@ -908,8 +911,7 @@ mod tests {
             .unwrap();
         for saved in [false, true] {
             let (handler, output, receiver) = stream_fixture();
-            let marker_text =
-                "[time cap reached] time cap reached after 1s (--max-time); stopping at the turn boundary";
+            let marker_text = "[time cap reached] time cap reached after 1s (--max-time); stopping at the turn boundary";
             let marker = Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Text(TextContent::new(marker_text))],
                 ..AssistantMessage::default()
@@ -952,7 +954,9 @@ mod tests {
     fn live_error_prefix_and_completed_prompt_error_notice_each_appear_once() {
         let (handler, output, receiver) = stream_fixture();
         let message = Arc::new(AssistantMessage {
-            content: vec![ContentBlock::Text(TextContent::new("safe partial response"))],
+            content: vec![ContentBlock::Text(TextContent::new(
+                "safe partial response",
+            ))],
             provider: "test-provider".into(),
             stop_reason: StopReason::Error,
             error_message: Some("503 service unavailable PRIVATE-CREDENTIAL PRIVATE-PROMPT".into()),
@@ -1049,9 +1053,9 @@ mod tests {
                 content_index: 0,
                 delta: preview.into(),
             }
-            .into_assistant_event(display_message(vec![ContentBlock::Text(TextContent::new(
-                preview,
-            ))])),
+            .into_assistant_event(display_message(vec![ContentBlock::Text(
+                TextContent::new(preview),
+            )])),
         );
         let repaired = display_message(vec![
             ContentBlock::Text(TextContent::new("Before  after")),

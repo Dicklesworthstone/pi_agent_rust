@@ -51,11 +51,10 @@ fn structured_text_eof_is_not_promoted_to_success() {
         .unwrap();
     let StreamEvent::Snapshot {
         partial,
-        update:
-            StreamUpdate::TextDelta {
-                content_index,
-                delta,
-            },
+        update: StreamUpdate::TextDelta {
+            content_index,
+            delta,
+        },
     } = &preview[0]
     else {
         panic!("missing cumulative preview")

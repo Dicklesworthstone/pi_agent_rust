@@ -20362,10 +20362,9 @@ mod abort_tests {
                 .manager()
                 .clone();
             let cx = crate::agent_cx::AgentCx::for_request();
-            let source = SessionEditSnapshot::capture(
-                &store.lock(cx.cx()).await.expect("source session"),
-            )
-            .expect("source snapshot");
+            let source =
+                SessionEditSnapshot::capture(&store.lock(cx.cx()).await.expect("source session"))
+                    .expect("source snapshot");
             let saved = std::fs::read(&path).expect("saved source");
             let events = Arc::new(StdMutex::new(Vec::new()));
             let captured = Arc::clone(&events);
@@ -20408,9 +20407,11 @@ mod abort_tests {
                         .compact_now_with_abort(None, &abort_signal, on_event)
                         .await
                         .map(|_| ()),
-                    CompactionCancellationRequest::Handoff => session
-                        .handoff_now("continue carefully", &abort_signal, on_event)
-                        .await,
+                    CompactionCancellationRequest::Handoff => {
+                        session
+                            .handoff_now("continue carefully", &abort_signal, on_event)
+                            .await
+                    }
                     CompactionCancellationRequest::Overflow => session
                         .compact_after_context_overflow(&abort_signal, on_event)
                         .await
@@ -20441,7 +20442,10 @@ mod abort_tests {
             let current = store.lock(cx.cx()).await.expect("current session");
             assert!(SessionEditSnapshot::capture(&current).expect("current snapshot") == source);
             drop(current);
-            assert_eq!(std::fs::read(&path).expect("unchanged durable source"), saved);
+            assert_eq!(
+                std::fs::read(&path).expect("unchanged durable source"),
+                saved
+            );
 
             let runtime = manager.js_runtime().expect("extension runtime");
             asupersync::time::timeout(
@@ -20455,19 +20459,30 @@ mod abort_tests {
             assert!(dropped.load(Ordering::SeqCst));
             let events = events.lock().expect("captured events");
             if matches!(request, CompactionCancellationRequest::Manual) {
-                assert!(matches!(events.as_slice(), [
-                    AgentEvent::ManualCompactionStart { .. },
-                    AgentEvent::ManualCompactionEnd {
-                        result: None, aborted: true, ..
-                    }
-                ]));
+                assert!(matches!(
+                    events.as_slice(),
+                    [
+                        AgentEvent::ManualCompactionStart { .. },
+                        AgentEvent::ManualCompactionEnd {
+                            result: None,
+                            aborted: true,
+                            ..
+                        }
+                    ]
+                ));
             } else {
-                assert!(matches!(events.as_slice(), [
-                    AgentEvent::AutoCompactionStart { .. },
-                    AgentEvent::AutoCompactionEnd {
-                        result: None, aborted: true, will_retry: false, ..
-                    }
-                ]));
+                assert!(matches!(
+                    events.as_slice(),
+                    [
+                        AgentEvent::AutoCompactionStart { .. },
+                        AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: true,
+                            will_retry: false,
+                            ..
+                        }
+                    ]
+                ));
             }
             drop(events);
             assert!(manager.shutdown(Duration::from_secs(5)).await);
@@ -20555,7 +20570,10 @@ mod abort_tests {
                     move |event| {
                         if matches!(
                             &event,
-                            AgentEvent::AutoCompactionEnd { result: Some(_), .. }
+                            AgentEvent::AutoCompactionEnd {
+                                result: Some(_),
+                                ..
+                            }
                         ) {
                             abort.abort();
                         }
@@ -20586,7 +20604,11 @@ mod abort_tests {
             assert!(installed.summary.contains("deterministic fallback"));
             let durable_history =
                 serde_json::to_value(reopened.to_messages_for_current_path()).expect("history");
-            assert!(!durable_history.to_string().contains("new prompt after cancelled maintenance"));
+            assert!(
+                !durable_history
+                    .to_string()
+                    .contains("new prompt after cancelled maintenance")
+            );
             let cx = crate::agent_cx::AgentCx::for_request();
             let live = store.lock(cx.cx()).await.expect("live session");
             assert_eq!(
@@ -27012,23 +27034,21 @@ impl AgentSession {
             };
 
             let cx = crate::agent_cx::AgentCx::for_current_or_request();
-            let provider_permit = match await_session_preparation(
-                abort,
-                self.provider_admission.acquire(cx.cx()),
-            )
-            .await
-            {
-                Ok(provider_permit) => provider_permit,
-                Err(err) => {
-                    on_event(AgentEvent::AutoCompactionEnd {
-                        result: None,
-                        aborted: matches!(err, Error::Aborted),
-                        will_retry: false,
-                        error_message: Some(err.to_string()),
-                    });
-                    return Err(err);
-                }
-            };
+            let provider_permit =
+                match await_session_preparation(abort, self.provider_admission.acquire(cx.cx()))
+                    .await
+                {
+                    Ok(provider_permit) => provider_permit,
+                    Err(err) => {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                        return Err(err);
+                    }
+                };
             if let Err(err) = self.provider_admission.ensure_allowed() {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -27161,19 +27181,23 @@ impl AgentSession {
 
         let result = compaction::compact_local(prep, &self.agent.compaction_privacy());
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let provider_admission =
-            match await_session_preparation(abort, self.provider_admission.acquire(cx.cx())).await {
-                Ok(provider_admission) => provider_admission,
-                Err(err) => {
-                    on_event(AgentEvent::AutoCompactionEnd {
-                        result: None,
-                        aborted: matches!(err, Error::Aborted),
-                        will_retry: false,
-                        error_message: Some(err.to_string()),
-                    });
-                    return Err(err);
-                }
-            };
+        let provider_admission = match await_session_preparation(
+            abort,
+            self.provider_admission.acquire(cx.cx()),
+        )
+        .await
+        {
+            Ok(provider_admission) => provider_admission,
+            Err(err) => {
+                on_event(AgentEvent::AutoCompactionEnd {
+                    result: None,
+                    aborted: matches!(err, Error::Aborted),
+                    will_retry: false,
+                    error_message: Some(err.to_string()),
+                });
+                return Err(err);
+            }
+        };
 
         self.apply_compaction_result(
             result,

@@ -358,12 +358,7 @@ impl LspTool {
                         asupersync::time::timeout(
                             now,
                             remaining,
-                            self.check_workspace_document(
-                                &root,
-                                relative,
-                                hash,
-                                remaining,
-                            ),
+                            self.check_workspace_document(&root, relative, hash, remaining),
                         )
                         .await
                         .unwrap_or_else(|_| {

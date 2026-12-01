@@ -364,7 +364,10 @@ fn a_peer_edit_invalidates_an_inflight_pull_but_preserves_its_exact_previous_res
             pending.await
         })
         .expect_err("a pull started before the dependency update is not fresh evidence");
-    assert!(error.to_string().contains("LSP_DIAGNOSTICS_PENDING"), "{error}");
+    assert!(
+        error.to_string().contains("LSP_DIAGNOSTICS_PENDING"),
+        "{error}"
+    );
     assert!(!peer.client.diagnostics_snapshot().contains_key(&uri));
     assert_eq!(
         peer.client.document_snapshots()[&path].version,

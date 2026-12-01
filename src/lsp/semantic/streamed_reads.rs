@@ -29,7 +29,11 @@ const ANALYSES: [(&str, &str, &str); 8] = [
         "workspace/diagnostic",
         "/reports/0/items/0/message",
     ),
-    ("code_actions", "textDocument/codeAction", "/actions/0/title"),
+    (
+        "code_actions",
+        "textDocument/codeAction",
+        "/actions/0/title",
+    ),
     (
         "incoming_calls",
         "textDocument/prepareCallHierarchy",
@@ -554,7 +558,11 @@ fn fresh_diagnostics_actions_and_hierarchies_observe_changed_peer_overlays() {
             );
         }
         let changes = peer.frames("textDocument/didChange");
-        assert_eq!(changes.len(), 1, "{action}: unchanged sources are not resent");
+        assert_eq!(
+            changes.len(),
+            1,
+            "{action}: unchanged sources are not resent"
+        );
         assert_eq!(
             changes[0]["params"]["textDocument"]["uri"],
             try_path_to_uri(&dependency.canonicalize().unwrap()).unwrap()
@@ -566,7 +574,11 @@ fn fresh_diagnostics_actions_and_hierarchies_observe_changed_peer_overlays() {
         assert_eq!(peer.frames(method).len(), 3, "{action}");
         assert_eq!(
             peer.frames("textDocument/didOpen").len(),
-            if action == "project_diagnostics" { 1 } else { 2 },
+            if action == "project_diagnostics" {
+                1
+            } else {
+                2
+            },
             "native project diagnostics must not open its anchor or reported resources"
         );
         assert!(peer.frames("textDocument/didClose").is_empty());

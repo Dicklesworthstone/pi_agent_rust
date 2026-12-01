@@ -732,19 +732,29 @@ mod tests {
                 },
             };
             let text = "x".repeat(MAX_OUTPUT_BYTES);
-            let partial = preview(vec![ContentBlock::Text(crate::model::TextContent::new(&text))]);
+            let partial = preview(vec![ContentBlock::Text(crate::model::TextContent::new(
+                &text,
+            ))]);
             let output = collect(
                 futures::stream::iter(
-                    vec![partial.clone(), partial.clone(), terminal(StopReason::Stop, &text, 0.0)]
-                        .into_iter()
-                        .map(Ok),
+                    vec![
+                        partial.clone(),
+                        partial.clone(),
+                        terminal(StopReason::Stop, &text, 0.0),
+                    ]
+                    .into_iter()
+                    .map(Ok),
                 ),
                 &owner,
             )
             .await
             .unwrap();
             assert_eq!(output.text, text);
-            assert!(collect(futures::stream::iter(vec![Ok(partial)]), &owner).await.is_err());
+            assert!(
+                collect(futures::stream::iter(vec![Ok(partial)]), &owner)
+                    .await
+                    .is_err()
+            );
             for bad in [
                 preview(vec![ContentBlock::Text(crate::model::TextContent::new(
                     "x".repeat(MAX_OUTPUT_BYTES + 1),
@@ -759,10 +769,17 @@ mod tests {
                     }),
                 ]),
             ] {
-                assert!(collect(
-                    futures::stream::iter(vec![Ok(bad), Ok(terminal(StopReason::Stop, "ok", 0.0))]),
-                    &owner,
-                ).await.is_err());
+                assert!(
+                    collect(
+                        futures::stream::iter(vec![
+                            Ok(bad),
+                            Ok(terminal(StopReason::Stop, "ok", 0.0))
+                        ]),
+                        &owner,
+                    )
+                    .await
+                    .is_err()
+                );
             }
         });
     }
@@ -771,7 +788,11 @@ mod tests {
     fn dropping_a_sample_retains_usage_from_sparse_previews_once() {
         let budget = CostBudget::new(None, Some(10.0), 0.0).unwrap();
         let mut partial = AssistantMessage::default();
-        partial.content.push(ContentBlock::Text(crate::model::TextContent::new("preview")));
+        partial
+            .content
+            .push(ContentBlock::Text(crate::model::TextContent::new(
+                "preview",
+            )));
         partial.usage.cost.total = 1.25;
         let snapshot = StreamEvent::Snapshot {
             partial: Arc::new(partial),
@@ -780,11 +801,7 @@ mod tests {
                 delta: "view".into(),
             },
         };
-        let (agent, probe) = agent(
-            vec![snapshot.clone(), snapshot],
-            true,
-            Some(budget.clone()),
-        );
+        let (agent, probe) = agent(vec![snapshot.clone(), snapshot], true, Some(budget.clone()));
         let host = AgentToolInvocationHost::new(&agent, Arc::new(|_| {}));
         let owner = AgentCx::for_request();
         let mut pending = Box::pin(owner.with_current(host.sample(request(), "sampling-owner")));

@@ -224,9 +224,17 @@ impl LspTool {
             self.synced_with_timeout(path, remaining),
         )
         .await
-        .map_err(|_| tool_err("LSP_TIMEOUT", "analysis startup or synchronization timed out"))??;
+        .map_err(|_| {
+            tool_err(
+                "LSP_TIMEOUT",
+                "analysis startup or synchronization timed out",
+            )
+        })??;
         let before = entry.client.synchronized_text(&uri).ok_or_else(|| {
-            tool_err("LSP_DIAGNOSTIC_STALE", "analysis source was not synchronized")
+            tool_err(
+                "LSP_DIAGNOSTIC_STALE",
+                "analysis source was not synchronized",
+            )
         })?;
         entry
             .client
@@ -237,7 +245,10 @@ impl LspTool {
             .refresh_diagnostic_context(&uri, budget.remaining()?)
             .await?;
         let source = entry.client.synchronized_text(&uri).ok_or_else(|| {
-            tool_err("LSP_DIAGNOSTIC_STALE", "analysis source was retired during refresh")
+            tool_err(
+                "LSP_DIAGNOSTIC_STALE",
+                "analysis source was retired during refresh",
+            )
         })?;
         if source.as_ref() != before.as_ref() {
             return Err(tool_err(

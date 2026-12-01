@@ -864,11 +864,7 @@ while True:
 
     #[test]
     fn peer_changes_retire_push_reports_until_the_anchor_has_fresh_provenance() {
-        for policy in [
-            json!(1),
-            json!(2),
-            json!({"openClose":true,"change":0}),
-        ] {
+        for policy in [json!(1), json!(2), json!({"openClose":true,"change":0})] {
             let temp = tempfile::tempdir().unwrap();
             let rt = runtime();
             let client = connect(temp.path(), json!({"textDocumentSync":policy}), &rt);

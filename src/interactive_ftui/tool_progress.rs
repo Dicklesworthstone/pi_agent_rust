@@ -615,7 +615,10 @@ mod tests {
         });
         assert_eq!(
             take_output(),
-            ("seed unseen prefix tail".to_string(), "hidden reasoning".to_string())
+            (
+                "seed unseen prefix tail".to_string(),
+                "hidden reasoning".to_string()
+            )
         );
         assert_eq!(Arc::strong_count(&partial), 1);
 
