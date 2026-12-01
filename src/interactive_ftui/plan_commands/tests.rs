@@ -792,6 +792,222 @@ fn a_newer_native_selection_wins_even_without_a_terminal_command() {
 }
 
 #[test]
+fn same_value_sdk_selections_retire_restore_without_invalidating_review_or_pins() {
+    for selection in ["model", "thinking", "model_and_thinking"] {
+        let (mut handle, events) = role_fixture(Session::in_memory(), false);
+        let state = handle.session().agent.plan_state();
+        let origin = state.context_origin().unwrap();
+        let mut controller = role_controller();
+        run(controller.execute(&mut handle, "enter")).unwrap();
+        assert!(
+            state.accepts_context_origin(&origin),
+            "automatic planner installation must retain its ownership"
+        );
+        submit(&handle, PLAN);
+        let review = state.pending_review().unwrap();
+        let id = display(&mut controller, &mut handle);
+        let planner = ModelSelection::current(&handle);
+        let session_origin = handle
+            .session()
+            .session_action_admission_gate()
+            .capture_origin();
+        assert!(
+            !run(handle.set_plan_role_model(
+                "openai",
+                "ftui-plan-control-fixture",
+                ThinkingLevel::High,
+                &session_origin,
+                None,
+            ))
+            .unwrap(),
+            "a role transition without its context token must not install a model"
+        );
+        assert!(state.accepts_context_origin(&origin));
+        match selection {
+            "model" => run(handle.set_model(&planner.provider, &planner.model)).unwrap(),
+            "thinking" => run(handle.set_thinking_level(planner.thinking)).unwrap(),
+            _ => run(handle.set_model_with_thinking(
+                &planner.provider,
+                &planner.model,
+                planner.thinking,
+            ))
+            .unwrap(),
+        }
+        assert!(!state.accepts_context_origin(&origin), "{selection}");
+        assert_eq!(ModelSelection::current(&handle), planner);
+        assert_eq!(state.mode(), PlanMode::PendingApproval);
+        assert!(review.same_submission(&state.pending_review().unwrap()));
+        assert!(!state.allows_effects(ToolEffects::write()));
+        let output = run(controller.execute(&mut handle, &format!("approve {id}"))).unwrap();
+        assert!(!output.contains("Restored execution model"), "{selection}");
+        assert_eq!(ModelSelection::current(&handle), planner);
+        assert_eq!(state.approved_plan().as_deref(), Some(review.text()));
+        assert!(controller.model_restore.is_none());
+
+        let pin = handle.session().agent.system_prompt().unwrap().to_string();
+        assert!(pin.contains(review.text()));
+        run(handle.set_thinking_level(planner.thinking)).unwrap();
+        assert_eq!(state.mode(), PlanMode::Approved);
+        assert_eq!(handle.session().agent.system_prompt(), Some(pin.as_str()));
+        run(controller.execute(&mut handle, "off")).unwrap();
+        assert_eq!(
+            handle.session().agent.system_prompt(),
+            Some("original instructions")
+        );
+        assert_eq!(ModelSelection::current(&handle), planner);
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn rejected_or_unsaved_explicit_selections_preserve_automatic_role_ownership() {
+    for selection in ["model", "thinking"] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut stored = Session::in_memory();
+        stored.path = Some(directory.path().join("session.jsonl"));
+        let (mut handle, events) = role_fixture(stored, true);
+        let mut controller = role_controller();
+        run(controller.execute(&mut handle, "enter")).unwrap();
+        let state = handle.session().agent.plan_state();
+        let origin = state.context_origin().unwrap();
+        let planner = ModelSelection::current(&handle);
+        assert!(run(handle.set_model("anthropic", "missing-model")).is_err());
+        assert!(state.accepts_context_origin(&origin));
+
+        let blocker = directory.path().join("not-a-directory");
+        std::fs::write(&blocker, b"sentinel").unwrap();
+        handle.session_store().try_lock().unwrap().path = Some(blocker.join("session.jsonl"));
+        let failure = if selection == "model" {
+            run(handle.set_model("ollama", "implementation-fixture"))
+        } else {
+            run(handle.set_thinking_level(ThinkingLevel::Medium))
+        };
+        assert!(failure.is_err_and(|error| error.is_session_persistence()));
+        assert!(state.accepts_context_origin(&origin), "{selection}");
+        assert_eq!(ModelSelection::current(&handle), planner);
+        assert!(
+            run(controller
+                .model_restore
+                .as_ref()
+                .unwrap()
+                .still_owned(&handle))
+            .unwrap()
+        );
+        assert!(handle.session().ensure_provider_reentry_allowed().is_err());
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"sentinel");
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn extension_same_value_intent_wins_while_automatic_restoration_waits_for_admission() {
+    for provider_wait in [false, true] {
+        for thinking in [false, true] {
+            let (mut handle, events) = role_fixture(Session::in_memory(), false);
+            let mut controller = role_controller();
+            run(controller.execute(&mut handle, "enter")).unwrap();
+            submit(&handle, PLAN);
+            let state = handle.session().agent.plan_state();
+            let review = state.pending_review().unwrap();
+            let planner = ModelSelection::current(&handle);
+            run(async move {
+                let directory = tempfile::tempdir().unwrap();
+                handle
+                    .session_mut()
+                    .enable_extensions(&[], directory.path(), None, &[])
+                    .await
+                    .unwrap();
+                let extension = handle
+                    .extension_manager()
+                    .unwrap()
+                    .session_handle()
+                    .unwrap();
+                let actions = handle.session().session_action_admission_gate();
+                let admission = handle.session().provider_admission_gate();
+                let session_origin = actions.capture_origin();
+                let context = state.context_origin().unwrap();
+                assert!(
+                    extension
+                        .set_model(
+                            "anthropic".to_string(),
+                            "missing-model".to_string(),
+                            Some(session_origin.clone()),
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    extension
+                        .set_thinking_level(planner.thinking.to_string(), None)
+                        .await
+                        .is_err(),
+                    "missing task provenance cannot retire automatic ownership"
+                );
+                assert!(state.accepts_context_origin(&context));
+                let entries = handle.session_store().try_lock().unwrap().entries.len();
+                let cx = AgentCx::for_current_or_request();
+                let held = if provider_wait {
+                    admission.acquire(&cx).await.unwrap()
+                } else {
+                    actions.acquire(&cx).await.unwrap()
+                };
+                let mut explicit = if thinking {
+                    extension.set_thinking_level(
+                        planner.thinking.to_string(),
+                        Some(session_origin.clone()),
+                    )
+                } else {
+                    extension.set_model(
+                        planner.provider.clone(),
+                        planner.model.clone(),
+                        Some(session_origin.clone()),
+                    )
+                };
+                if !provider_wait {
+                    assert!(futures::poll!(explicit.as_mut()).is_pending());
+                }
+                {
+                    let mut automatic = Box::pin(cx.with_current(handle.set_plan_role_model(
+                        "openai",
+                        "ftui-plan-control-fixture",
+                        ThinkingLevel::High,
+                        &session_origin,
+                        Some(&context),
+                    )));
+                    assert!(futures::poll!(automatic.as_mut()).is_pending());
+                    if provider_wait {
+                        explicit.await.unwrap();
+                        drop(held);
+                    } else {
+                        drop(held);
+                        explicit.await.unwrap();
+                    }
+                    assert!(
+                        !automatic.await.unwrap(),
+                        "intent accepted during admission must win before automatic installation"
+                    );
+                }
+                assert!(!state.accepts_context_origin(&context));
+                assert!(actions.origin_source().accepts(&session_origin));
+                assert_eq!(ModelSelection::current(&handle), planner);
+                assert_eq!(
+                    handle.session_store().try_lock().unwrap().entries.len(),
+                    entries
+                );
+                assert_eq!(state.mode(), PlanMode::PendingApproval);
+                assert!(review.same_submission(&state.pending_review().unwrap()));
+                assert!(!state.allows_effects(ToolEffects::write()));
+                let output = controller.execute(&mut handle, "off").await.unwrap();
+                assert!(!output.contains("Restored execution model"));
+                assert_eq!(ModelSelection::current(&handle), planner);
+                assert!(controller.model_restore.is_none());
+                assert_eq!(events.load(Ordering::SeqCst), 0);
+            });
+        }
+    }
+}
+
+#[test]
 fn a_replaced_session_never_receives_the_previous_sessions_restore() {
     let (mut first, _) = role_fixture(Session::in_memory(), false);
     let mut controller = role_controller();
@@ -1013,6 +1229,7 @@ fn indeterminate_model_save_requires_session_recovery_not_a_plan_save() {
         .session()
         .session_action_admission_gate()
         .capture_origin();
+    let context = handle.session().agent.plan_state().context_origin();
     let blocker = temp.path().join("not-a-directory");
     std::fs::write(&blocker, b"sentinel").unwrap();
     handle.session_store().try_lock().unwrap().path = Some(blocker.join("session.jsonl"));
@@ -1021,6 +1238,7 @@ fn indeterminate_model_save_requires_session_recovery_not_a_plan_save() {
         "ftui-plan-control-fixture",
         ThinkingLevel::High,
         &origin,
+        context.as_ref(),
     ))
     .unwrap_err();
     assert!(error.is_session_persistence());

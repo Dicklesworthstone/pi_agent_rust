@@ -6302,6 +6302,7 @@ fn explicit_model_selection_retires_child_role_but_automatic_changes_preserve_it
             "automatic",
             crate::model::ThinkingLevel::Off,
             &origin,
+            None,
         ))
         .unwrap()
     );

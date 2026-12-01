@@ -202,6 +202,7 @@ impl ModelRoles {
             &restore.previous.model,
             restore.previous.thinking,
             &restore.origin.session,
+            restore.origin.context.as_ref(),
         ))
         .await?;
         self.forget();
@@ -275,6 +276,7 @@ impl ModelRoles {
                 &entry.model.id,
                 resolution.thinking_level.unwrap_or(expected.thinking),
                 &origin.session,
+                origin.context.as_ref(),
             ))
             .await?;
         self.pending = None;

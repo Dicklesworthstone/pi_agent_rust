@@ -16739,6 +16739,7 @@ mod extensions_integration_tests {
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
                 model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: SessionActionAdmissionGate::default(),
                 is_streaming: Arc::new(AtomicBool::new(true)),
                 is_compacting: Arc::new(AtomicBool::new(true)),
@@ -16801,6 +16802,7 @@ mod extensions_integration_tests {
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
                 model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: SessionActionAdmissionGate::default(),
                 is_streaming: Arc::new(AtomicBool::new(false)),
                 is_compacting: Arc::new(AtomicBool::new(false)),
@@ -16835,6 +16837,7 @@ mod extensions_integration_tests {
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
                 model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: session_action_admission.clone(),
                 is_streaming: Arc::new(AtomicBool::new(false)),
                 is_compacting: Arc::new(AtomicBool::new(false)),
@@ -22992,6 +22995,7 @@ mod turn_event_tests {
 struct AgentExtensionSession {
     handle: SessionHandle,
     model_catalog: ExtensionModelCatalog,
+    plan_state: crate::plan::PlanState,
     session_action_admission: SessionActionAdmissionGate,
     is_streaming: Arc<AtomicBool>,
     is_compacting: Arc<AtomicBool>,
@@ -23141,6 +23145,7 @@ impl crate::extensions::ExtensionSession for AgentExtensionSession {
             .await
             .map_err(|e| Error::session(format!("Failed to lock session: {e}")))?;
         catalog.select_resolved(&mut session, provider, model_id);
+        self.plan_state.retire_model_role_ownership();
         Ok(())
     }
 
@@ -23159,7 +23164,9 @@ impl crate::extensions::ExtensionSession for AgentExtensionSession {
             level,
             None,
         )
-        .await
+        .await?;
+        self.plan_state.retire_model_role_ownership();
+        Ok(())
     }
 
     async fn get_thinking_level(&self) -> Option<String> {
@@ -24522,6 +24529,7 @@ impl AgentSession {
             &target.model,
             target.thinking.unwrap_or_default(),
             origin,
+            None,
         )
         .await
     }
@@ -24536,12 +24544,22 @@ impl AgentSession {
         model: &str,
         thinking: crate::model::ThinkingLevel,
         origin: &SessionActionOrigin,
+        plan_context: Option<&crate::plan::PlanContextOrigin>,
     ) -> Result<bool> {
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission.clone();
         let _session_action = session_actions.acquire_origin(origin).await?;
+        // An explicit extension choice may have succeeded while provider or
+        // Session admission was pending, including a same-value choice that
+        // did not change the journal. Keep both permits through this check
+        // and the durable install so newer intent cannot be overwritten.
+        if plan_context
+            .is_some_and(|context| !self.agent.plan_state().accepts_context_origin(context))
+        {
+            return Ok(false);
+        }
         self.set_provider_model_selection(
             provider,
             model,
@@ -24682,6 +24700,9 @@ impl AgentSession {
         drop(session);
         self.install_prepared_model_selection(prepared);
         self.clear_provider_reentry_quarantine();
+        if !automatic {
+            self.agent.plan_state().retire_model_role_ownership();
+        }
         Ok(true)
     }
 
@@ -24909,6 +24930,7 @@ impl AgentSession {
         if changed {
             self.clear_provider_reentry_quarantine();
         }
+        self.agent.plan_state().retire_model_role_ownership();
         Ok(())
     }
 
@@ -28199,6 +28221,7 @@ impl AgentSession {
         manager.set_session(Arc::new(AgentExtensionSession {
             handle: SessionHandle(self.session.clone()),
             model_catalog: ExtensionModelCatalog::new(Arc::clone(&candidate_ai_completion)),
+            plan_state: self.agent.plan_state(),
             session_action_admission: self.session_action_admission.clone(),
             is_streaming: Arc::clone(&self.extensions_is_streaming),
             is_compacting: Arc::clone(&self.extensions_is_compacting),

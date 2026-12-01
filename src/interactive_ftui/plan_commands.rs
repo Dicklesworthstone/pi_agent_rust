@@ -379,6 +379,7 @@ impl PlanController {
                         &selection.model,
                         selection.thinking,
                         &origin.session,
+                        origin.context.as_ref(),
                     )
                     .await
             }
@@ -449,6 +450,7 @@ impl PlanController {
                 &previous.model,
                 previous.thinking,
                 &restore.origin.session,
+                restore.origin.context.as_ref(),
             )
             .await
         {

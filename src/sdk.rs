@@ -3591,7 +3591,7 @@ impl AgentSessionHandle {
         Ok(())
     }
 
-    /// Both terminal surfaces use the same automatic planning-role selection.
+    /// Frontends use the same owned automatic planning-role selection.
     /// Preserve prewalk, but retire an older fallback cycle only after durable
     /// install: its cooldown must not silently replace the selected planner.
     pub(crate) async fn set_plan_role_model(
@@ -3600,10 +3600,14 @@ impl AgentSessionHandle {
         model: &str,
         thinking: crate::model::ThinkingLevel,
         origin: &crate::extensions::SessionActionOrigin,
+        context: Option<&crate::plan::PlanContextOrigin>,
     ) -> Result<bool> {
+        let Some(context) = context else {
+            return Ok(false);
+        };
         let installed = self
             .session
-            .set_automatic_model_selection(provider, model, thinking, origin)
+            .set_automatic_model_selection(provider, model, thinking, origin, Some(context))
             .await?;
         if installed {
             self.failover_state.clear();

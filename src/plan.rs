@@ -242,8 +242,9 @@ pub struct PlanState {
 }
 
 /// Identity of the active plan context, independent of its changing mode or
-/// proposal. A selected branch or Session replacement retires it; ordinary
-/// appends and plan decisions keep it. Retaining the allocation prevents ABA.
+/// proposal. Navigation and explicit model/effort intent retire automatic
+/// model-role ownership; ordinary appends and plan decisions keep it.
+/// Retaining the allocation prevents ABA without invalidating a plan review.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlanContextOrigin(Arc<()>);
 
@@ -318,6 +319,15 @@ impl PlanState {
         self.inner
             .read()
             .is_ok_and(|inner| Arc::ptr_eq(&inner.context_origin.0, &origin.0))
+    }
+
+    /// Successful explicit model/effort intent supersedes an automatic role,
+    /// even when it selects the value already in use. Keep proposal identity,
+    /// review approval, prompt pins and the executor gate exactly as they are.
+    pub(crate) fn retire_model_role_ownership(&self) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.context_origin = PlanContextOrigin::default();
+        }
     }
 
     /// Enter planning. Returns the previous mode.
@@ -550,6 +560,27 @@ mod tests {
         );
         assert!(state.approve_review(&another).is_none());
         assert!(state.pending_review().is_none());
+    }
+
+    #[test]
+    fn explicit_model_intent_retires_only_automatic_role_ownership() {
+        let (state, review) = review_fixture();
+        let origin = state.context_origin().unwrap();
+        let shared = state.clone();
+        shared.retire_model_role_ownership();
+        assert!(!state.accepts_context_origin(&origin));
+        let current = state.context_origin().unwrap();
+        assert!(shared.accepts_context_origin(&current));
+        assert_eq!(state.mode(), PlanMode::PendingApproval);
+        assert!(review.same_submission(&state.pending_review().unwrap()));
+        assert!(!state.allows_effects(ToolEffects::write()));
+        assert_eq!(state.approve_review(&review).as_deref(), Some(review.text()));
+
+        shared.retire_model_role_ownership();
+        assert!(!state.accepts_context_origin(&current));
+        assert_eq!(state.mode(), PlanMode::Approved);
+        assert_eq!(state.approved_plan().as_deref(), Some(review.text()));
+        assert!(state.allows_effects(ToolEffects::write()));
     }
 
     #[test]
