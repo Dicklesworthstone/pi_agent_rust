@@ -5,8 +5,9 @@
 //! Reviewing a proposal never grants permission for its implementation tools.
 
 use super::*;
-use crate::model::{AssistantMessage, StopReason};
+use crate::model::{AssistantMessage, StopReason, ThinkingLevel};
 use crate::plan::{PlanChange, PlanMode, PlanPersistence, PlanState};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -35,6 +36,259 @@ impl Mode {
             Self::Code => "code",
             Self::Plan => "plan",
         }
+    }
+}
+
+#[derive(Clone)]
+struct ModelOrigin {
+    session: crate::extensions::SessionActionOrigin,
+    context: Option<crate::plan::PlanContextOrigin>,
+}
+
+impl ModelOrigin {
+    fn capture(handle: &AgentSessionHandle) -> Self {
+        Self {
+            session: handle
+                .session()
+                .session_action_admission_gate()
+                .capture_origin(),
+            context: handle.session().agent.plan_state().context_origin(),
+        }
+    }
+
+    fn is_current(&self, handle: &AgentSessionHandle) -> bool {
+        handle
+            .session()
+            .session_action_admission_gate()
+            .origin_source()
+            .accepts(&self.session)
+            && self.context.as_ref().is_some_and(|context| {
+                handle
+                    .session()
+                    .agent
+                    .plan_state()
+                    .accepts_context_origin(context)
+            })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ModelSelection {
+    provider: String,
+    model: String,
+    thinking: ThinkingLevel,
+}
+
+impl ModelSelection {
+    fn current(handle: &AgentSessionHandle) -> Self {
+        let (provider, model) = handle.model();
+        Self {
+            provider,
+            model,
+            thinking: handle.thinking_level().unwrap_or_default(),
+        }
+    }
+}
+
+struct ModelRestore {
+    origin: ModelOrigin,
+    previous: ModelSelection,
+    planner: ModelSelection,
+}
+
+impl ModelRestore {
+    async fn still_owned(&self, handle: &AgentSessionHandle, cx: &AgentCx) -> Result<bool> {
+        if !self.origin.is_current(handle) {
+            return Ok(false);
+        }
+        let current = ModelSelection::current(handle);
+        if current == self.planner {
+            return Ok(true);
+        }
+        // A provider fallback still belongs to the planner. Explicit model or
+        // effort choices retire this ownership; incidental store contention
+        // must not lose the captured execution selection.
+        let store = handle.session_store();
+        let session = store.lock(cx).await?;
+        if !self.origin.is_current(handle) || ModelSelection::current(handle) != current {
+            return Ok(false);
+        }
+        let fallback_thinking = handle.session().clamp_thinking_level_for_model(
+            &current.provider,
+            &current.model,
+            self.planner.thinking,
+        );
+        Ok(current.thinking == fallback_thinking
+            && session
+                .active_failover_provenance_for_current_path()
+                .is_some_and(|provenance| {
+                    provenance.primary_provider == self.planner.provider
+                        && provenance.primary_model_id == self.planner.model
+                        && provenance
+                            .primary_thinking_level
+                            .as_deref()
+                            .and_then(|level| level.parse::<ThinkingLevel>().ok())
+                            == Some(self.planner.thinking)
+                        && provenance.fallback_provider == current.provider
+                        && provenance.fallback_model_id == current.model
+                }))
+    }
+}
+
+/// Runtime ownership of automatic planner selection. Nothing here reconstructs
+/// an execution model from saved history: only a selection made by this owner
+/// can later restore the actual provider/model/effort that preceded it.
+#[derive(Default)]
+pub(super) struct ModelRoles {
+    spec: Option<String>,
+    restore: Option<ModelRestore>,
+    pending: Option<(ModelOrigin, ModelSelection)>,
+}
+
+impl ModelRoles {
+    pub(super) fn new(cli: &crate::cli::Cli, config: &Config) -> Self {
+        Self {
+            spec: cli
+                .plan
+                .clone()
+                .or_else(|| config.model_roles.as_ref().and_then(|roles| roles.plan.clone()))
+                .filter(|spec| !spec.trim().is_empty()),
+            ..Self::default()
+        }
+    }
+
+    /// Even an explicit selection of the currently active planner owns the
+    /// resulting model. Call only after the explicit SDK transition succeeds.
+    pub(super) fn forget(&mut self) {
+        self.restore = None;
+        self.pending = None;
+    }
+
+    pub(super) async fn synchronize(
+        &mut self,
+        handle: &mut AgentSessionHandle,
+        config: &Config,
+        cwd: &Path,
+        cx: &AgentCx,
+        entering: bool,
+    ) -> Result<()> {
+        let stale = match self.restore.as_ref() {
+            Some(restore) => !restore.still_owned(handle, cx).await?,
+            None => false,
+        };
+        if stale
+            || self.pending.as_ref().is_some_and(|(origin, expected)| {
+                !origin.is_current(handle) || *expected != ModelSelection::current(handle)
+            })
+        {
+            self.forget();
+        }
+        if Mode::from_native(handle.session().agent.plan_state().mode()) == Mode::Plan {
+            if entering && self.spec.is_some() {
+                self.pending = Some((ModelOrigin::capture(handle), ModelSelection::current(handle)));
+            }
+            return self.select_pending(handle, config, cwd, cx).await;
+        }
+        self.pending = None;
+        let Some(restore) = self.restore.as_ref() else {
+            return Ok(());
+        };
+        if !restore.origin.is_current(handle) {
+            self.forget();
+            return Ok(());
+        }
+        cx.with_current(handle.set_plan_role_model(
+            &restore.previous.provider,
+            &restore.previous.model,
+            restore.previous.thinking,
+            &restore.origin.session,
+        ))
+        .await?;
+        self.forget();
+        Ok(())
+    }
+
+    async fn select_pending(
+        &mut self,
+        handle: &mut AgentSessionHandle,
+        config: &Config,
+        cwd: &Path,
+        cx: &AgentCx,
+    ) -> Result<()> {
+        let Some((origin, expected)) = self.pending.as_ref() else {
+            return Ok(());
+        };
+        let Some(spec) = self.spec.as_ref() else {
+            return Ok(());
+        };
+        let registry = handle
+            .session()
+            .model_registry_snapshot()?
+            .ok_or_else(|| Error::config("Planning model selection requires a model registry"))?;
+        let cli = AcpLaunchOptions {
+            plan: Some(spec.clone()),
+            ..AcpLaunchOptions::default()
+        }
+        .selection_cli()?;
+        let unresolved = || Error::validation(format!("Unknown configured planning model: {spec}"));
+        let resolution = crate::app::resolve_role_model(
+            crate::models::ModelRole::Plan,
+            &cli,
+            config,
+            &registry,
+        )
+        .ok_or_else(unresolved)?;
+        // The shared selector's warning carries a placeholder registry entry,
+        // not an admitted fallback. Never send a request to that placeholder.
+        if resolution.warning.is_some() {
+            return Err(unresolved());
+        }
+        let entry = registry
+            .find(&resolution.model_entry.model.provider, &resolution.model_entry.model.id)
+            .ok_or_else(unresolved)?;
+        let scope = config
+            .model_scope_overrides
+            .as_deref()
+            .and_then(|overrides| crate::failover::best_scope_override(overrides, cwd));
+        if crate::failover::provider_is_disabled(
+            config.disabled_providers.as_deref().unwrap_or_default(),
+            scope,
+            &entry.model.provider,
+        ) {
+            return Err(Error::validation(format!(
+                "Planning provider is disabled: {}",
+                entry.model.provider
+            )));
+        }
+        let previous = self
+            .restore
+            .as_ref()
+            .map_or_else(|| expected.clone(), |restore| restore.previous.clone());
+        let origin = origin.clone();
+        if !origin.is_current(handle) || ModelSelection::current(handle) != *expected {
+            self.forget();
+            return Ok(());
+        }
+        let installed = cx
+            .with_current(handle.set_plan_role_model(
+                &entry.model.provider,
+                &entry.model.id,
+                resolution.thinking_level.unwrap_or(expected.thinking),
+                &origin.session,
+            ))
+            .await?;
+        self.pending = None;
+        if installed {
+            let planner = ModelSelection::current(handle);
+            self.restore = (planner != previous).then_some(ModelRestore {
+                origin,
+                previous,
+                planner,
+            });
+        } else {
+            self.forget();
+        }
+        Ok(())
     }
 }
 
@@ -328,7 +582,12 @@ async fn apply_selection(
     let available_models = state.available_models.clone();
     let config = Arc::clone(&state.config);
     let cwd = state.cwd.clone();
-    let handle = state.agent_session.as_mut().ok_or_else(|| {
+    let AcpSessionState {
+        agent_session,
+        plan_models,
+        ..
+    } = &mut *state;
+    let handle = agent_session.as_mut().ok_or_else(|| {
         failure(
             PROMPT_IN_PROGRESS,
             "Session owner has not finished its prompt",
@@ -366,6 +625,19 @@ async fn apply_selection(
     // Native transitions are live before saving. Never report a failed save as
     // a rollback or allow a provider to act on an undurable approval.
     let persistence = confirm_persistence(handle, &change.persistence);
+    let model_selection = if persistence.is_ok() {
+        plan_models
+            .synchronize(
+                handle,
+                &config,
+                &cwd,
+                cx,
+                mode == Mode::Plan && Mode::from_native(current) != Mode::Plan,
+            )
+            .await
+    } else {
+        Ok(())
+    };
     out.send(mode_update(session_id, change.mode))
         .map_err(|_| failure(INTERNAL_ERROR, "ACP output is unavailable"))?;
     let configuration = config_options_for_handle(handle, &available_models, &config, &cwd)
@@ -388,6 +660,24 @@ async fn apply_selection(
             })),
         });
     }
+    if let Err(error) = model_selection {
+        return Err(JsonRpcError {
+            code: if error.is_session_persistence() {
+                INTERNAL_ERROR
+            } else {
+                INVALID_PARAMS
+            },
+            message: format!(
+                "Session is in {} mode, but its model transition failed: {error}",
+                Mode::from_native(change.mode).id(),
+            ),
+            data: Some(json!({
+                "applied": change.changed,
+                "currentModeId": Mode::from_native(change.mode).id(),
+                "modelSelection": "failed",
+            })),
+        });
+    }
     Ok(configuration)
 }
 
@@ -402,6 +692,21 @@ fn confirm_persistence(handle: &AgentSessionHandle, persistence: &PlanPersistenc
         ));
     }
     Ok(())
+}
+
+/// Extension models are available only after startup. The readonly gate is
+/// already installed; select its configured planner before publishing the
+/// session. A restored session has no inherited execution-model authority.
+pub(super) async fn initialize_models(state: &mut AcpSessionState, cx: &AgentCx) -> Result<()> {
+    let handle = state
+        .agent_session
+        .as_mut()
+        .ok_or_else(|| Error::session("Cannot select planning models without the session owner"))?;
+    let planning = Mode::from_native(handle.session().agent.plan_state().mode()) == Mode::Plan;
+    state
+        .plan_models
+        .synchronize(handle, &state.config, &state.cwd, cx, planning)
+        .await
 }
 
 /// Apply launch intent once, before admitting a newly constructed session.
@@ -559,6 +864,7 @@ pub(super) async fn finish_turn(
     session_id: &str,
     updates: &AcpRecoveryUpdates,
     auto_approve: bool,
+    models: &mut ModelRoles,
     on_event: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> Result<AssistantMessage> {
     let message = initial?;
@@ -576,6 +882,7 @@ pub(super) async fn finish_turn(
         session_id,
         updates,
         auto_approve,
+        models,
         on_event,
     )
     .await
@@ -593,9 +900,10 @@ pub(super) async fn finish_command(
     session_id: &str,
     updates: &AcpRecoveryUpdates,
     auto_approve: bool,
+    models: &mut ModelRoles,
     on_event: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> Option<Result<AssistantMessage>> {
-    match review_pending(handle, &abort, cx, out, session_id, updates, auto_approve).await {
+    match review_pending(handle, &abort, cx, out, session_id, updates, auto_approve, models).await {
         Ok(true) => Some(
             handle
                 .continue_turn_with_abort(abort, move |event| on_event(event))
@@ -606,6 +914,7 @@ pub(super) async fn finish_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn review_pending(
     handle: &mut AgentSessionHandle,
     abort: &AbortSignal,
@@ -614,6 +923,7 @@ async fn review_pending(
     session_id: &str,
     updates: &AcpRecoveryUpdates,
     auto_approve: bool,
+    models: &mut ModelRoles,
 ) -> Result<bool> {
     if abort.is_aborted() || cx.is_cancel_requested() {
         return Err(Error::Aborted);
@@ -654,6 +964,17 @@ async fn review_pending(
     let persistence = confirm_persistence(handle, &change.persistence);
     updates.finish(handle);
     persistence?;
+    if approved {
+        let restored = mcp::cancellable(
+            abort,
+            cx,
+            models.synchronize(handle, &updates.config, &updates.cwd, cx, false),
+        )
+        .await
+        .unwrap_or(Err(Error::Aborted));
+        updates.finish(handle);
+        restored?;
+    }
     // The caller continues the approved conversation without fabricating a
     // user message. Retry, cancellation, budgets and saving remain SDK-owned.
     Ok(approved)

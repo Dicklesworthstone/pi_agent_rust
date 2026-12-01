@@ -386,9 +386,9 @@ async fn emit_text(out: &AcpOutput, id: &str, text: &str) -> Result<(), String> 
 }
 
 /// Abort wins before the first operation poll. Dropping an in-flight native
-/// MCP connection future invokes its construction/handshake cleanup guards.
-/// A durable trust decision already written is NOT rolled back by cancellation.
-async fn cancellable<F: Future>(
+/// operation invokes its cleanup and persistence guards. A durable decision
+/// already written is NOT rolled back by cancellation.
+pub(super) async fn cancellable<F: Future>(
     signal: &AbortSignal,
     cx: &AgentCx,
     work: F,
@@ -867,6 +867,7 @@ mod tests {
                     available_models: Vec::new(),
                     config: Arc::new(crate::config::Config::default()),
                     plan_auto_approve: false,
+                    plan_models: crate::acp::planning::ModelRoles::default(),
                     global_dir: root.path().into(),
                 }));
                 let (out, receiver) = std::sync::mpsc::sync_channel(128);

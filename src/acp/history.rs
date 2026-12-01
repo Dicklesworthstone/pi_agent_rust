@@ -251,6 +251,11 @@ pub(super) async fn load(
             .map_err(|error| {
                 HistoryError::internal(format!("Cannot load ACP extensions: {error}"))
             })?;
+        super::planning::initialize_models(&mut state, cx)
+            .await
+            .map_err(|error| {
+                HistoryError::invalid(format!("Cannot select session planning model: {error}"))
+            })?;
         super::arm_acp_prewalk(&mut state, options)
             .await
             .map_err(|error| HistoryError::invalid(format!("Cannot arm prewalk: {error}")))?;
@@ -516,6 +521,11 @@ pub(super) async fn fork(
         .await
         .map_err(|error| {
             HistoryError::internal(format!("Cannot load fork ACP extensions: {error}"))
+        })?;
+    super::planning::initialize_models(&mut state, cx)
+        .await
+        .map_err(|error| {
+            HistoryError::invalid(format!("Cannot select fork planning model: {error}"))
         })?;
     super::arm_acp_prewalk(&mut state, &options)
         .await
@@ -1945,6 +1955,7 @@ mod tests {
                     cwd: cwd.clone(),
                     config: Arc::new(crate::config::Config::default()),
                     plan_auto_approve: false,
+                    plan_models: crate::acp::planning::ModelRoles::default(),
                     global_dir: root.path().to_path_buf(),
                     mcp: None,
                     available_models: Vec::new(),

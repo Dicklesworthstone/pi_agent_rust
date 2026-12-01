@@ -643,6 +643,8 @@ struct AcpSessionState {
     /// Plan review policy from the admitted workspace and explicit host flags.
     /// Ordinary editor tool permissions remain independent of this decision.
     plan_auto_approve: bool,
+    /// The prompt owner carries automatic model-role authority with its SDK handle.
+    plan_models: planning::ModelRoles,
     global_dir: PathBuf,
     /// Remains reachable during a turn so EOF/exit can close external tools.
     mcp: Option<Arc<mcp::SessionMcp>>,
@@ -1383,6 +1385,15 @@ async fn run_with_input(
                                         id,
                                         INTERNAL_ERROR,
                                         format!("Cannot load ACP extensions: {error}"),
+                                    ));
+                                    continue;
+                                }
+                                if let Err(error) = planning::initialize_models(&mut state, &cx).await
+                                {
+                                    let _ = out_tx.send(json_rpc_error(
+                                        id,
+                                        INVALID_PARAMS,
+                                        format!("Cannot select session planning model: {error}"),
                                     ));
                                     continue;
                                 }
@@ -2911,6 +2922,7 @@ fn build_acp_session_with_budget(
     // session. The SDK owns one durable recovery driver and its cross-turn
     // fallback state; rebuilding a handle per prompt would lose that state.
     let plan_auto_approve = cli.plan_yolo || options.config.plan_auto_approve();
+    let plan_models = planning::ModelRoles::new(&cli, &options.config);
     let agent_session =
         AgentSessionHandle::from_session_with_listeners(agent_session, EventListeners::default())
             .with_retry(crate::failover::RetryPolicy::from_config(&options.config))
@@ -2929,6 +2941,7 @@ fn build_acp_session_with_budget(
             cwd,
             config: Arc::new(options.config.clone()),
             plan_auto_approve,
+            plan_models,
             global_dir: options.global_dir(),
             mcp: None,
         },
@@ -3789,7 +3802,9 @@ async fn apply_set_model_request(
         .set_model(&provider, &model)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(agent_session.model())
+    let selected = agent_session.model();
+    guard.plan_models.forget();
+    Ok(selected)
 }
 
 /// Apply a resolved `session/set_model` to a live session.
@@ -3829,8 +3844,10 @@ async fn apply_set_config_option(
         RuntimeConfigOption::ThinkingLevel(level) => agent_session
             .set_thinking_level(level)
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())?,
     }
+    guard.plan_models.forget();
+    Ok(())
 }
 
 /// Keep native reference/media content separate from the user's control prose.
@@ -3900,12 +3917,21 @@ async fn run_prompt(
                     Arc::clone(&guard.config),
                     guard.cwd.clone(),
                     guard.plan_auto_approve,
+                    std::mem::take(&mut guard.plan_models),
                 )
             })
             .ok_or_else(|| Error::session("Agent session is unavailable while a prompt is active")),
         Err(error) => Err(Error::from(error)),
     };
-    let (mut agent_session, mcp_state, available_models, config, cwd, plan_auto_approve) = match taken {
+    let (
+        mut agent_session,
+        mcp_state,
+        available_models,
+        config,
+        cwd,
+        plan_auto_approve,
+        mut plan_models,
+    ) = match taken {
         Ok(taken) => taken,
         Err(error) => return report_prompt_error(&out_tx, &session_id, &error).await,
     };
@@ -3950,16 +3976,35 @@ async fn run_prompt(
     let prepared = if context_command.is_some() {
         None
     } else {
-        mcp::before_prompt(
-            mcp_state.as_ref(),
-            agent_session.session_mut(),
-            mcp_command,
+        let selection = mcp::cancellable(
             &abort_signal,
             &cx,
-            &out_tx,
-            &session_id,
+            plan_models.synchronize(
+                &mut agent_session,
+                &recovery_updates.config,
+                &recovery_updates.cwd,
+                &cx,
+                false,
+            ),
         )
         .await
+        .unwrap_or(Err(Error::Aborted));
+        recovery_updates.finish(&agent_session);
+        match selection {
+            Ok(()) => {
+                mcp::before_prompt(
+                    mcp_state.as_ref(),
+                    agent_session.session_mut(),
+                    mcp_command,
+                    &abort_signal,
+                    &cx,
+                    &out_tx,
+                    &session_id,
+                )
+                .await
+            }
+            Err(error) => Some(report_prompt_error(&out_tx, &session_id, &error).await),
+        }
     };
     let stop_reason = if let Some(reason) = prepared {
         reason
@@ -3999,6 +4044,7 @@ async fn run_prompt(
                 &session_id,
                 &recovery_updates,
                 plan_auto_approve,
+                &mut plan_models,
                 on_event,
             )
             .await
@@ -4041,6 +4087,7 @@ async fn run_prompt(
             &session_id,
             &recovery_updates,
             plan_auto_approve,
+            &mut plan_models,
             on_event,
         )
         .await;
@@ -4068,7 +4115,10 @@ async fn run_prompt(
     // to the editor session. Cleanup must not use a cancelled request context.
     let cleanup_cx = AgentCx::for_request();
     match session_state.lock(&cleanup_cx).await {
-        Ok(mut guard) => guard.agent_session = Some(agent_session),
+        Ok(mut guard) => {
+            guard.agent_session = Some(agent_session);
+            guard.plan_models = plan_models;
+        }
         Err(_) => out_tx
             .shared
             .fail("ACP could not restore its session owner after the prompt"),
@@ -5097,6 +5147,7 @@ mod tests {
             cwd: root.to_path_buf(),
             config: Arc::new(Config::default()),
             plan_auto_approve: false,
+            plan_models: planning::ModelRoles::default(),
             global_dir: root.to_path_buf(),
             mcp: None,
         }));
@@ -8965,6 +9016,7 @@ mod tests {
             cwd: PathBuf::from("."),
             config: Arc::new(Config::default()),
             plan_auto_approve: false,
+            plan_models: planning::ModelRoles::default(),
             global_dir: PathBuf::from("."),
             mcp: None,
         }));
