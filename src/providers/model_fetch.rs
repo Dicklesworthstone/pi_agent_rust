@@ -2182,6 +2182,13 @@ struct OpenAiModelsResponse {
 struct OpenAiModelRow {
     #[serde(deserialize_with = "deserialize_live_model_id")]
     id: String,
+    // Morse's catalog includes image, audio and other non-chat endpoints. The
+    // generic OpenAI parser accepts arbitrary type metadata, but Morse model
+    // discovery must only expose IDs valid for Chat Completions.
+    #[serde(default, rename = "type")]
+    model_type: serde_json::Value,
+    #[serde(default)]
+    reasoning_efforts: serde_json::Value,
     #[serde(default)]
     supported_reasoning_levels: serde_json::Value,
     #[serde(default)]
@@ -2221,13 +2228,18 @@ impl OpenAiModelRow {
         (!tiers.is_empty() || advertised.is_empty()).then_some(tiers)
     }
 
-    fn reasoning_levels(&self) -> Option<DiscoveredReasoning> {
-        let advertised = self
-            .metadata
-            .get("supported_reasoning_levels")
-            .filter(|value| !value.is_null())
-            .unwrap_or(&self.supported_reasoning_levels)
-            .as_array()?;
+    fn reasoning_levels(&self, provider: &str) -> Option<DiscoveredReasoning> {
+        // Morse publishes reasoning_efforts at the top level, rather than the
+        // supported_reasoning_levels used by other compatible providers.
+        let advertised = if canonical_provider_id(provider) == Some("morse") {
+            &self.reasoning_efforts
+        } else {
+            self.metadata
+                .get("supported_reasoning_levels")
+                .filter(|value| !value.is_null())
+                .unwrap_or(&self.supported_reasoning_levels)
+        }
+        .as_array()?;
         if advertised.len() > MAX_ADVERTISED_REASONING_LEVELS {
             return None;
         }
@@ -2495,7 +2507,17 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         ))
     })?;
 
-    let models = normalize_model_ids(provider, parsed.data.iter().map(|row| row.id.clone()))
+    // Morse's /v1/models covers non-chat APIs too (image, search, speech,
+    // etc.). Only "chat" IDs can be used with Pi's Chat Completions route.
+    // Missing/unknown types fail closed for Morse; other providers retain
+    // their existing generic OpenAI catalog behavior.
+    let is_morse = canonical_provider_id(provider) == Some("morse");
+    let rows: Vec<_> = parsed
+        .data
+        .iter()
+        .filter(|row| !is_morse || row.model_type.as_str() == Some("chat"))
+        .collect();
+    let models = normalize_model_ids(provider, rows.iter().map(|row| row.id.clone()))
         .map_err(|error| {
             Error::api(format!(
                 "invalid /v1/models catalog for {provider:?}: {error}"
@@ -2503,7 +2525,7 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         })?;
     let mut tier_rows: HashMap<String, Option<Vec<ServiceTier>>> = HashMap::new();
     let mut conflicting_tier_ids = HashSet::new();
-    for row in &parsed.data {
+    for row in &rows {
         let (_, id) = normalized_registry_key(provider, &row.id);
         let tiers = row.service_tiers();
         if let Some(existing) = tier_rows.get(&id) {
@@ -2521,8 +2543,8 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         .collect();
     let mut reasoning_levels = ReasoningCatalog::new();
     let mut conflicting_ids = HashSet::new();
-    for row in parsed.data {
-        let Some(levels) = row.reasoning_levels() else {
+    for row in rows {
+        let Some(levels) = row.reasoning_levels(provider) else {
             continue;
         };
         let (_, id) = normalized_registry_key(provider, &row.id);
@@ -4016,6 +4038,44 @@ mod tests {
         )
         .expect_err("duplicate response keys must not select an attacker-controlled value");
         assert!(error.to_string().contains("duplicate field"), "{error}");
+    }
+
+    #[test]
+    fn morse_catalog_only_discovers_chat_models_and_their_reasoning_efforts() {
+        // This provider exposes more than chat completions at /v1/models.
+        // An image/search ID must never be presented as an executable chat ID.
+        let body = r#"{"object":"list","data":[
+            {"id":"z-ai/glm-5.3","type":"chat","reasoning_efforts":["none","low","high","max"]},
+            {"id":"qwen/qwen3-coder","type":"chat","reasoning_efforts":[]},
+            {"id":"image-model","type":"image","reasoning_efforts":["high"]},
+            {"id":"search-model","type":"search"},
+            {"id":"speech-model","type":"speech"},
+            {"id":"missing-type"},
+            {"id":"unknown-type","type":"future"}
+        ]}"#;
+        let morse = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        assert_eq!(
+            morse.models,
+            vec!["qwen/qwen3-coder", "z-ai/glm-5.3"]
+        );
+        assert_eq!(
+            morse.reasoning_levels["z-ai/glm-5.3"].levels,
+            vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::Max
+            ]
+        );
+        assert!(!morse.reasoning_levels.contains_key("image-model"));
+        assert!(!morse.reasoning_levels.contains_key("qwen/qwen3-coder"));
+
+        // Generic OpenAI-compatible providers do not promise a "type" field;
+        // retain their previous acceptance and reasoning metadata rules.
+        let generic = parse_openai_model_catalog("openai", body).expect("generic catalog");
+        assert!(generic.models.iter().any(|id| id == "image-model"));
+        assert!(generic.models.iter().any(|id| id == "missing-type"));
+        assert!(generic.reasoning_levels.is_empty());
     }
 
     #[test]
