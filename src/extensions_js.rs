@@ -18533,6 +18533,15 @@ function __maybeDestroyStream(stream) {
       (!stream._writableState || stream._writableState.finished)) stream.destroy();
 }
 
+function __writableEncoding(encoding) {
+  if (typeof encoding !== "string" || !Buffer.isEncoding(encoding)) {
+    const error = new TypeError("Unknown encoding: " + String(encoding));
+    error.code = "ERR_UNKNOWN_ENCODING";
+    throw error;
+  }
+  return encoding;
+}
+
 function __initWritable(stream, opts) {
   const objectMode = !!(opts.writableObjectMode ?? opts.objectMode);
   const highWaterMark = opts.writableHighWaterMark ?? opts.highWaterMark ?? (objectMode ? 16 : 16384);
@@ -18542,7 +18551,8 @@ function __initWritable(stream, opts) {
   stream._writableState = {
     ended: false, finished: false, finalizing: false, error: null,
     queue: [], active: null, length: 0, needDrain: false, corked: 0,
-    decodeStrings: opts.decodeStrings !== false, defaultEncoding: opts.defaultEncoding ?? "utf8",
+    decodeStrings: opts.decodeStrings !== false,
+    defaultEncoding: __writableEncoding(opts.defaultEncoding ?? "utf8"),
     highWaterMark, objectMode, endCallbacks: [],
   };
   stream.writable = true;
@@ -18604,16 +18614,27 @@ function __finishWritable(stream) {
   catch (error) { done(error); }
 }
 
-function __vectorChunk(state, chunk, encoding) {
-  encoding = encoding || state.defaultEncoding;
-  if (!state.objectMode) {
-    if (typeof chunk === "string" && state.decodeStrings) chunk = Buffer.from(chunk, encoding);
-    if (ArrayBuffer.isView(chunk)) {
-      if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      encoding = "buffer";
-    }
+function __writableChunk(state, chunk, encoding) {
+  if (chunk === null) {
+    const error = new TypeError("May not write null values to stream");
+    error.code = "ERR_STREAM_NULL_VALUES";
+    throw error;
   }
-  return { chunk, encoding };
+  if (state.objectMode) return { chunk, encoding, size: 1 };
+  if (typeof chunk === "string") {
+    encoding = __writableEncoding(encoding || state.defaultEncoding);
+    if (state.decodeStrings) chunk = Buffer.from(chunk, encoding);
+  } else if (!ArrayBuffer.isView(chunk)) {
+    const error = new TypeError("writable chunk must be a string or byte buffer");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+  if (ArrayBuffer.isView(chunk)) {
+    if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    encoding = "buffer";
+  }
+  const size = typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
+  return { chunk, encoding, size };
 }
 
 function __drainWrites(stream) {
@@ -18650,7 +18671,7 @@ function __drainWrites(stream) {
     });
   };
   try {
-    if (batch) stream._writev(batch.map(item => __vectorChunk(state, item.chunk, item.encoding)), done);
+    if (batch) stream._writev(batch.map(({ chunk, encoding }) => ({ chunk, encoding })), done);
     else stream._write(entry.chunk, entry.encoding, done);
   }
   catch (error) { done(error); }
@@ -18682,7 +18703,7 @@ class Writable extends Stream {
   _write(chunk, encoding, callback) {
     if (this._writeImpl) this._writeImpl(chunk, encoding, callback);
     else if (typeof this._writev === "function") {
-      this._writev([__vectorChunk(this._writableState, chunk, encoding)], callback);
+      this._writev([{ chunk, encoding }], callback);
     }
     else callback(null);
   }
@@ -18696,6 +18717,10 @@ class Writable extends Stream {
     const cb = typeof encoding === "function" ? encoding : callback;
     const enc = typeof encoding === "string" ? encoding : undefined;
     const state = this._writableState;
+    // Admit and decode before changing queue ownership. Scalar hooks and
+    // vectored batches must receive the same bytes; delaying normalization
+    // until _writev made ordinary Transform/PassThrough corrupt encoded text.
+    const entry = __writableChunk(state, chunk, enc);
     if (this.destroyed || state.ended || state.error) {
       const error = state.error || this.errored || (this.destroyed
         ? __streamError("ERR_STREAM_DESTROYED", "stream destroyed")
@@ -18706,14 +18731,10 @@ class Writable extends Stream {
       });
       return false;
     }
-    const size = state.objectMode ? 1 : typeof chunk === "string"
-      ? (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function"
-        ? Buffer.byteLength(chunk, enc || state.defaultEncoding) : new TextEncoder().encode(chunk).byteLength)
-      : (chunk && chunk.byteLength) || 1;
-    state.length += size;
+    state.length += entry.size;
     const writable = state.length < state.highWaterMark;
     if (!writable) state.needDrain = true;
-    state.queue.push({ chunk, encoding: enc, callback: cb, size, settled: false });
+    state.queue.push({ ...entry, callback: cb, settled: false });
     __drainWrites(this);
     return writable;
   }
@@ -18736,8 +18757,16 @@ class Writable extends Stream {
       __streamQueueMicrotask(() => __writeCallback(cb, error));
       return this;
     }
-    if (typeof cb === "function") state.endCallbacks.push(cb);
     if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+    // A rejected final chunk owns no completion callback. Conversely, a
+    // synchronous write hook may already have destroyed the stream, so its
+    // end callback must observe that failure rather than enter a dead queue.
+    if (state.error || this.destroyed) {
+      const error = state.error || this.errored || __streamError("ERR_STREAM_DESTROYED", "stream destroyed");
+      __streamQueueMicrotask(() => __writeCallback(cb, error));
+      return this;
+    }
+    if (typeof cb === "function") state.endCallbacks.push(cb);
     state.ended = true;
     state.corked = 0;
     this.writable = false;
@@ -33790,10 +33819,13 @@ mod tests {
         // Idle Web adapters observe producer errors and release their locks.
         // Vectored _writev delivery and nested Writable/Duplex corking add
         // 1_627 reviewed bytes (4091581a1).
+        // Shared write admission normalizes encoded bytes before scalar or
+        // vector dispatch and preserves rejected-final-chunk callback ownership.
+        // Embedded regressions cover binary file pipelines and invalid input.
         (
             "node:stream",
-            69_678,
-            "dcf2b4c4cec8ea14fe377dcca9f97cf30d5082d47790b09a427cff739e82cfd9",
+            70_870,
+            "d3f15912cd7737a560baa242c5b84b9d08cba86b14ccbb501fd47e3d09b14ef5",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
@@ -50248,6 +50280,128 @@ globalThis.__spawn_abort_result = result;
             }
             assert_eq!(result["errors"], json!([]));
         });
+    }
+
+    #[test]
+    fn pijs_writable_normalizes_encoded_chunks_across_scalar_vector_and_file_sinks() {
+        assert_web_stream_fixture(
+            r"
+const { Writable, PassThrough, promises } = await import('node:stream');
+const fs = await import('node:fs');
+for (const vector of [false, true]) {
+    const seen = [];
+    const record = (chunk, encoding) => seen.push({ chunk, encoding });
+    const options = { defaultEncoding: 'hex', highWaterMark: 4,
+        write(chunk, encoding, done) { record(chunk, encoding); done(); },
+    };
+    if (vector) options.writev = (entries, done) => {
+        for (const { chunk, encoding } of entries) record(chunk, encoding);
+        done();
+    };
+    const sink = new Writable(options);
+    if (vector) sink.cork();
+    const finished = promises.finished(sink);
+    sink.write('e282ac');
+    sink.write('AQID', 'base64');
+    const backing = Uint8Array.of(99, 65, 66, 99);
+    sink.write(new DataView(backing.buffer, 1, 2));
+    sink.write(Buffer.alloc(0));
+    sink.write('');
+    check(sink.writableLength === 8, 'pressure counts decoded bytes and empty chunks: ' + vector);
+    sink.end();
+    await success(finished, 'encoded sink completion');
+    check(seen.length === 5 && seen.every(item => Buffer.isBuffer(item.chunk) && item.encoding === 'buffer'), 'every hook receives normalized bytes: ' + vector);
+    check(Buffer.concat(seen.map(item => item.chunk)).toString('hex') === 'e282ac0102034142', 'scalar and vector hooks preserve encodings and view bounds: ' + vector);
+    check(sink.writableLength === 0, 'encoded queue settles to zero: ' + vector);
+}
+
+let textChunk, textEncoding;
+const text = new Writable({ decodeStrings: false, highWaterMark: 3,
+    write(chunk, encoding, done) { textChunk = chunk; textEncoding = encoding; done(); },
+});
+const textFinished = promises.finished(text);
+check(!text.write('e282ac', 'hex') && text.writableLength === 3, 'decodeStrings false retains byte pressure');
+text.end();
+await success(textFinished, 'text-mode sink completion');
+check(textChunk === 'e282ac' && textEncoding === 'hex', 'decodeStrings false preserves text and encoding');
+
+const token = {}, objects = [];
+const objectSink = new Writable({ objectMode: true,
+    write(chunk, encoding, done) { objects.push([chunk, encoding]); done(); },
+});
+const objectFinished = promises.finished(objectSink);
+objectSink.write(token); objectSink.write(undefined); objectSink.end('raw', 'extension-encoding');
+await success(objectFinished, 'object-mode sink completion');
+check(objects[0][0] === token && objects[1][0] === undefined && objects[2][0] === 'raw' && objects[2][1] === 'extension-encoding', 'object mode preserves values and caller encoding');
+
+let webChunk;
+const webSink = Writable.fromWeb(new WritableStream({ write(chunk) { webChunk = chunk; } }));
+const webFinished = promises.finished(webSink);
+webSink.end('e282ac', 'hex');
+await success(webFinished, 'Web sink completion');
+check(Buffer.isBuffer(webChunk) && webChunk.toString('hex') === 'e282ac', 'Web sink adapter receives decoded bytes');
+
+const source = new PassThrough({ defaultEncoding: 'hex' });
+const file = fs.createWriteStream('/tmp/normalized-writable-pipeline.bin');
+const copied = promises.pipeline(source, file);
+source.write('e282ac'); source.end('00ff', 'hex');
+await success(copied, 'encoded file pipeline');
+check(fs.readFileSync('/tmp/normalized-writable-pipeline.bin').toString('hex') === 'e282ac00ff', 'PassThrough file pipeline preserves binary payload instead of literal hex');
+check(file.bytesWritten === 5, 'file progress counts the actual encoded payload');
+return checks;
+",
+            14,
+        );
+    }
+
+    #[test]
+    fn pijs_writable_rejects_invalid_input_without_admitting_work_or_callbacks() {
+        assert_web_stream_fixture(
+            r"
+const { Writable, promises } = await import('node:stream');
+let writes = 0, callbacks = 0;
+const sink = new Writable({ autoDestroy: false, write(chunk, encoding, done) { writes++; done(); } });
+for (const [value, code] of [[null, 'ERR_STREAM_NULL_VALUES'], [undefined, 'ERR_INVALID_ARG_TYPE'],
+    [{}, 'ERR_INVALID_ARG_TYPE'], [42, 'ERR_INVALID_ARG_TYPE'], [new ArrayBuffer(2), 'ERR_INVALID_ARG_TYPE']]) {
+    let caught;
+    try { sink.write(value, () => callbacks++); } catch (error) { caught = error; }
+    check(caught instanceof TypeError && caught.code === code, 'invalid chunk rejected before admission: ' + code);
+}
+let badEncoding;
+try { sink.write('data', 'unsupported-encoding', () => callbacks++); } catch (error) { badEncoding = error; }
+check(badEncoding instanceof TypeError && badEncoding.code === 'ERR_UNKNOWN_ENCODING', 'invalid per-write encoding fails closed');
+let invalidEnd;
+try { sink.end({}, () => callbacks++); } catch (error) { invalidEnd = error; }
+check(invalidEnd?.code === 'ERR_INVALID_ARG_TYPE' && !sink.writableEnded, 'invalid final chunk leaves end unadmitted');
+await tick();
+check(writes === 0 && callbacks === 0 && sink.writableLength === 0 && !sink.destroyed, 'rejected inputs have no hook queue or callback effects');
+const finished = promises.finished(sink);
+sink.end('valid');
+await success(finished, 'sink remains usable after rejected input');
+check(writes === 1 && callbacks === 0 && sink.writableFinished, 'later valid completion cannot revive rejected callbacks');
+
+for (const options of [{ defaultEncoding: 'unsupported-encoding' }, { objectMode: true, defaultEncoding: 'unsupported-encoding' }]) {
+    let caught;
+    try { new Writable(options); } catch (error) { caught = error; }
+    check(caught?.code === 'ERR_UNKNOWN_ENCODING', 'invalid default encoding fails during construction');
+}
+const objectSink = new Writable({ objectMode: true });
+let nullObject;
+try { objectSink.write(null); } catch (error) { nullObject = error; }
+check(nullObject?.code === 'ERR_STREAM_NULL_VALUES' && objectSink.writableLength === 0, 'object mode still rejects the null sentinel');
+objectSink.destroy();
+
+const failure = new Error('synchronous hook failure');
+let endError, endCalls = 0;
+const destroyed = new Writable({ write(chunk, encoding, done) { this.destroy(failure); done(); } });
+destroyed.on('error', () => {});
+destroyed.end('valid', error => { endCalls++; endError = error; });
+await tick();
+check(endCalls === 1 && endError === failure, 'end callback observes synchronous destruction once');
+return checks;
+",
+            13,
+        );
     }
 
     #[test]
