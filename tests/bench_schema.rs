@@ -2250,11 +2250,14 @@ for name in (
                         remote_marker,
                     )
                     is None
-                    or receipt
-                    != (
-                        "[RCH] clean-overlay receipt: "
-                        f"base={expected_source_commit} overlay-fingerprint={fingerprint}"
+                    or not isinstance(receipt, str)
+                    or re.fullmatch(
+                        rf"\[RCH\] clean-overlay receipt: base={re.escape(expected_source_commit)} "
+                        rf"overlay-fingerprint={re.escape(fingerprint)}"
+                        r"(?: tree=[0-9a-f]{40})?",
+                        receipt,
                     )
+                    is None
                 ):
                     raise SystemExit(
                         f"post-generation admission {label} entry mismatch: {suite!r}"
@@ -2557,7 +2560,11 @@ case "${1:-}" in
       else
         echo "[RCH] remote fixture-worker (1.00s)" >&2
         if [[ "$strict_pinned" == "1" ]]; then
-          echo "[RCH] clean-overlay receipt: base=$(git rev-parse HEAD) overlay-fingerprint=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" >&2
+          if [[ -n "${PI_FAKE_RCH_RECEIPT_TREE_OID:-}" ]]; then
+            echo "[RCH] clean-overlay receipt: base=$(git rev-parse HEAD) overlay-fingerprint=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tree=${PI_FAKE_RCH_RECEIPT_TREE_OID}" >&2
+          else
+            echo "[RCH] clean-overlay receipt: base=$(git rev-parse HEAD) overlay-fingerprint=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" >&2
+          fi
         fi
       fi
       exit 0
@@ -11203,6 +11210,38 @@ fn orchestrate_rejects_post_generation_consumer_package_mutation() {
         combined.contains("changed during remote consumption")
             && combined.contains("consumer-unlisted.json"),
         "post-consumer revalidation must identify the exact package mutation: {combined}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orchestrate_accepts_rch_clean_overlay_receipt_with_tree_oid() {
+    let (output, _) = run_orchestrate_with_fake_toolchain_with_env(&[(
+        "PI_FAKE_RCH_RECEIPT_TREE_OID",
+        "303614b7f090b314059b50818d370b7be4a0477f",
+    )]);
+    assert_orchestrate_success(&output);
+}
+
+#[cfg(unix)]
+#[test]
+fn orchestrate_rejects_malformed_rch_clean_overlay_receipt_tree_oid() {
+    let (output, _) = run_orchestrate_with_fake_toolchain_with_env(&[(
+        "PI_FAKE_RCH_RECEIPT_TREE_OID",
+        "not-a-valid-tree-oid",
+    )]);
+    assert!(
+        !output.status.success(),
+        "malformed RCH clean-overlay receipt tree OID must fail closed"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("has no current-commit clean-overlay receipt"),
+        "malformed tree OID must fail the clean-overlay receipt gate: {combined}"
     );
 }
 

@@ -659,6 +659,28 @@ fn collect_post_generation_evidence_files(
     Ok(())
 }
 
+fn is_valid_clean_overlay_receipt(
+    receipt: &str,
+    expected_source_commit: &str,
+    overlay_fingerprint: &str,
+) -> bool {
+    let prefix = format!(
+        "[RCH] clean-overlay receipt: base={expected_source_commit} overlay-fingerprint={overlay_fingerprint}"
+    );
+    let Some(suffix) = receipt.strip_prefix(&prefix) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    suffix.strip_prefix(" tree=").is_some_and(|tree| {
+        tree.len() == 40
+            && tree
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
 fn validate_admission_receipts(
     payload: &Value,
     field: &str,
@@ -718,10 +740,11 @@ fn validate_admission_receipts(
                     || timing.is_empty()
                     || timing.contains(')')
             })
-            || clean_overlay_receipt
-                != format!(
-                    "[RCH] clean-overlay receipt: base={expected_source_commit} overlay-fingerprint={overlay_fingerprint}"
-                )
+            || !is_valid_clean_overlay_receipt(
+                clean_overlay_receipt,
+                expected_source_commit,
+                overlay_fingerprint,
+            )
             || entry
                 .get("remote_execution_verified")
                 .and_then(Value::as_bool)
@@ -8345,4 +8368,43 @@ fn pijs_gate_refuses_stub_records_even_when_marked_eligible() {
         !error.contains("observed 0"),
         "the flag should get these records as far as per-record validation; got: {error}"
     );
+}
+
+#[test]
+fn clean_overlay_receipt_accepts_optional_tree_oid_and_rejects_malformed_suffix() {
+    let commit = "2b01c39756c5e247c657f93d88d49879bf9673a9";
+    let fingerprint = "fe0d5151031be8fda7951fe7fe1f42f7ce344018fdb3ed21e6ada866b230b195";
+    let tree = "303614b7f090b314059b50818d370b7be4a0477f";
+
+    let legacy =
+        format!("[RCH] clean-overlay receipt: base={commit} overlay-fingerprint={fingerprint}");
+    let with_tree = format!("{legacy} tree={tree}");
+    assert!(is_valid_clean_overlay_receipt(&legacy, commit, fingerprint));
+    assert!(is_valid_clean_overlay_receipt(
+        &with_tree,
+        commit,
+        fingerprint
+    ));
+
+    // Malformed, uppercase, short, wrong-commit, or extra-token receipts fail closed.
+    assert!(!is_valid_clean_overlay_receipt(
+        &format!("{legacy} tree=not-a-tree"),
+        commit,
+        fingerprint
+    ));
+    assert!(!is_valid_clean_overlay_receipt(
+        &format!("{legacy} tree={}", tree.to_ascii_uppercase()),
+        commit,
+        fingerprint
+    ));
+    assert!(!is_valid_clean_overlay_receipt(
+        &format!("{with_tree} extra=1"),
+        commit,
+        fingerprint
+    ));
+    assert!(!is_valid_clean_overlay_receipt(
+        &with_tree,
+        "0000000000000000000000000000000000000000",
+        fingerprint
+    ));
 }

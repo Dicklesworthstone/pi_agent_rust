@@ -2299,7 +2299,7 @@ run_test_suite() {
         log_fail "RCH extension benchmark reported local execution"
         exit_code=93
       elif ! grep -Eqs \
-        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
         log_fail "RCH extension benchmark has no current-commit clean-overlay receipt"
         exit_code=94
@@ -2423,7 +2423,7 @@ run_test_suite() {
         log_fail "$suite_name producer reported local execution"
         exit_code=93
       elif ! grep -Eqs \
-        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
         log_fail "$suite_name producer has no current-commit clean-overlay receipt"
         exit_code=94
@@ -2529,7 +2529,7 @@ run_test_suite() {
         log_fail "$suite_name reported local execution"
         exit_code=93
       elif ! grep -Eqs \
-        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
         log_fail "$suite_name has no current-commit clean-overlay receipt"
         exit_code=94
@@ -2846,7 +2846,7 @@ run_criterion_bench() {
       exit_code=90
     elif [[ "$RUN_EXCLUSIVE_POST_GENERATION_GATE" == true ]] \
       && ! grep -Eqs \
-        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
       log_fail "$suite_name has no current-commit clean-overlay receipt"
       exit_code=93
@@ -2993,7 +2993,8 @@ remote_marker_pattern = re.compile(
 local_marker_pattern = re.compile(r"^\[RCH\] local(?: |$)")
 receipt_pattern = re.compile(
     rf"^\[RCH\] clean-overlay receipt: base={re.escape(expected_commit)} "
-    r"overlay-fingerprint=(?P<fingerprint>[0-9a-f]{64})$"
+    r"overlay-fingerprint=(?P<fingerprint>[0-9a-f]{64})"
+    r"(?: tree=[0-9a-f]{40})?$"
 )
 
 required_test_producers = {
@@ -8673,7 +8674,7 @@ if [[ "$post_generation_budget_exit" -eq 0 && "$CARGO_RUNNER_MODE" == "rch" ]]; 
     log_fail "Post-generation perf budget gate reported local execution"
     post_generation_budget_exit=98
   elif ! grep -Eqs \
-    "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+    "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
     "$POST_GENERATION_BUDGET_DIR/stdout.log" \
     "$POST_GENERATION_BUDGET_DIR/stderr.log"; then
     log_fail "Post-generation perf budget gate has no current-commit clean-overlay receipt"
