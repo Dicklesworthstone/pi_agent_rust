@@ -18228,7 +18228,10 @@ class Readable extends Stream {
   }
 
   static from(iterable, opts = {}) {
-    const iterator = iterable?.[Symbol.asyncIterator]?.() || iterable?.[Symbol.iterator]?.();
+    // Node treats a Buffer or string as a single payload. Iterating a Buffer
+    // would deliver numbers to object-mode consumers and fail byte-mode pipes.
+    const source = typeof iterable === "string" || Buffer.isBuffer(iterable) ? [iterable] : iterable;
+    const iterator = source?.[Symbol.asyncIterator]?.() || source?.[Symbol.iterator]?.();
     if (!iterator || typeof iterator.next !== "function") {
       throw new TypeError("Readable.from expects an iterable");
     }
@@ -18279,6 +18282,9 @@ class Readable extends Stream {
           // late rejection must not escape after close or be left unhandled.
           const chunk = await item.value;
           if (readable.destroyed) break;
+          if (chunk === null) {
+            throw __streamError("ERR_STREAM_NULL_VALUES", "May not write null values to stream");
+          }
           readable.push(chunk);
         }
       } catch (err) {
@@ -19253,7 +19259,12 @@ function __streamPipeline(args, callback, signal) {
   }
   // Before admission, even acquiring an iterator can open a resource.
   const skipSource = iterable && signal?.aborted;
-  if (iterable && !skipSource) streams[0] = Readable.from(first);
+  if (iterable && !skipSource) {
+    // pipeline consumes a raw iterable by its iterator protocol. The single
+    // payload convention for strings and Buffers belongs to Readable.from().
+    const source = typeof first === "string" || Buffer.isBuffer(first) ? first[Symbol.iterator]() : first;
+    streams[0] = Readable.from(source);
+  }
   const last = streams[streams.length - 1];
   const records = [];
   for (let index = skipSource ? 1 : 0; index < streams.length; index++) {
@@ -33781,8 +33792,8 @@ mod tests {
         // 1_627 reviewed bytes (4091581a1).
         (
             "node:stream",
-            69_007,
-            "d01e68002afe8e4ca0f60d311d7b89fa7360b4485ba8facc37fe1bdeb1f8be0f",
+            69_678,
+            "dcf2b4c4cec8ea14fe377dcca9f97cf30d5082d47790b09a427cff739e82cfd9",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
@@ -48766,6 +48777,67 @@ globalThis.__spawn_abort_result = result;
             assert_eq!(result["pendingClosed"], json!(true));
             assert_eq!(result["failureText"], json!("source failed"));
             assert_eq!(result["failureClosed"], json!(true));
+        });
+    }
+
+    #[test]
+    fn pijs_readable_from_preserves_scalar_payloads_and_rejects_null_yields() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r"
+                    globalThis.fromPayload = { done: false };
+                    (async () => {
+                        const { Readable, Writable, promises } = await import('node:stream');
+                        const payload = Buffer.from([0, 255, 128, 65]);
+                        const collect = async source => {
+                            const items = [];
+                            for await (const item of source) items.push(item);
+                            return items;
+                        };
+                        const binary = await collect(Readable.from(payload));
+                        const text = await collect(Readable.from('A😀B'));
+                        const empty = await collect(Readable.from(''));
+                        const emptyBuffer = await collect(Readable.from(Buffer.alloc(0)));
+                        const numbers = await collect(Readable.from(Uint8Array.of(1, 2)));
+                        const writes = [];
+                        await promises.pipeline(Readable.from(payload), new Writable({
+                            write(chunk, _, callback) { writes.push([...chunk]); callback(); },
+                        }));
+
+                        let closed = 0, finished = false, code = '';
+                        function* chunks() {
+                            try { yield 'prefix'; yield Promise.resolve(null); yield 'lost suffix'; }
+                            finally { closed++; }
+                        }
+                        const sink = new Writable({ write(_, __, callback) { callback(); } });
+                        sink.on('finish', () => { finished = true; });
+                        try { await promises.pipeline(chunks(), sink); }
+                        catch (error) { code = error.code; }
+                        globalThis.fromPayload = {
+                            done: true, binary: binary.length === 1 && binary[0] === payload,
+                            text, empty, emptyBuffer: emptyBuffer.length === 1 && emptyBuffer[0].length === 0,
+                            numbers, writes, closed, finished, code,
+                        };
+                    })().catch(error => { globalThis.fromPayload.error = String(error); });
+                    ",
+                )
+                .await
+                .expect("evaluate iterable stream payloads");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "fromPayload").await;
+            assert_eq!(
+                result,
+                json!({
+                    "done": true, "binary": true, "text": ["A😀B"], "empty": [""],
+                    "emptyBuffer": true, "numbers": [1, 2], "writes": [[0, 255, 128, 65]],
+                    "closed": 1, "finished": false, "code": "ERR_STREAM_NULL_VALUES",
+                })
+            );
         });
     }
 
