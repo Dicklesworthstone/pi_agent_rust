@@ -84,6 +84,7 @@ mod perf;
 // Both terminal stacks share the SDK-backed review and model-role lifecycle.
 #[path = "interactive_ftui/plan_commands.rs"]
 pub(crate) mod plan_commands;
+pub(crate) mod program_status;
 pub(crate) mod share;
 mod state;
 mod text_utils;
@@ -112,6 +113,7 @@ use self::commands::{
 // Session→conversation snapshot; re-exported for the ftui migration stack
 // (bd-cv653.9.1) to rebuild its transcript after /resume.
 pub use self::conversation::conversation_from_session;
+use self::program_status::{ProgramStatus, TerminalStatus};
 pub(crate) use self::tree::{
     branch_candidates, fork_candidates, format_branch_candidates, format_fork_candidates,
     select_branch_candidate, select_fork_candidate,
@@ -2163,6 +2165,7 @@ pub async fn run_interactive(
         if let Some(factory) = btw_factory {
             app.set_btw_factory(factory);
         }
+        app.program_status.start();
         let mut program = Program::new(app)
             .with_alt_screen()
             .with_input_receiver(ui_rx);
@@ -2256,6 +2259,44 @@ pub(crate) struct ActiveExtensionNavigation {
 pub(crate) enum InputCardKind {
     Ask,
     Extension,
+}
+
+impl TerminalStatus {
+    pub(crate) fn for_card(
+        ask: Option<&crate::ask::AskQuestion>,
+        extension: Option<&ExtensionUiRequest>,
+    ) -> Option<Self> {
+        if let Some(question) = ask {
+            // approval_handler_via_ask gives native tool approvals this ID.
+            return Some(
+                if question
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("approval:"))
+                {
+                    Self::Permission
+                } else {
+                    Self::Question
+                },
+            );
+        }
+        extension.map(|request| {
+            if request.is_capability_prompt() || request.method == "confirm" {
+                Self::Permission
+            } else {
+                Self::Question
+            }
+        })
+    }
+
+    pub(crate) const fn after_turn(reason: StopReason, has_error: bool) -> Self {
+        match reason {
+            StopReason::Aborted => Self::Idle,
+            StopReason::Error => Self::Error,
+            _ if has_error => Self::Error,
+            _ => Self::Done,
+        }
+    }
 }
 
 /// Custom message types for async agent events.
@@ -3286,6 +3327,7 @@ pub struct PiApp {
     btw_factory: Option<pi::btw::BtwClientFactory>,
     spinner: SpinnerModel,
     agent_state: AgentState,
+    program_status: ProgramStatus,
 
     // Terminal dimensions
     term_width: usize,
@@ -3866,6 +3908,7 @@ impl PiApp {
             btw_factory: None,
             spinner,
             agent_state: AgentState::Idle,
+            program_status: ProgramStatus::default(),
             term_width,
             term_height,
             editor_padding_x,
@@ -4141,8 +4184,32 @@ impl PiApp {
         };
         let was_busy = !matches!(self.agent_state, AgentState::Idle);
         let was_spinner_visible = self.spinner_visible();
+        if msg.is::<KeyMsg>() {
+            self.program_status.resting = TerminalStatus::Idle;
+        }
         let result = self.update_inner(msg);
         self.apply_parked_fork_draft();
+        let foreground = if self.capability_prompt.is_some() {
+            Some(TerminalStatus::Permission)
+        } else if self.pending_oauth.is_some()
+            && self
+                .login_attempt
+                .as_ref()
+                .is_none_or(|attempt| !attempt.submitting)
+        {
+            Some(TerminalStatus::Auth)
+        } else {
+            TerminalStatus::for_card(
+                self.active_ask_ui
+                    .as_ref()
+                    .and_then(|card| card.request.request.questions.get(card.question_index)),
+                self.active_extension_ui.as_ref(),
+            )
+            .or_else(|| {
+                (!matches!(self.agent_state, AgentState::Idle)).then_some(TerminalStatus::Working)
+            })
+        };
+        self.program_status.refresh(foreground);
         let became_busy = !was_busy && !matches!(self.agent_state, AgentState::Idle);
         let spinner_became_visible = !was_spinner_visible && self.spinner_visible();
         let result = if became_busy || spinner_became_visible {

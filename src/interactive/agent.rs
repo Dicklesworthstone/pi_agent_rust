@@ -1625,6 +1625,8 @@ impl PiApp {
                     return None;
                 }
 
+                self.program_status.resting =
+                    TerminalStatus::after_turn(stop_reason, error_message.is_some());
                 self.active_fork_submission = None;
                 self.agent_state = AgentState::Idle;
                 self.current_tool = None;
@@ -1728,6 +1730,7 @@ impl PiApp {
                 }
             }
             PiMsg::AgentError(error) => {
+                self.program_status.resting = TerminalStatus::Error;
                 self.active_fork_submission = None;
                 self.current_response.clear();
                 self.current_thinking.clear();

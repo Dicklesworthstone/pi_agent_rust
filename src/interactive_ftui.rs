@@ -57,6 +57,7 @@ use crate::ask::{AskAnswer, AskResponse, AskUiRequest, QuestionReply};
 use crate::autocomplete::{AutocompleteCatalog, AutocompleteItem, AutocompleteItemKind};
 use crate::compaction::ManualCompactionMode;
 use crate::extensions::{ExtensionInteraction, ExtensionUiRequest, ExtensionUiResponse};
+use crate::interactive::program_status::{ProgramStatus, TerminalStatus};
 use crate::interactive::{AutocompleteState, PiMsg, extension_commands_for_catalog};
 use crate::interactive::{format_extension_ui_prompt, parse_extension_ui_response};
 use crate::interactive::{plan_commands, resolve_model_selector};
@@ -2319,6 +2320,7 @@ struct PendingImagePaste {
 pub struct PiFtuiModel {
     /// What the agent is doing right now (drives header + input routing).
     state: AgentUiState,
+    program_status: ProgramStatus,
     /// Sanitized transcript lines (completed messages / system notes).
     transcript: Vec<TranscriptEntry>,
     /// Session identity represented by the transcript. Owner-tagged async
@@ -2930,6 +2932,7 @@ impl PiFtuiModel {
     pub fn new(agent_rx: Receiver<PiMsg>) -> Self {
         Self {
             state: AgentUiState::Ready,
+            program_status: ProgramStatus::default(),
             transcript: Vec::new(),
             displayed_session_id: None,
             active_tool_scope: None,
@@ -4475,13 +4478,15 @@ impl PiFtuiModel {
             PiMsg::AgentDone {
                 usage,
                 error_message,
-                ..
+                stop_reason,
             } => {
                 let operation_running = self.handoff_in_progress()
                     || self.compaction_request.is_some()
                     || self.mcp_auth_request.is_some()
                     || self.bash_request.is_some();
                 if !operation_running {
+                    self.program_status.resting =
+                        TerminalStatus::after_turn(stop_reason, error_message.is_some());
                     self.dismiss_pending_interactions();
                 }
                 self.flush_stream();
@@ -4505,6 +4510,7 @@ impl PiFtuiModel {
                 self.settle_pending_cards();
             }
             PiMsg::AgentError(err) => {
+                self.program_status.resting = TerminalStatus::Error;
                 self.dismiss_pending_interactions();
                 // Pinned above the editor, dismiss-on-send.
                 // Partial streamed text is still flushed so it isn't merged
@@ -7261,6 +7267,21 @@ impl PiFtuiModel {
         self.busy.as_ref().map(|op| op.label.as_str())
     }
 
+    fn refresh_program_status(&mut self) {
+        let foreground = if self.login_pending.is_some() {
+            Some(TerminalStatus::Auth)
+        } else {
+            TerminalStatus::for_card(
+                self.active_ask
+                    .as_ref()
+                    .and_then(|card| card.request.request.questions.get(card.question_index)),
+                self.active_ext.as_ref(),
+            )
+            .or_else(|| (self.state == AgentUiState::Working).then_some(TerminalStatus::Working))
+        };
+        self.program_status.refresh(foreground);
+    }
+
     /// Carry out an extension UI effect, reporting whether it was handled.
     ///
     /// `false` leaves the caller to fall back to printing the request, which
@@ -9453,6 +9474,10 @@ impl Model for PiFtuiModel {
 
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
         let probe = self.watchdog.start();
+        if matches!(&msg, PiFtuiMsg::Term(Event::Key(key)) if key.kind == ftui::KeyEventKind::Press)
+        {
+            self.program_status.resting = TerminalStatus::Idle;
+        }
         // Also inspect entry: a synchronous external editor recursively
         // updates after transiently handing ownership to the terminal.
         self.discard_stale_image_pastes();
@@ -9470,6 +9495,7 @@ impl Model for PiFtuiModel {
             self.apply_pending_input_restores();
             self.discard_stale_image_pastes();
             self.close_stale_autocomplete();
+            self.refresh_program_status();
             self.watchdog.finish(LoopPhase::Input, probe);
             return Cmd::none();
         }
@@ -9605,6 +9631,9 @@ impl Model for PiFtuiModel {
         if !self.suspending && std::mem::take(&mut self.heartbeat_parked) && self.heartbeat_needed()
         {
             cmd = Cmd::batch(vec![cmd, self.arm_heartbeat()]);
+        }
+        if !self.suspending {
+            self.refresh_program_status();
         }
         self.watchdog.finish(phase, probe);
         cmd
@@ -16061,6 +16090,7 @@ pub fn run(
         model.autocomplete.provider.set_workspace(workspace);
     }
     let terminal_failure = Arc::clone(&model.terminal_failure);
+    model.program_status.start();
     // Inline mode preserves shell scrollback (bead acceptance #2): the UI
     // anchors at the bottom, auto-sized to content within bounds; alt-screen
     // remains the default.
@@ -22739,6 +22769,51 @@ mod tests {
         assert!(response.answers[0].other.is_none());
         assert_eq!(sim.model().input.text(), "saved draft");
         assert!(reply_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn program_status_tracks_the_foreground_through_questions_and_cancellation() {
+        let (_tx, rx) = mpsc::channel();
+        let mut sim = ProgramSimulator::new(PiFtuiModel::new(rx));
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Working)
+        );
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "choice",
+            vec![question("Private question", &["A", "B"], false)],
+        ))));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Question)
+        );
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Working)
+        );
+        for (reason, expected) in [
+            (StopReason::Aborted, TerminalStatus::Idle),
+            (StopReason::Error, TerminalStatus::Error),
+            (StopReason::Stop, TerminalStatus::Done),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+            sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+                usage: None,
+                stop_reason: reason,
+                error_message: None,
+            }));
+            assert_eq!(sim.model().program_status.reported(), Some(expected));
+            sim.send(PiFtuiMsg::Agent(PiMsg::SystemNote("unrelated note".into())));
+            assert_eq!(sim.model().program_status.reported(), Some(expected));
+        }
+        sim.inject_event(key(KeyCode::Char('a'), Modifiers::empty()));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Idle)
+        );
     }
 
     #[test]

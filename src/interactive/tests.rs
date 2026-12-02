@@ -881,6 +881,31 @@ fn classic_ask_keyboard_navigation_multiselect_and_typed_other() {
 }
 
 #[test]
+fn program_status_tracks_classic_approval_and_turn_outcome() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let _ = app.update(Message::new(PiMsg::AgentStart));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Working));
+    let _ = app.update(Message::new(PiMsg::ExtensionUiRequest(
+        ExtensionUiRequest::new_capability_prompt("permission", "example", "read", json!({})),
+    )));
+    assert_eq!(
+        app.program_status.reported(),
+        Some(TerminalStatus::Permission)
+    );
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Working));
+    let _ = app.update(Message::new(PiMsg::AgentDone {
+        usage: None,
+        stop_reason: StopReason::Aborted,
+        error_message: Some("cancelled".into()),
+    }));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Idle));
+    let _ = app.update(Message::new(PiMsg::AgentError("provider failed".into())));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Error));
+}
+
+#[test]
 fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
