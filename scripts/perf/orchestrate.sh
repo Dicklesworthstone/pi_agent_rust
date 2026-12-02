@@ -1100,9 +1100,11 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 
   # Build test binaries
   log_step "Building test binaries..."
-  if VERGEN_GIT_SHA="$GIT_COMMIT_FULL" \
+  if CARGO_BUILD_JOBS="$BUILD_JOBS" \
+    VERGEN_GIT_SHA="$GIT_COMMIT_FULL" \
     VERGEN_GIT_DIRTY="$GIT_DIRTY" \
     "${PHASE2_RUNNER_ARGS[@]}" test --no-run --profile "$CARGO_PROFILE" \
+      -j "$BUILD_JOBS" \
       --message-format=json-render-diagnostics \
       >"$BUILD_TESTS_JSONL_PATH" \
       2>"$OUTPUT_DIR/logs/build_tests.log"; then
@@ -1116,7 +1118,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     log_step "Building criterion benchmarks..."
     for bench in "${!CRITERION_BENCHES[@]}"; do
       bench_name="${CRITERION_BENCHES[$bench]}"
-      bench_build_args=(bench --bench "$bench_name" --no-run --profile "$CARGO_PROFILE")
+      bench_build_args=(bench --bench "$bench_name" --no-run --profile "$CARGO_PROFILE" -j "$BUILD_JOBS")
       if [[ "$bench" == "criterion_pijs" ]]; then
         # Exactly CANONICAL_PIJS_PERF_FEATURES (src/perf_build.rs:44). The gate
         # compares compiled_features by EXACT slice equality
@@ -1129,7 +1131,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
           --features clipboard,image,image-resize,sqlite-sessions,wasm-host
         )
       fi
-      if "${PHASE2_RUNNER_ARGS[@]}" "${bench_build_args[@]}" 2>>"$OUTPUT_DIR/logs/build_benches.log"; then
+      if CARGO_BUILD_JOBS="$BUILD_JOBS" "${PHASE2_RUNNER_ARGS[@]}" "${bench_build_args[@]}" 2>>"$OUTPUT_DIR/logs/build_benches.log"; then
         log_ok "Built bench: $bench_name"
       else
         log_warn "Build warning for bench: $bench_name"
@@ -1140,7 +1142,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   if suite_selected "perf_budgets" || suite_selected "perf_regression"; then
     release_pi_built=0
     log_step "Building release pi binary for release-size gates..."
-    if "${PHASE2_RUNNER_ARGS[@]}" build --bin pi --release >"$OUTPUT_DIR/logs/build_release_pi.log" 2>&1; then
+    if CARGO_BUILD_JOBS="$BUILD_JOBS" "${PHASE2_RUNNER_ARGS[@]}" build --bin pi --release -j "$BUILD_JOBS" >"$OUTPUT_DIR/logs/build_release_pi.log" 2>&1; then
       release_pi_built=1
       log_ok "Release pi binary built: $TARGET_DIR/release/pi"
       write_binary_size_measurement_control "$TARGET_DIR/release/pi"
@@ -1153,12 +1155,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ "$release_pi_built" -eq 1 ]]; then
       idle_rss_raw_relative="perf/release_evidence/idle_memory_rss.raw.json"
       log_step "Sampling release pi interactive-idle RSS (N=5)..."
-      if PI_IDLE_RSS_RAW_RELATIVE_PATH="$idle_rss_raw_relative" \
+      if CARGO_BUILD_JOBS="$BUILD_JOBS" \
+        PI_IDLE_RSS_RAW_RELATIVE_PATH="$idle_rss_raw_relative" \
         PI_IDLE_RSS_SOURCE_COMMIT="$GIT_COMMIT_FULL" \
         PI_IDLE_RSS_SOURCE_DIRTY="$GIT_DIRTY" \
         PI_IDLE_RSS_CORRELATION_ID="$CORRELATION_ID" \
         PI_BENCH_BUILD_PROFILE=release \
-        "${PHASE2_RUNNER_ARGS[@]}" bench --bench system --profile release -- __idle_rss_control__ \
+        "${PHASE2_RUNNER_ARGS[@]}" bench --bench system --profile release -j "$BUILD_JOBS" -- __idle_rss_control__ \
         >"$OUTPUT_DIR/logs/idle_memory_rss.log" 2>&1; then
         write_idle_rss_measurement_control \
           "$OUTPUT_DIR/logs/idle_memory_rss.log" \
@@ -2511,10 +2514,11 @@ run_test_suite() {
       VERGEN_GIT_SHA="$GIT_COMMIT_FULL" \
       VERGEN_GIT_DIRTY="$GIT_DIRTY" \
       RUST_TEST_THREADS="$PARALLELISM" \
+      CARGO_BUILD_JOBS="$BUILD_JOBS" \
       RCH_REQUIRE_REMOTE="${RCH_REQUIRE_REMOTE:-0}" \
       RCH_QUIET=0 \
       RCH_VISIBILITY=summary \
-        "${suite_runner_args[@]}" test --test "$target_name" --profile "$CARGO_PROFILE" -- --nocapture \
+        "${suite_runner_args[@]}" test --test "$target_name" --profile "$CARGO_PROFILE" -j "$BUILD_JOBS" -- --nocapture \
         >"$result_dir/stdout.log" 2>"$result_dir/stderr.log" \
         || exit_code=$?
     if [[ "$exit_code" -eq 0 && "$RUN_EXCLUSIVE_POST_GENERATION_GATE" == true ]]; then
@@ -2787,7 +2791,7 @@ run_criterion_bench() {
   local remote_execution_verified=false
   local -a criterion_runner_args=("${CARGO_RUNNER_ARGS[@]}")
   local -a criterion_cargo_args=(
-    bench --bench "$bench_name" --profile "$CARGO_PROFILE"
+    bench --bench "$bench_name" --profile "$CARGO_PROFILE" -j "$BUILD_JOBS"
   )
   if [[ "$RUN_EXCLUSIVE_POST_GENERATION_GATE" == true ]]; then
     criterion_runner_args=("${PERF_BENCH_RUNNER_ARGS[@]}")
@@ -2819,6 +2823,7 @@ run_criterion_bench() {
     log_fail "Refusing preexisting Criterion run output: $criterion_dir"
     exit_code=88
   else
+    CARGO_BUILD_JOBS="$BUILD_JOBS" \
     PI_CRITERION_OUTPUT_SUBDIR="$criterion_run_subdir" \
     PI_BENCH_RUN_ID="$CORRELATION_ID" \
     PI_BENCH_CORRELATION_ID="$CORRELATION_ID" \
@@ -8468,6 +8473,7 @@ if [[ "$CARGO_RUNNER_MODE" == "rch" ]]; then
   )
 fi
 mkdir -p "$POST_GENERATION_BUDGET_DIR"
+CARGO_BUILD_JOBS="$BUILD_JOBS" \
 PERF_EVIDENCE_DIR="$POST_GENERATION_EVIDENCE_DIR" \
 PI_PERF_POST_GENERATION=1 \
 PI_PERF_STRICT=1 \
@@ -8477,7 +8483,7 @@ RCH_REQUIRE_REMOTE=1 \
 RCH_QUIET=0 \
 RCH_VISIBILITY=summary \
 "${POST_GENERATION_RUNNER_ARGS[@]}" test --test perf_budgets --profile "$CARGO_PROFILE" \
-  ci_enforced_budgets_fail_on_regression_or_missing_data -- --exact --nocapture \
+  -j "$BUILD_JOBS" ci_enforced_budgets_fail_on_regression_or_missing_data -- --exact --nocapture \
   > "$POST_GENERATION_BUDGET_DIR/stdout.log" \
   2> "$POST_GENERATION_BUDGET_DIR/stderr.log" \
   || post_generation_budget_exit=$?
