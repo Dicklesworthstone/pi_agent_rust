@@ -63,6 +63,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Encoded extension stream producers preserve binary data.**
+  `Readable.push(chunk, encoding)` now decodes producer hex/base64/other string encodings before buffering, accounts for the decoded byte length, honors `defaultEncoding`, and feeds split characters through the consumer's stateful decoder. Invalid string encodings fail before changing queued data; object-mode values remain intact.
 - **Shared TypeScript Pi settings warnings (`#287`).**
   Stopped reporting settings belonging to Pi's TypeScript implementation (`cacheWarming`, `defaultProjectTrust`, `enableInstallTelemetry`, `extensionChangelogVersions`, `showCacheMissNotices`, `terminal.showTerminalProgress`, `warnings`, etc.) as unrecognised settings while still warning on typos.
 - **Node/Web stream backpressure, decoding, corking, and file-stream lifecycle.**

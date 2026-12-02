@@ -17746,6 +17746,7 @@ class Readable extends Stream {
     this._readableState = {
       flowing: null, ended: false, endEmitted: false, encoding: null,
       objectMode, highWaterMark, length: 0, reading: false,
+      defaultEncoding: __streamEncoding(opts.defaultEncoding ?? "utf8"),
     };
     this._readImpl = typeof opts.read === "function" ? opts.read.bind(this) : null;
     this._readScheduled = false;
@@ -17939,7 +17940,7 @@ class Readable extends Stream {
     this._wakeRead();
   }
 
-  push(chunk) {
+  push(chunk, encoding) {
     if (this.destroyed || this._readableState.ended) return false;
     if (chunk === null) {
       this._readableState.reading = false;
@@ -17957,8 +17958,15 @@ class Readable extends Stream {
       this._wakeRead();
       return false;
     }
-    const bytes = this._readableState.objectMode ? chunk : __normalizeChunk(chunk, null);
+    let bytes = this._readableState.objectMode ? chunk : __normalizeChunk(chunk, null);
     if (!this._readableState.objectMode) {
+      if (typeof bytes === "string") {
+        // Producer encoding describes the incoming bytes, independently of
+        // setEncoding() on the consumer. Decode hex/base64 before accounting
+        // for pressure or passing bytes to the stateful output decoder.
+        const sourceEncoding = __streamEncoding(encoding || this._readableState.defaultEncoding);
+        if (sourceEncoding !== this._readableState.encoding) bytes = Buffer.from(bytes, sourceEncoding);
+      }
       if (bytes === undefined || ((typeof bytes === "string" || bytes instanceof Uint8Array) && bytes.length === 0)) {
         // Empty bytes do not complete an outstanding _read(). Re-entering
         // its hook here would spin forever on a temporarily empty source.
@@ -18634,7 +18642,7 @@ function __maybeDestroyStream(stream) {
       (!stream._writableState || stream._writableState.finished)) stream.destroy();
 }
 
-function __writableEncoding(encoding) {
+function __streamEncoding(encoding) {
   if (typeof encoding !== "string" || !Buffer.isEncoding(encoding)) {
     const error = new TypeError("Unknown encoding: " + String(encoding));
     error.code = "ERR_UNKNOWN_ENCODING";
@@ -18653,7 +18661,7 @@ function __initWritable(stream, opts) {
     ended: false, finished: false, finalizing: false, error: null,
     queue: [], active: null, length: 0, needDrain: false, corked: 0,
     decodeStrings: opts.decodeStrings !== false,
-    defaultEncoding: __writableEncoding(opts.defaultEncoding ?? "utf8"),
+    defaultEncoding: __streamEncoding(opts.defaultEncoding ?? "utf8"),
     highWaterMark, objectMode, endCallbacks: [],
   };
   stream.writable = true;
@@ -18723,7 +18731,7 @@ function __writableChunk(state, chunk, encoding) {
   }
   if (state.objectMode) return { chunk, encoding, size: 1 };
   if (typeof chunk === "string") {
-    encoding = __writableEncoding(encoding || state.defaultEncoding);
+    encoding = __streamEncoding(encoding || state.defaultEncoding);
     if (state.decodeStrings) chunk = Buffer.from(chunk, encoding);
   } else if (!ArrayBuffer.isView(chunk)) {
     const error = new TypeError("writable chunk must be a string or byte buffer");
@@ -34308,10 +34316,12 @@ mod tests {
         // Direct Web ReadableStream/WritableStream/TransformStream pipeline
         // stages, object-mode value preservation, null refusal, and owned
         // cancellation teardown add 3_119 reviewed bytes (53d08a36e).
+        // Producer string encodings normalize before byte accounting and
+        // stateful consumer decoding; object-mode payloads retain identity.
         (
             "node:stream",
-            73_989,
-            "b32d08e6442ac6c7b2cb005f3d659121d77e876a78fc960ee434865b973a9a86",
+            74_541,
+            "78010d2c91b4cd122c5bdf401b3cc3eb09b75d95c8df5eea727e7bfa3083353d",
         ),
         // First receipt for node:zlib: its 3,065-byte whole-buffer subset
         // grows to 10,729 bytes with native incremental Transform factories,
@@ -50857,6 +50867,84 @@ globalThis.retainedDecompressor = new DecompressionStream('deflate');
                 assert_eq!(result["received"][name]["buffered"], json!(0));
             }
         });
+    }
+
+    #[test]
+    fn pijs_readable_push_preserves_producer_encodings_and_binary_consumers() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, PassThrough, promises } = await import('node:stream');
+const source = new Readable({ highWaterMark: 6 });
+check(source.push('00ff', 'hex') && source.readableLength === 2, 'hex push counts decoded bytes');
+check(source.push('AQID', 'base64') && source.readableLength === 5, 'base64 push counts decoded bytes');
+check(!source.push('é') && source.readableLength === 7, 'default UTF-8 bytes apply backpressure');
+source.push(null);
+const chunks = [];
+for await (const chunk of source) chunks.push(chunk);
+check(chunks.every(chunk => Buffer.isBuffer(chunk)), 'byte-mode iteration never exposes undecoded producer strings');
+check(Buffer.concat(chunks).toString('hex') === '00ff010203c3a9', 'mixed producer encodings preserve exact bytes');
+
+const decoded = new Readable({ encoding: 'utf8' });
+decoded.push('e2', 'hex');
+check(decoded.readableLength === 0, 'incomplete encoded text stays in the decoder');
+decoded.push('gqw=', 'base64');
+decoded.push(null);
+check(decoded.read() === '€', 'producer encodings feed the same incremental consumer decoder');
+
+const rendered = new Readable({ encoding: 'hex' });
+rendered.push('é'); rendered.push(null);
+check(rendered.read() === 'c3a9', 'consumer encoding never changes the default producer encoding');
+const defaulted = new Readable({ defaultEncoding: 'hex' });
+defaulted.push('e282ac'); defaulted.push(null);
+check(defaulted.read().toString('hex') === 'e282ac', 'configured producer default applies to push');
+const verbatim = new Readable({ encoding: 'utf8' });
+const loneSurrogate = String.fromCharCode(0xd800);
+verbatim.push(loneSurrogate, 'utf8'); verbatim.push(null);
+check(verbatim.read() === loneSurrogate, 'matching text encodings preserve existing string data');
+
+const input = new Readable({ defaultEncoding: 'base64' });
+const through = new PassThrough();
+const received = [];
+const sink = new Writable({ write(chunk, encoding, done) { received.push(chunk); done(); } });
+const copied = promises.pipeline(input, through, sink);
+input.push('AP8='); input.push('80', 'hex'); input.push(null);
+await success(copied, 'encoded producer pipeline');
+check(Buffer.concat(received).toString('hex') === '00ff80', 'pipe and transform sinks receive decoded binary payload');
+return checks;
+",
+            11,
+        );
+    }
+
+    #[test]
+    fn pijs_readable_push_rejects_invalid_encodings_before_admitting_bytes() {
+        assert_web_stream_fixture(
+            r"
+const { Readable } = await import('node:stream');
+const source = new Readable({ autoDestroy: false });
+source.push(Buffer.from([0, 255]));
+for (const value of ['e282ac', '']) {
+    let error;
+    try { source.push(value, 'unsupported-encoding'); } catch (caught) { error = caught; }
+    check(error instanceof TypeError && error.code === 'ERR_UNKNOWN_ENCODING', 'invalid string encoding fails before admission');
+    check(source.readableLength === 2 && !source.destroyed, 'invalid string input preserves queued bytes and lifecycle');
+}
+let invalidDefault;
+try { new Readable({ defaultEncoding: 'unsupported-encoding' }); } catch (error) { invalidDefault = error; }
+check(invalidDefault?.code === 'ERR_UNKNOWN_ENCODING', 'invalid producer default fails at construction');
+source.push(Buffer.from([1]), 'unsupported-encoding');
+source.push('02', 'hex'); source.push(null);
+check(source.read().toString('hex') === '00ff0102', 'byte chunks ignore encoding and valid pushes survive rejected input');
+
+const objects = new Readable({ objectMode: true });
+const token = { value: '00ff' };
+objects.push(token, 'unsupported-encoding');
+objects.push('00ff', 'unsupported-encoding'); objects.push(null);
+check(objects.read() === token && objects.read() === '00ff', 'object mode preserves identities and strings without interpreting encoding');
+return checks;
+",
+            7,
+        );
     }
 
     #[test]
