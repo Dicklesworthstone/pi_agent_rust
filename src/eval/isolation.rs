@@ -54,19 +54,39 @@ impl EvalTool {
             cwd: self.cwd.clone(),
             python_path: self.python_path.clone(),
             python_environment: self.python_environment.clone(),
-            kernel: Mutex::new(None),
-            js: Mutex::new(None),
+            kernel: Arc::new(Mutex::new(None)),
+            js: Arc::new(Mutex::new(None)),
             session_scope: self.session_scope.clone(),
             hub_session_bound: self.hub_session_bound,
             cost_scope: self.cost_scope.clone(),
-            retained_sessions: Mutex::new(super::session::RetainedSessions::default()),
+            retained_sessions: Arc::new(Mutex::new(super::session::RetainedSessions::default())),
+            retired: Arc::clone(&self.retired),
             execution: Arc::clone(&self.execution),
             judge: self.judge.clone(),
             completion_artifacts: self.completion_artifacts.clone(),
+            background_host: self.background_host.clone(),
+            background_session: self.background_session.clone(),
         }
     }
 
     pub(super) async fn execute_with_mode(
+        &self,
+        input: Value,
+        on_update: Option<Update>,
+        protect: Option<&crate::judgment::Protect<'_>>,
+        host: Option<&dyn crate::tools::ToolInvocationHost>,
+        snapshot_privacy: Option<&super::judgment::SnapshotPrivacy<'_>>,
+    ) -> Result<ToolOutput> {
+        if super::background::requested(&input)? {
+            return self
+                .start_background(input, protect, host, snapshot_privacy)
+                .await;
+        }
+        self.execute_foreground(input, on_update, protect, host, snapshot_privacy)
+            .await
+    }
+
+    pub(super) async fn execute_foreground(
         &self,
         input: Value,
         on_update: Option<Update>,

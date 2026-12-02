@@ -57,7 +57,12 @@ results as they settle, and exposes per-result recovery cursors on failure.
 Its admission window is `min(32, maxItems, concurrency * maxBatchSize)`, with
 equivalent Python option names. It consumes early terminal yields when the
 pool explicitly enables them, within the existing pool lifetime limits.
-Background execution of an entire eval cell remains separate work.
+Explicit [whole-cell background execution](eval.md#background-cells) is available
+as `background: true` for both languages. Launch returns a native session job ID;
+use the top-level `jobs` tool to inspect, wait or cancel. Existing session/private
+kernel modes and exclusive admission remain in effect, so later eval cells queue.
+A background cell's fixed timeout includes admission and queueing, and successful
+session-mode cells retain their variables.
 
 [Retained model helpers](eval-structured-results.md#retained-background-model-requests)
 provide `completion()`, `judge()` and `judgeBatch()` / `judge_batch()`, with
@@ -97,8 +102,8 @@ budget is reserved before admission; retries retain the original deadline,
 never rerun successful peers, and only retry malformed answers or classified
 transient provider failures. `meetsMinimum` reports the threshold separately
 from truthful `allOk`, with all settled items and per-attempt receipts retained.
-Automatic backgrounding of arbitrary eval code remains separate work; unknown helper
-options fail explicitly.
+Whole-cell backgrounding is explicit; slow eval calls are not automatically
+detached. Unknown helper options fail explicitly.
 The typed `completion()` helper uses the uniform model-job bridge
 `__pi_model_complete_start`. The existing raw `__pi_complete_start` contract
 remains available through `tool.call`, with its own acknowledgment and direct

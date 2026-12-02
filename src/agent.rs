@@ -70,6 +70,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+mod background_tools;
 mod sampling;
 
 const MIN_COMPATIBLE_TOOL_PARALLELISM: usize = 8;
@@ -2311,6 +2312,13 @@ pub struct Agent {
     /// Extension compaction cannot borrow the running Agent. Its shared
     /// snapshot is refreshed at each successful vault update and Session reset.
     compaction_privacy_state: Arc<StdMutex<compaction::CompactionPrivacy>>,
+
+    /// Only this Agent owns the lifetime of exported tool dispatchers. Jobs
+    /// retain weak, revocable leases and receive fresh privacy publications.
+    background_tools: Arc<background_tools::Owner>,
+    /// Private dispatch views reuse the ordinary executor under this lease;
+    /// they never own a conversation or extend the parent Agent's lifetime.
+    background_dispatch: Option<background_tools::DispatchLease>,
 }
 
 /// Restore temporary keyword settings even if an in-flight run is dropped.
@@ -2452,16 +2460,26 @@ impl Agent {
             || Arc::clone(&provider),
             |budget| crate::provider::guard_with_cost_budget(Arc::clone(&provider), budget.clone()),
         );
+        let registry = tools.snapshot();
+        registry.cost_scope().set(config.cost_budget.clone());
+        registry
+            .model_scope()
+            .set(provider.name(), provider.model_id());
+        Self::with_unbound_tools(provider, tools, config)
+    }
+
+    /// Build private executor state without publishing model/cost identities
+    /// into a live registry. Owned tool dispatch must not rebind its parent.
+    fn with_unbound_tools(
+        provider: Arc<dyn Provider>,
+        tools: crate::tools::SharedToolRegistry,
+        config: AgentConfig,
+    ) -> Self {
         let keyword_max_thinking_level = config
             .stream_options
             .thinking_level
             .unwrap_or(crate::model::ThinkingLevel::Off);
-        let registry = tools.snapshot();
-        registry.cost_scope().set(config.cost_budget.clone());
-        let job_session_scope = registry.job_session_scope();
-        registry
-            .model_scope()
-            .set(provider.name(), provider.model_id());
+        let job_session_scope = tools.snapshot().job_session_scope();
         let compaction_privacy_state = Arc::new(StdMutex::new(
             compaction::CompactionPrivacy::from_settings(config.secrets.as_ref()),
         ));
@@ -2517,6 +2535,8 @@ impl Agent {
             keyword_thinking_change: None,
             secrets_vault: crate::secrets::SecretVault::default(),
             compaction_privacy_state,
+            background_tools: Arc::new(background_tools::Owner::default()),
+            background_dispatch: None,
         }
     }
 
@@ -2611,6 +2631,7 @@ impl Agent {
     /// placeholder recover data that the new Session never observed. Plan
     /// state is shared with the submit-plan tool and must be reset in place.
     pub fn reset_session_scoped_state(&mut self, plan_mode: crate::plan::PlanMode) {
+        self.background_tools.revoke();
         self.secrets_vault = crate::secrets::SecretVault::default();
         self.refresh_compaction_privacy();
         self.plan_state.reset_for_session(plan_mode);
@@ -3013,6 +3034,7 @@ impl Agent {
     /// Rebind only for an explicitly selected new/different session. Model
     /// switches, retries, forks and history navigation keep the same handle.
     pub fn set_cost_budget(&mut self, budget: Option<crate::cost::CostBudget>) {
+        self.background_tools.revoke();
         self.config.cost_budget = budget.clone();
         self.tools.snapshot().cost_scope().set(budget);
         let provider = self
@@ -3193,6 +3215,7 @@ impl Agent {
     /// only created once the registry exists — so this mirrors
     /// [`Self::extend_tools`]' post-construction shape.
     pub fn set_tool_approval(&mut self, handler: Option<ToolApprovalHandler>) {
+        self.background_tools.revoke();
         self.config.tool_approval = handler;
     }
 
@@ -6880,6 +6903,9 @@ impl Agent {
     }
 
     async fn check_invocation_session(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(dispatch) = &self.background_dispatch {
+            dispatch.check()?;
+        }
         if let Some(expected) = expected {
             crate::agent_cx::AgentCx::for_current_or_request()
                 .checkpoint()
@@ -6896,6 +6922,9 @@ impl Agent {
                     "EVAL_SESSION_CHANGED: nested tool no longer owns the current session",
                 ));
             }
+        }
+        if let Some(dispatch) = &self.background_dispatch {
+            dispatch.check()?;
         }
         Ok(())
     }
@@ -7097,8 +7126,8 @@ impl Agent {
         {
             return Ok(tool_call);
         }
-        tool_call.arguments =
-            crate::secrets::restore_inbound_json(&tool_call.arguments, &self.secrets_vault)?;
+        let vault = self.tool_privacy_vault()?;
+        tool_call.arguments = crate::secrets::restore_inbound_json(&tool_call.arguments, &vault)?;
         Ok(tool_call)
     }
 
@@ -7183,6 +7212,7 @@ impl Agent {
     }
 
     fn refresh_compaction_privacy(&self) {
+        self.background_tools.publish_vault(&self.secrets_vault);
         if let Ok(mut privacy) = self.compaction_privacy_state.lock() {
             *privacy = self.compaction_privacy();
         }
@@ -7198,16 +7228,20 @@ impl Agent {
         parts: &[&str],
         privacy: &crate::text_completion::AuxiliaryPrivacy,
     ) -> Result<Vec<String>> {
-        crate::text_completion::redact_inputs_with_vault(parts, privacy, &self.secrets_vault)
+        let vault = self.tool_privacy_vault()?;
+        crate::text_completion::redact_inputs_with_vault(parts, privacy, &vault)
     }
 
     pub(crate) fn auxiliary_privacy_snapshot(
         &self,
     ) -> crate::text_completion::AuxiliaryPrivacySnapshot {
-        crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-            crate::text_completion::AuxiliaryPrivacy::from_settings(self.secrets_settings()),
-            &self.secrets_vault,
-        )
+        match self.tool_privacy_vault() {
+            Ok(vault) => crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
+                crate::text_completion::AuxiliaryPrivacy::from_settings(self.secrets_settings()),
+                &vault,
+            ),
+            Err(_) => crate::text_completion::AuxiliaryPrivacySnapshot::unavailable(),
+        }
     }
 
     /// Export hygiene (bd-cv653.7.9): mask known secret values in arbitrary
@@ -7779,14 +7813,7 @@ impl Agent {
             self.project_auxiliary_inputs(parts, &privacy)
         };
         let host = AgentToolInvocationHost::new(self, on_event);
-        let snapshot_privacy = || {
-            crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-                crate::text_completion::AuxiliaryPrivacy::from_settings(
-                    self.config.secrets.as_ref(),
-                ),
-                &self.secrets_vault,
-            )
-        };
+        let snapshot_privacy = || self.auxiliary_privacy_snapshot();
         // Nested calls may capture a read-only privacy snapshot but never
         // renew eval's tool-call authority or acquire its kernel recursively.
         let context = crate::tools::ToolInvocationContext {
@@ -8041,6 +8068,9 @@ impl<'a> AgentToolInvocationHost<'a> {
     }
 
     async fn check_session(&self, expected: &str) -> Result<()> {
+        if let Some(dispatch) = &self.agent.background_dispatch {
+            dispatch.check()?;
+        }
         if self.revoked.load(Ordering::Acquire) {
             return Err(Error::tool(
                 "eval",
@@ -8065,6 +8095,9 @@ impl<'a> AgentToolInvocationHost<'a> {
                 "eval",
                 "EVAL_SESSION_CHANGED: invocation host cannot follow a session switch",
             ));
+        }
+        if let Some(dispatch) = &self.agent.background_dispatch {
+            dispatch.check()?;
         }
         Ok(())
     }
@@ -8104,6 +8137,14 @@ impl Drop for NestedToolEvent {
 
 #[async_trait]
 impl crate::tools::ToolInvocationHost for AgentToolInvocationHost<'_> {
+    async fn background_host(
+        &self,
+        expected_session: &str,
+    ) -> Result<Arc<dyn crate::tools::ToolInvocationHost>> {
+        self.check_session(expected_session).await?;
+        background_tools::export(self.agent, Arc::clone(&self.on_event), expected_session)
+    }
+
     fn sampling_model(&self) -> Result<crate::tools::ToolSamplingModel> {
         sampling::model(self)
     }
@@ -28000,6 +28041,10 @@ impl AgentSession {
                     .to_string(),
             ));
         }
+
+        // Extension reconfiguration may publish tools before the new manager
+        // is installed. Retire old owned dispatchers before any such effects.
+        self.agent.background_tools.revoke();
 
         #[cfg(feature = "wasm-host")]
         if js_specs.is_empty() && native_specs.is_empty() && wasm_specs.is_empty() {

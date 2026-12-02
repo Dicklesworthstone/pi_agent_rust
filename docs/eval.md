@@ -2,8 +2,8 @@
 
 The `eval` tool runs one cell at a time in a retained Python or QuickJS kernel.
 Pi's input fields are `code`, `kernel` (`python` or `js`, default `python`),
-`reset` (boolean, default false), and `timeout_secs` (default 30, clamped to
-1–600). These are Pi's native fields, not
+`reset` (boolean, default false), `background` (boolean, default false), and
+`timeout_secs` (default 30, clamped to 1–600). These are Pi's native fields, not
 OMP's `language`/`timeout` wire format. Python requires a usable interpreter;
 `PI_EVAL_PYTHON` selects it instead of `python3`.
 
@@ -31,7 +31,10 @@ idle namespaces are evicted through the existing process-tree/worker cleanup,
 outside cache and slot locks. A later call to an evicted namespace starts fresh
 and reports `restarted: true` and cell number one; it never substitutes another
 session's state. Moving an owned tool into a new registry retires all of its
-previous namespaces. Dropping the tool also drops its retained kernels.
+previous namespaces. Retained kernels are dropped with their last owning
+executor. A background job retains its original storage until settlement;
+rebinding detaches that storage so old work cannot return a kernel into a new
+registry incarnation.
 
 `details.kernelSession` reports `scope: "session"`, `changed`,
 `namespaceRestored`, `idleNamespaceEvicted`, and `capacity`. These flags describe
@@ -76,9 +79,10 @@ Namespaces do not isolate filesystem access, arbitrary Python threads or other
 OS effects. No bound on arbitrary guest memory is added.
 
 Retention is in-process and per tool instance, not saved with the session log.
-It is not a cross-process kernel service, durable notebook checkpoint, managed
-background-job system, or implicit sharing across separately constructed
-subagents. For live console output and optional create-only archives, see
+It is not a cross-process kernel service, durable notebook checkpoint, or
+implicit sharing across separately constructed subagents. Explicit
+[background cells](#background-cells) use the existing native jobs lifecycle.
+For live console output and optional create-only archives, see
 [eval output](tools/eval-output.md). Session regression coverage is in
 `src/eval/session/tests.rs` and the lifecycle tests; authored tests require the
 DSR quality workflow below before runtime acceptance can be claimed.
@@ -87,7 +91,8 @@ DSR quality workflow below before runtime acceptance can be claimed.
 
 Calls on one `EvalTool` instance execute exclusively, including direct SDK calls
 and calls selecting different languages. Waiting is asynchronous and does not
-consume the active cell budget; simultaneous callers have no FIFO guarantee.
+consume a foreground cell's active budget; background cells include that wait
+in their fixed job lifetime. Simultaneous callers have no FIFO guarantee.
 Separate instances retain independent state and admission. Dropping a waiting
 future executes nothing. Dropping an active future discards its checked-out
 kernel through the existing cleanup path; it does not roll back completed work.
@@ -124,6 +129,113 @@ delivery; a failed or ambiguous delivery is reported without replaying the cell.
 Setup is never rerun automatically, since an earlier cell may have had external
 effects. Retained native agent/model jobs remain managed by their existing job
 handles; kernel replacement does not resubmit them.
+
+## Background cells
+
+Set `background: true` to run an entire JavaScript or Python cell as a native
+session job. The launch returns a `pi.eval.background.v1` acknowledgment with
+`jobId`, `kernel`, `kernelMode`, and `timeoutSeconds`; the cell runs after the
+acknowledgment has passed privacy and ownership admission.
+
+```json
+{"kernel":"js","background":true,"timeout_secs":60,"code":"globalThis.answer = await sleep(1000).then(() => 42); answer"}
+```
+
+The same option works with Python, including top-level `await` and native tool
+calls:
+
+```json
+{"kernel":"python","background":true,"timeout_secs":60,"code":"import asyncio\nawait asyncio.sleep(1)\nanswer = 42\nanswer"}
+```
+
+Call the **top-level `jobs` tool** to inspect or control the returned ID:
+
+```json
+{"action":"wait","jobId":"<returned jobId>","timeoutMs":0}
+```
+
+A zero wait budget polls. A positive budget waits for settlement without
+extending the job's lifetime. `{"action":"list"}` lists this session's jobs;
+`{"action":"cancel","jobId":"<returned jobId>"}` stops the selected job and
+waits for its native cleanup. The existing hub job controls use the same
+registry. IDs identify retained jobs; they do not grant another session access.
+
+### State, queueing, and lifetime
+
+The default `kernel_mode: "session"` retains the same language namespace as
+foreground cells. After the example finishes, a later `eval` of `answer`
+returns 42. `kernel_mode: "per_call"` uses a fresh private interpreter and
+retires it after the job. It neither reads nor resets either session kernel.
+
+Both modes use the tool's existing exclusive admission. A background cell
+therefore occupies the eval execution lease while it runs; later eval cells
+queue, including cells that try to call `jobs` through their own tool bridge.
+The top-level `jobs` and hub controls remain available while that lease is
+occupied. Different language cells do not execute concurrently on one tool.
+Abandoning a queued foreground reset does not stop the active background cell
+or apply that reset later.
+
+A background cell has one fixed `timeout_secs` lifetime, including asynchronous
+launch admission, waiting for the lease, source/archive preflight, and execution.
+The default is 30 seconds, clamped to 1–600. Progress, polling and tool calls
+never renew it. Foreground cells continue to exclude lease queueing from their
+active execution budget. Background model calls retain the cost account that
+was current at launch.
+
+Cancellation or hard timeout drops the active runner and discards only its
+selected language kernel. The other language remains retained. A queued job
+that never acquired admission has no kernel to reset. Successful session-mode
+cells preserve variables, imports and counters; normal interpreter errors keep
+the existing language-specific behavior. A soft Python timeout cannot extend
+the native job's fixed hard lifetime.
+
+### Ownership and output
+
+Background launch requires an Agent host that explicitly exports an owned,
+revocable dispatcher and admits the normal `jobs` controls. Standalone
+`EvalTool::execute` calls and custom hosts using the default retention methods
+refuse the request. Nested tool calls continue through the current Agent tool
+registry, plan restrictions, approval policy, extension hooks and privacy
+screening. Progress, model inputs and final output apply both the admission
+privacy snapshot and the live host's current policy and remembered secrets.
+A later weaker policy cannot remove admission-time protection. Complete cell
+results, including failures containing captured console text, are withheld
+with `EVAL_BACKGROUND_RESULT_WITHHELD` if the combined projection would change
+them. The original borrowed host and caller update callback are never retained
+after launch.
+
+The cell stays bound to its original session, registry incarnation and owner.
+The ordinary active-cell watchdog also checks the retained host during pure
+computation and quiet waits, so ownership loss does not wait for the next tool
+call. Session change, owner revocation, registry rebinding or shutdown stops
+the work; it cannot silently acquire a new conversation's state or authority.
+As with foreground eval, these are cooperative boundaries and do not undo
+completed filesystem, process or tool effects.
+
+Native job snapshots retain screened console progress under
+`pi.host_job.progress.v1`. These previews are not completed cell results.
+After settlement, `jobs wait` exposes the complete protected eval
+`ToolOutput` in `details.result`, with its ordinary content blocks and result
+details. Cancellation and timeout can retain the last accepted preview under
+`pi.host_job.interrupted.v1`. Before interrupted retention, a preview is
+withdrawn if newly learned secrets, current privacy policy or owner revocation
+make it unsafe. Completion notices and the job artifact follow
+the existing native jobs lifecycle; the original call's update callback is
+not invoked by later background work.
+
+The encoded launch request is limited to **256 KiB**, including additional
+fields. Use a workspace source file for larger cells. The complete retained
+job result is limited to the native jobs **1 MiB** bound, even though foreground
+eval permits larger display collections. An oversized result fails explicitly
+with `PI_JOBS_TASK_RESULT_WITHHELD`; it is not silently truncated or written raw
+to the job artifact. Optional `output_path` console archives retain their
+separate create-only contract. Invalid input, refused admission and an
+unpublished acknowledgment do not run code or apply a requested reset.
+
+Backgrounding is explicit. Slow cells are never detached automatically, and
+guest timers or child tasks still need to be awaited within their originating
+cell. Background jobs and kernel namespaces remain in-process; they are not
+durable notebook checkpoints.
 
 ## Python rich displays
 
@@ -416,9 +528,11 @@ is shared in `tests/eval_display.rs`, with native sink/bootstrap tests under
 
 These additions target the persistent-async and file-backed-cell capabilities
 in OMP v18.10.4's `docs/tools/eval.md`; they do not claim complete OMP eval parity.
-Tracked auto-backgrounding, keepalive subagent workpools and the Bun runtime
-remain separate work. Agent-owned tool orchestration and retained native
-subagent job handles are described in [structured results](eval-structured-results.md).
+Explicit whole-cell backgrounding uses native jobs; automatic detachment of
+slow cells and the Bun runtime are outside this contract. Agent-owned tool
+orchestration, reusable workpools and retained native subagent job handles are
+described in [structured results](eval-structured-results.md). Whole-cell
+background regression coverage is in `src/eval/background/tests.rs`.
 Python and JavaScript rich-output
 coverage is in `tests/eval_display.rs` and `src/eval/display.rs`.
 

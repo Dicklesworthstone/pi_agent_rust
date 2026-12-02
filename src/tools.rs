@@ -298,9 +298,47 @@ pub struct ToolSamplingResult {
 /// Implementations must enforce the live registry, approval, plan, cancellation
 /// and privacy policies. A tool receives this only for the current invocation;
 /// it must never retain it in an interpreter, registry snapshot or background
-/// task. Standalone tools do not acquire this authority implicitly.
+/// task. Explicit background work must request a separate owned, revocable
+/// host through background_host. Standalone tools never acquire it implicitly.
 #[async_trait]
 pub trait ToolInvocationHost: Send + Sync {
+    /// Export an independently owned dispatcher for explicitly backgrounded
+    /// native work. The original borrowed host must not escape its call.
+    /// Implementations must bind the captured session and retain live policy,
+    /// cancellation and owner-revocation checks throughout the task's lifetime.
+    async fn background_host(
+        &self,
+        _expected_session: &str,
+    ) -> Result<Arc<dyn ToolInvocationHost>> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_HOST_UNAVAILABLE: this host cannot retain tool-call authority",
+        ))
+    }
+
+    /// Check an exported host even while its cell is computing without making
+    /// tool calls. Custom hosts must explicitly opt in; borrowing the default
+    /// implementation cannot turn a completed foreground call into authority.
+    async fn check_background_session(&self, _expected_session: &str) -> Result<()> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_HOST_UNAVAILABLE: no owned background host is active",
+        ))
+    }
+
+    /// Obtain the current owned host's privacy projection without awaiting
+    /// inside a synchronous progress callback. Background work must retain its
+    /// admission policy as a floor as well as applying this fresh projection.
+    fn background_privacy(
+        &self,
+        _expected_session: &str,
+    ) -> Result<crate::text_completion::AuxiliaryPrivacySnapshot> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_PRIVACY: this host cannot publish live background privacy",
+        ))
+    }
+
     /// `expected_session` is captured by the native caller before admission,
     /// never supplied by guest code or resolved afresh at the first tool call.
     async fn call_tool(
@@ -11168,8 +11206,8 @@ impl Tool for JobsTool {
     }
 
     fn description(&self) -> &str {
-        "Manage this session's background bash jobs, async subagent tasks and \
-         retained eval model requests. \
+        "Manage this session's background bash jobs, async subagent tasks, \
+         whole eval cells and retained eval model requests. \
          Actions: `list` (jobs with status/pid/artifact), `wait` (wait until a job \
          settles, bounded; timeoutMs:0 polls), `cancel` (stop owned work and its \
          child process tree). Native task snapshots include their complete \
