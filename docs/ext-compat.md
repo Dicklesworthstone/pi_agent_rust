@@ -73,6 +73,50 @@ with a clear error message identifying the unsupported call.
 | `node:readline` | Stream-backed `createInterface`, line/close/error events, async iteration, `promises.createInterface` | Terminal editing and history | Reads UTF-8 protocol lines from supplied streams; console questions keep the `pi.ui('input')` fallback |
 | `node:timers` and global timers | Timeout handles, shared cancellation, `ref`, `unref`, `hasRef`, `refresh`, `close`, numeric coercion | Control over the host process's lifetime | Deterministic host scheduler; handles keep their original owner and session provenance |
 
+### Mixing Node and Web streams
+
+`node:stream`'s `pipeline()`, `stream.promises.pipeline()`, and
+`node:stream/promises`'s `pipeline()` accept Web `ReadableStream`,
+`WritableStream`, and `TransformStream` stages alongside Node streams and
+their adapters. The first stage must be readable, the last writable, and
+intermediate stages must provide both sides. Iterable and async iterable
+sources are also accepted.
+
+```javascript
+import { PassThrough } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+const values = [];
+const source = new ReadableStream({
+  start(controller) {
+    controller.enqueue({ text: "hello" });
+    controller.close();
+  },
+});
+const upper = new TransformStream({
+  transform(value, controller) {
+    controller.enqueue({ text: value.text.toUpperCase() });
+  },
+});
+const sink = new WritableStream({
+  write(value) { values.push(value); },
+});
+await pipeline(source, new PassThrough({ objectMode: true }), upper, sink);
+```
+
+Automatic Web adapters preserve non-null values and typed-array views. Use
+`objectMode: true` on Node stages that carry objects. A `null` chunk fails with
+`ERR_STREAM_NULL_VALUES` because Node reserves `null` for end-of-stream.
+The callback form returns the original final stage immediately; both promise
+forms resolve to that same stage after completion.
+
+Locked or reused Web endpoints and incompatible stage roles are rejected
+before acquiring Web readers or writers. The promise forms accept a final
+`{ signal }` option. Failure or cancellation tears down the owned adapters,
+cancels readable sides, aborts writable sides, and waits for their cleanup and
+lock release before settling. An already-aborted signal does not acquire new
+Web locks. Function stages and `end: false` remain unsupported.
+
 ### Reading subprocess protocol lines
 
 Extensions can consume a child's stdout using the ordinary nonterminal readline

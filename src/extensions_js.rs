@@ -17944,7 +17944,7 @@ class Readable extends Stream {
       this._wakeRead();
       return false;
     }
-    const bytes = __normalizeChunk(chunk, null);
+    const bytes = this._readableState.objectMode ? chunk : __normalizeChunk(chunk, null);
     if (!this._readableState.objectMode) {
       if (bytes === undefined || ((typeof bytes === "string" || bytes instanceof Uint8Array) && bytes.length === 0)) {
         // Empty bytes do not complete an outstanding _read(). Re-entering
@@ -18436,16 +18436,22 @@ class Readable extends Stream {
             readable.push(null);
             break;
           }
+          // A Web stream may carry null as data, but Node reserves it for
+          // EOF. Refuse explicitly instead of silently truncating a pipeline.
+          if (value === null) {
+            throw __streamError("ERR_STREAM_NULL_VALUES", "May not write null values to stream");
+          }
           // Decoding belongs to push(), whose decoder retains partial
           // characters across reads and flushes them only at EOF.
-          const normalized = __normalizeChunk(value, null);
+          const normalized = opts.objectMode ? value : __normalizeChunk(value, null);
           const chunk = !opts.objectMode && typeof normalized !== 'string' &&
               typeof Buffer !== 'undefined' && !Buffer.isBuffer(normalized)
             ? Buffer.from(normalized)
             : normalized;
           // A consumer can pause while reader.read() is pending. Retain at
-          // most that one in-flight chunk, under the existing byte bound.
-          if (readable._readableState.flowing !== true &&
+          // most that one in-flight chunk. Object queues count chunks, so
+          // arbitrary object values must not be inspected for byte length.
+          if (!opts.objectMode && readable._readableState.flowing !== true &&
               (chunk.byteLength || chunk.length || 0) > 1024 * 1024) {
             throw new Error('Readable.fromWeb buffer exceeds 1 MiB without a consumer');
           }
@@ -19350,41 +19356,65 @@ function __streamPipeline(args, callback, signal) {
   __streamValidateSignal(signal);
   const streams = args.length === 1 && Array.isArray(args[0]) ? args[0].slice() : args;
   if (streams.length < 2) throw new Error("pipeline requires at least two streams");
-  const first = streams[0];
-  const iterable = first && typeof first.pipe !== "function" &&
-    (typeof first[Symbol.asyncIterator] === "function" || typeof first[Symbol.iterator] === "function");
-  // Validate the whole chain before acquiring an iterator or connecting any
-  // stages. An invalid later destination must not start consuming a source.
+  const stages = [];
+  const webReaders = new Set();
+  const webWriters = new Set();
+  const webPort = (port, used, index) => {
+    if (port.locked === true) throw new TypeError(`pipeline Web stage at index ${index} is locked`);
+    if (used.has(port)) throw new TypeError(`pipeline Web stage at index ${index} is reused`);
+    used.add(port);
+    return port;
+  };
+  // Validate every role, lock and repeated Web endpoint before acquiring any
+  // reader, writer or iterator. A rejected chain must not consume its source.
   for (let index = 0; index < streams.length; index++) {
     const stream = streams[index];
-    if (index === 0 && iterable) continue;
-    if (!stream || typeof stream.on !== "function" || typeof stream.removeListener !== "function") {
-      throw new TypeError(`pipeline stage at index ${index} is not a stream`);
+    const readable = index < streams.length - 1;
+    const writable = index > 0;
+    if (stream && typeof stream.on === "function" && typeof stream.removeListener === "function") {
+      if (readable && typeof stream.pipe !== "function") {
+        throw new TypeError(`pipeline source at index ${index} is not readable`);
+      }
+      if (writable && (typeof stream.write !== "function" || typeof stream.end !== "function")) {
+        throw new TypeError(`pipeline destination at index ${index} is not writable`);
+      }
+      stages.push({ node: stream, readable, writable, input: stream, output: stream });
+      continue;
     }
-    if (index < streams.length - 1 && typeof stream.pipe !== "function") {
-      throw new TypeError(`pipeline source at index ${index} is not readable`);
+    const webReadable = typeof stream?.getReader === "function" ? stream : stream?.readable;
+    const webWritable = typeof stream?.getWriter === "function" ? stream : stream?.writable;
+    const hasWebReader = typeof webReadable?.getReader === "function";
+    const hasWebWriter = typeof webWritable?.getWriter === "function";
+    if (hasWebReader || hasWebWriter) {
+      if ((readable && !hasWebReader) || (writable && !hasWebWriter)) {
+        throw new TypeError(`pipeline Web stage at index ${index} lacks its required readable or writable side`);
+      }
+      stages.push({
+        webReadable: readable ? webPort(webReadable, webReaders, index) : null,
+        webWritable: writable ? webPort(webWritable, webWriters, index) : null,
+      });
+      continue;
     }
-    if (index > 0 && (typeof stream.write !== "function" || typeof stream.end !== "function")) {
-      throw new TypeError(`pipeline destination at index ${index} is not writable`);
+    if (index === 0 && stream && (typeof stream[Symbol.asyncIterator] === "function" ||
+        typeof stream[Symbol.iterator] === "function")) {
+      stages.push({ iterable: stream });
+      continue;
     }
-  }
-  // Before admission, even acquiring an iterator can open a resource.
-  const skipSource = iterable && signal?.aborted;
-  if (iterable && !skipSource) {
-    // pipeline consumes a raw iterable by its iterator protocol. The single
-    // payload convention for strings and Buffers belongs to Readable.from().
-    const source = typeof first === "string" || Buffer.isBuffer(first) ? first[Symbol.iterator]() : first;
-    streams[0] = Readable.from(source);
+    throw new TypeError(`pipeline stage at index ${index} is not a stream`);
   }
   const last = streams[streams.length - 1];
   const records = [];
-  for (let index = skipSource ? 1 : 0; index < streams.length; index++) {
-    const stream = streams[index];
-    records.push({
-      stream, readable: index < streams.length - 1, writable: index > 0,
+  const recordFor = (stream, readable, writable) => {
+    const record = {
+      stream, readable, writable,
       complete: false, closed: stream.closed === true, waitClose: false,
       observer: null, onError: null, onClose: null,
-    });
+    };
+    records.push(record);
+    return record;
+  };
+  for (const stage of stages) {
+    if (stage.node) recordFor(stage.node, stage.readable, stage.writable);
   }
   const connections = [];
   let failure = null;
@@ -19446,21 +19476,52 @@ function __streamPipeline(args, callback, signal) {
     maybeComplete();
   };
   const onAbort = () => { if (signal.aborted) fail(__streamAbortError(signal)); };
+  const guard = (record) => {
+    record.onError = (error) => fail(error);
+    record.onClose = () => { record.closed = true; maybeComplete(); };
+    record.stream.on("error", record.onError);
+    record.stream.on("close", record.onClose);
+  };
+  const observe = (record) => {
+    record.observer = __observeStreamCompletion(record.stream, record, (error) => {
+      if (error) { fail(error); return; }
+      record.complete = true;
+      maybeComplete();
+    });
+  };
+  const own = (stream, readable, writable) => {
+    // Record ownership before any listener operation can fail. Earlier
+    // adapters remain guarded if a later getReader/getWriter throws.
+    const record = recordFor(stream, readable, writable);
+    guard(record);
+    observe(record);
+    return stream;
+  };
   try {
     // Ownership guards outlive each completion observer. In particular, a
     // peer's asynchronous _destroy error must remain observed until close.
-    for (const record of records) {
-      record.onError = (error) => fail(error);
-      record.onClose = () => { record.closed = true; maybeComplete(); };
-      record.stream.on("error", record.onError);
-      record.stream.on("close", record.onClose);
-    }
-    for (const record of records) {
-      record.observer = __observeStreamCompletion(record.stream, record, (error) => {
-        if (error) { fail(error); return; }
-        record.complete = true;
-        maybeComplete();
-      });
+    for (const record of records) guard(record);
+    for (const record of records) observe(record);
+    // An already-aborted request owns supplied Node streams but must not
+    // acquire Web locks or an iterable's resources merely to cancel them.
+    if (!signal?.aborted) for (const stage of stages) {
+      // Acquiring a user-supplied iterator or reader can synchronously abort.
+      // Stop acquiring resources; the signal handler below owns teardown.
+      if (failure || signal?.aborted) break;
+      if (stage.iterable) {
+        const first = stage.iterable;
+        // Raw pipeline iterables preserve iteration semantics; only the
+        // public Readable.from() treats strings and Buffers as one payload.
+        const source = typeof first === "string" || Buffer.isBuffer(first) ? first[Symbol.iterator]() : first;
+        stage.output = own(Readable.from(source), true, false);
+      } else if (!stage.node) {
+        // Object mode preserves Web values and typed-array views. Each
+        // adapter still bounds its queue and pulls only under downstream
+        // demand. The Web transform itself connects these two owned sides.
+        if (stage.webReadable) stage.output = own(Readable.fromWeb(stage.webReadable, { objectMode: true }), true, false);
+        if (failure || signal?.aborted) break;
+        if (stage.webWritable) stage.input = own(Writable.fromWeb(stage.webWritable, { objectMode: true, decodeStrings: false }), false, true);
+      }
     }
     for (const record of records) {
       if (record.stream.errored) { fail(record.stream.errored); break; }
@@ -19475,9 +19536,9 @@ function __streamPipeline(args, callback, signal) {
       signal.addEventListener("abort", onAbort);
       if (signal.aborted) onAbort();
     }
-    for (let index = 0; !failure && index < streams.length - 1; index++) {
-      const source = streams[index];
-      const destination = streams[index + 1];
+    for (let index = 0; !failure && index < stages.length - 1; index++) {
+      const source = stages[index].output;
+      const destination = stages[index + 1].input;
       connections.push([source, destination]);
       source.pipe(destination);
       if (source instanceof Readable && source.readableEnded &&
@@ -54235,6 +54296,209 @@ const defer = () => { let resolve, reject; const promise = new Promise((a,b) => 
                 "{result}",
             );
         });
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_accepts_mixed_web_stages_and_preserves_objects() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, pipeline, promises } = await import('node:stream');
+const standalone = await import('node:stream/promises');
+for (let api = 0; api < 3; api++) {
+    const run = stages => api === 0 ? new Promise((resolve, reject) => {
+        const returned = pipeline(...stages, (error, last) => error ? reject(error) : resolve(last));
+        if (returned !== stages[stages.length - 1]) reject(new Error('callback pipeline changed the returned endpoint'));
+    }) : api === 1 ? promises.pipeline(stages) : standalone.pipeline(...stages);
+    const values = [{ value: 1 }, new Uint16Array([257, 514]), new DataView(new ArrayBuffer(3)), new ArrayBuffer(2), undefined];
+    const flushed = { flush: true }, received = [];
+    let closed = false;
+    const source = new ReadableStream({ start(controller) {
+        for (const value of values) controller.enqueue(value);
+        controller.close();
+    } });
+    const transform = new TransformStream({
+        transform(value, controller) { controller.enqueue(value); },
+        flush(controller) { controller.enqueue(flushed); },
+    });
+    const sink = new WritableStream({
+        write(value) { received.push(value); },
+        close() { closed = true; },
+    });
+    const result = await success(run([source, transform, sink]), 'all-Web pipeline ' + api);
+    check(received.length === values.length + 1 && values.every((value, index) => received[index] === value) && received[values.length] === flushed,
+        'Web object identity, undefined and flush survive API ' + api);
+    check(result === sink && closed, 'completion waits for the original Web sink API ' + api);
+    check(!source.locked && !transform.readable.locked && !transform.writable.locked && !sink.locked,
+        'all Web locks are released API ' + api);
+
+    const text = [];
+    const nodeSource = Readable.from(['ab', 'cd']);
+    const webTransform = new TransformStream({
+        transform(value, controller) { controller.enqueue(String(value).toUpperCase()); },
+        flush(controller) { controller.enqueue('!'); },
+    });
+    const nodeSink = new Writable({ write(value, encoding, callback) { text.push(String(value)); callback(); } });
+    const mixed = await success(run([nodeSource, webTransform, nodeSink]), 'mixed pipeline ' + api);
+    check(mixed === nodeSink && text.join('') === 'ABCD!', 'Node/Web transforms preserve ordered output API ' + api);
+    check(nodeSource.readableEnded && nodeSink.writableFinished && !webTransform.readable.locked && !webTransform.writable.locked,
+        'mixed pipeline completes both transform sides API ' + api);
+}
+return checks;
+",
+            15,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_validates_web_roles_and_stops_acquiring_after_abort() {
+        assert_web_stream_fixture(
+            r"
+const { promises } = await import('node:stream');
+let readers = 0, writers = 0;
+const source = new ReadableStream({}, { highWaterMark: 0 });
+const sink = new WritableStream();
+const getReader = source.getReader.bind(source), getWriter = sink.getWriter.bind(sink);
+source.getReader = (...args) => { readers++; return getReader(...args); };
+sink.getWriter = (...args) => { writers++; return getWriter(...args); };
+const invalid = await settle(promises.pipeline(source, new WritableStream(), sink), 'invalid middle role');
+check(!invalid.ok && invalid.error instanceof TypeError, 'a writable-only middle stage is refused');
+check(readers === 0 && writers === 0 && !source.locked && !sink.locked, 'invalid roles acquire no endpoints');
+const held = getWriter();
+const locked = await settle(promises.pipeline(source, sink), 'locked sink');
+check(!locked.ok && locked.error instanceof TypeError, 'a locked endpoint is refused');
+check(readers === 0 && writers === 0 && !source.locked, 'a locked sink does not consume the source');
+held.releaseLock();
+const repeated = new TransformStream();
+const duplicate = await settle(promises.pipeline(source, repeated, repeated, sink), 'reused transform');
+check(!duplicate.ok && duplicate.error instanceof TypeError, 'repeated Web ports are refused');
+check(readers === 0 && writers === 0 && !repeated.readable.locked && !repeated.writable.locked, 'duplicate rejection acquires no locks');
+
+const reason = new Error('stop before acquisition'), stopped = new AbortController();
+stopped.abort(reason);
+const before = await settle(promises.pipeline(source, sink, { signal: stopped.signal }), 'pre-aborted Web pipeline');
+check(!before.ok && before.error.name === 'AbortError' && before.error.cause === reason, 'pre-abort retains the cancellation cause');
+check(readers === 0 && writers === 0 && !source.locked && !sink.locked, 'pre-abort acquires no reader or writer');
+
+let cancelled = 0, written = 0, abortReason;
+const nullSource = new ReadableStream({
+    start(controller) { controller.enqueue(null); controller.enqueue('must not follow null'); },
+    cancel() { cancelled++; },
+});
+const nullSink = new WritableStream({ write() { written++; }, abort(error) { abortReason = error; } });
+const nullResult = await settle(promises.pipeline(nullSource, nullSink), 'null chunk refusal');
+check(!nullResult.ok && nullResult.error.code === 'ERR_STREAM_NULL_VALUES', 'null data fails explicitly instead of becoming EOF');
+check(written === 0 && cancelled === 1 && abortReason === nullResult.error && !nullSource.locked && !nullSink.locked,
+    'null refusal cancels both endpoints and releases their locks');
+
+const during = new AbortController(), duringReason = new Error('stop in getReader');
+let lateWriters = 0, duringCancels = 0, cancellation;
+const duringSource = new ReadableStream({ cancel(error) { duringCancels++; cancellation = error; } }, { highWaterMark: 0 });
+const duringSink = new WritableStream();
+const acquireReader = duringSource.getReader.bind(duringSource), acquireWriter = duringSink.getWriter.bind(duringSink);
+duringSource.getReader = () => { const reader = acquireReader(); during.abort(duringReason); return reader; };
+duringSink.getWriter = () => { lateWriters++; return acquireWriter(); };
+const duringResult = await settle(promises.pipeline(duringSource, duringSink, { signal: during.signal }), 'abort during acquisition');
+check(!duringResult.ok && duringResult.error.name === 'AbortError' && duringResult.error.cause === duringReason, 'synchronous acquisition abort retains its cause');
+check(lateWriters === 0 && duringCancels === 1 && cancellation === duringResult.error && !duringSource.locked && !duringSink.locked,
+    'acquisition abort cleans the owned reader without acquiring later writers');
+
+const setupFailure = new Error('writer acquisition failed'), setupCleanup = defer();
+let setupCancellation, setupOutcome;
+const setupSource = new ReadableStream({
+    cancel(error) { setupCancellation = error; return setupCleanup.promise; },
+}, { highWaterMark: 0 });
+const setupSink = new WritableStream();
+setupSink.getWriter = () => { throw setupFailure; };
+const setup = promises.pipeline(setupSource, setupSink)
+    .then(value => { setupOutcome = { ok: true, value }; }, error => { setupOutcome = { ok: false, error }; });
+await tick(48);
+check(setupCancellation === setupFailure && setupOutcome === undefined && setupSource.locked && !setupSink.locked,
+    'late acquisition failure keeps the earlier reader owned until cancellation settles');
+setupCleanup.resolve();
+await success(setup, 'failed writer acquisition cleanup');
+check(setupOutcome?.ok === false && setupOutcome.error === setupFailure && !setupSource.locked && !setupSink.locked,
+    'late acquisition rejection follows lock release and preserves its original error');
+return checks;
+",
+            14,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_backpressures_web_stages_and_awaits_cancellation() {
+        assert_web_stream_fixture(
+            r"
+const { promises } = await import('node:stream');
+const writeGate = defer(), cancelGate = defer(), abortGate = defer(), started = defer();
+const control = new AbortController(), reason = new Error('cancel a stalled pipeline');
+let pulls = 0, writes = 0, cancels = 0, aborts = 0, sourceError, sinkError, outcome;
+const source = new ReadableStream({
+    pull(controller) { pulls++; controller.enqueue(pulls); },
+    cancel(error) { cancels++; sourceError = error; return cancelGate.promise; },
+}, { highWaterMark: 0 });
+const transform = new TransformStream({ transform(value, controller) { controller.enqueue(value); } });
+const sink = new WritableStream({
+    write() { writes++; started.resolve(); return writeGate.promise; },
+    abort(error) { aborts++; sinkError = error; return abortGate.promise; },
+});
+const work = promises.pipeline(source, transform, sink, { signal: control.signal })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await success(started.promise, 'first downstream write');
+await tick(512);
+const stalledPulls = pulls;
+await tick(512);
+check(writes === 1 && pulls === stalledPulls && pulls <= 64, 'a stalled Web sink stops upstream pulling with bounded queues');
+check(outcome === undefined && source.locked && sink.locked, 'an active pipeline retains endpoint ownership');
+
+control.abort(reason);
+writeGate.resolve();
+await tick(96);
+check(cancels === 1 && aborts === 1 && sourceError === sinkError && sourceError?.cause === reason && outcome === undefined,
+    'cancellation reaches both endpoints and waits for asynchronous cleanup');
+cancelGate.resolve();
+await tick(48);
+check(outcome === undefined, 'one completed cleanup cannot acknowledge the other endpoint');
+abortGate.resolve();
+await success(work, 'cancelled pipeline cleanup');
+check(outcome?.ok === false && outcome.error === sourceError && outcome.error.name === 'AbortError', 'cleanup retains the originating abort error');
+check(!source.locked && !transform.readable.locked && !transform.writable.locked && !sink.locked,
+    'rejection follows release of every reader and writer');
+return checks;
+",
+            6,
+        );
+    }
+
+    #[test]
+    fn pijs_readable_from_web_preserves_paused_object_chunks_without_inspection() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, promises } = await import('node:stream');
+const opaque = {};
+Object.defineProperty(opaque, 'length', { get() { throw new Error('object length must not be read'); } });
+Object.defineProperty(opaque, 'byteLength', { get() { throw new Error('object byte length must not be read'); } });
+for (const value of [undefined, opaque, new DataView(new ArrayBuffer(3))]) {
+    let controller;
+    const web = new ReadableStream({ start(value) { controller = value; } }, { highWaterMark: 0 });
+    const node = Readable.fromWeb(web, { objectMode: true, highWaterMark: 1 });
+    const received = [];
+    node.on('data', value => { received.push(value); });
+    const finished = promises.finished(node);
+    await tick();
+    node.pause();
+    controller.enqueue(value);
+    await tick();
+    check(!node.destroyed && node.readableLength === 1 && received.length === 0,
+        'a read completing after pause buffers one untouched object');
+    node.resume();
+    controller.close();
+    await success(finished, 'paused object adapter');
+    check(received.length === 1 && received[0] === value && !web.locked, 'resume delivers the original value and releases the reader');
+}
+return checks;
+",
+            6,
+        );
     }
 
     #[test]
