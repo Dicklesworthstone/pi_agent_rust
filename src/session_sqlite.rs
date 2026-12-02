@@ -804,6 +804,45 @@ fn insert_entry_jsons(
     batch.finish()
 }
 
+/// The write transaction has already validated the persisted prefix, including
+/// referenced attachments. Only legacy rows that need migration are updated.
+fn checkpoint_existing_entries(conn: &SqliteConnection, prefix: &[SessionEntry]) -> Result<()> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let mut entries = prefix.iter().enumerate();
+    let mut encoder = attachments::EntryEncoder::new(conn);
+    entry_io::visit_entry_json(conn, |json| {
+        // The paged reader enforces contiguous, one-based sequence numbers.
+        let (index, entry) = entries
+            .next()
+            .ok_or_else(|| Error::session("SQLite checkpoint found an unexpected entry"))?;
+        let id = entry
+            .base_id()
+            .ok_or_else(|| Error::session("SQLite checkpoint entry is missing its ID"))?;
+        if let Some(updated) = encoder.migrate_existing(json, id)? {
+            let seq = i64::try_from(index + 1)
+                .map_err(|_| Error::session("SQLite session sequence overflow"))?;
+            let changed = map_sqlite_result(conn.execute_sync(
+                "UPDATE pi_session_entries SET json = ?1 WHERE seq = ?2",
+                &[SqliteValue::from(updated), SqliteValue::from(seq)],
+            ))?;
+            if changed != 1 {
+                return Err(Error::session(
+                    "SQLite checkpoint failed to update an entry",
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    if entries.len() != 0 {
+        return Err(Error::session(
+            "SQLite checkpoint is missing persisted entries",
+        ));
+    }
+    Ok(())
+}
+
 fn write_session_meta(conn: &SqliteConnection, entries: &[SessionEntry]) -> Result<()> {
     let (message_count, name) = compute_message_count_and_name(entries);
     // Keep an explicit cached absence distinct from a missing cache row, and
@@ -1108,6 +1147,64 @@ mod tests {
             insert_entry_jsons(conn, entries.iter().map(entry_io::encode_entry), 0)
         })?;
         Ok(header)
+    }
+
+    #[test]
+    fn full_save_preserves_untouched_rows_and_migrates_idless_rows_without_field_loss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("forward-compatible.sqlite");
+        let original = message_entry_with_id("first", "original message");
+        let legacy = message_entry_with_id("temporary", "legacy message");
+        seed_sqlite_history(&path, &[original.clone(), legacy.clone()]).expect("seed session");
+        let mut original_json = serde_json::to_value(&original).expect("serialize fixture");
+        original_json["producer"] = serde_json::json!({"version": 8});
+        original_json["message"]["annotations"] = serde_json::json!(["original note"]);
+        let raw = serde_json::to_string_pretty(&original_json).expect("format stored row");
+        let mut legacy_json = serde_json::to_value(&legacy).expect("serialize fixture");
+        legacy_json
+            .as_object_mut()
+            .expect("entry object")
+            .remove("id");
+        legacy_json["message"]["annotations"] = serde_json::json!(["legacy note"]);
+        with_write_connection(&path, |conn| {
+            for (seq, json) in [
+                (1_i64, raw.clone()),
+                (2, serde_json::to_string(&legacy_json)?),
+            ] {
+                map_sqlite_result(conn.execute_sync(
+                    "UPDATE pi_session_entries SET json = ?1 WHERE seq = ?2",
+                    &[SqliteValue::from(json), SqliteValue::from(seq)],
+                ))?;
+            }
+            Ok(())
+        })
+        .expect("seed historical rows");
+        let legacy_id = futures::executor::block_on(async {
+            let (header, mut entries) = load_session(&path).await?;
+            let legacy_id = entries[1].base_id().expect("normalized ID").clone();
+            let mut next = message_entry_with_id("next", "reply");
+            next.base_mut().parent_id = Some(legacy_id.clone());
+            entries.push(next);
+            save_session(&path, &header, &entries, false).await?;
+            let (_, saved) = load_session(&path).await?;
+            assert_eq!(saved.len(), 3);
+            assert_eq!(saved[1].base_id(), Some(&legacy_id));
+            assert_eq!(saved[2].base_id().map(String::as_str), Some("next"));
+            Ok::<_, Error>(legacy_id)
+        })
+        .expect("checkpoint with a new message");
+        with_write_connection(&path, |conn| {
+            let rows = map_sqlite_result(
+                conn.query_sync("SELECT json FROM pi_session_entries ORDER BY seq", &[]),
+            )?;
+            assert_eq!(row_get_string(&rows[0], 0, "json")?, raw);
+            let migrated: serde_json::Value =
+                serde_json::from_str(&row_get_string(&rows[1], 0, "json")?)?;
+            legacy_json["id"] = serde_json::Value::String(legacy_id);
+            assert_eq!(migrated, legacy_json);
+            Ok(())
+        })
+        .expect("preserve original bytes and legacy extension fields");
     }
 
     #[test]
@@ -3184,7 +3281,8 @@ pub(crate) async fn save_session_snapshot(
             serialize_timer.finish();
             metrics.record_bytes(&metrics.sqlite_bytes, total_json_bytes);
 
-            map_sqlite_result(conn.execute_sync("DELETE FROM pi_session_entries", &[]))?;
+            let (existing, appended) = reconciled.entries.split_at(reconciled.appended_start);
+            checkpoint_existing_entries(&conn, existing)?;
             map_sqlite_result(conn.execute_sync("DELETE FROM pi_session_header", &[]))?;
             map_sqlite_result(conn.execute_sync("DELETE FROM pi_session_meta", &[]))?;
 
@@ -3197,8 +3295,8 @@ pub(crate) async fn save_session_snapshot(
             ))?;
             insert_entry_jsons(
                 &conn,
-                reconciled.entries.iter().map(entry_io::encode_entry),
-                0,
+                appended.iter().map(entry_io::encode_entry),
+                existing.len(),
             )?;
             write_session_meta(&conn, &reconciled.entries)?;
             #[cfg(feature = "internal-persistence-fault-injection")]
@@ -3236,8 +3334,7 @@ pub(crate) async fn save_session_snapshot(
 /// are inserted. The header row is left unchanged, while the `message_count`
 /// and `name` meta rows are upserted to reflect the current totals.
 ///
-/// This avoids the DELETE+reinsert cost of [`save_session`] for the common
-/// case where a few entries are appended between saves.
+/// A full save also reconciles the header and upgrades legacy entry rows.
 #[allow(
     clippy::unused_async,
     reason = "session storage keeps an async backend contract"

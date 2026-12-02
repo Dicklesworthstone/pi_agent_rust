@@ -4817,7 +4817,9 @@ After approving access in the browser, press Enter in Pi to complete login."
     fn registered_extension_command<'a>(&self, input: &'a str) -> Option<(String, &'a str)> {
         let manager = self.extensions.as_ref()?;
         let (token, args) = parse_extension_command(input)?;
-        manager.resolve_command_name(&token).map(|name| (name, args))
+        manager
+            .resolve_command_name(&token)
+            .map(|name| (name, args))
     }
 
     /// Submit a message to the agent.
@@ -9037,9 +9039,9 @@ mod stream_delta_batcher_tests {
         app.queue_input(QueuedMessageKind::Steering);
         assert_eq!(app.input.value(), input);
         assert!(
-            app.status_message
-                .as_deref()
-                .is_some_and(|status| status.contains("/HeLp") && status.contains("cannot be queued"))
+            app.status_message.as_deref().is_some_and(
+                |status| status.contains("/HeLp") && status.contains("cannot be queued")
+            )
         );
         let _ = app.submit_message(&input);
 

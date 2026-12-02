@@ -212,10 +212,40 @@ impl<'a> EntryEncoder<'a> {
     pub(super) fn encode(&mut self, json: &str) -> Result<String> {
         validate_sqlite_json_for_write("session entry", json)?;
         let mut value: Value = parse_sqlite_json("session entry", json)?;
-        let Some(blocks) = message_blocks(&mut value) else {
-            return Ok(json.to_string());
+        if self.externalize(&mut value, false)? {
+            Self::stored_json(&value)
+        } else {
+            Ok(json.to_string())
+        }
+    }
+
+    /// The checkpoint has already decoded and validated this row under its
+    /// write transaction. Migrate the stored object so fields unknown to the
+    /// current native message type survive a legacy ID or media upgrade.
+    pub(super) fn migrate_existing(&mut self, json: &str, id: &str) -> Result<Option<String>> {
+        let mut value: Value = parse_sqlite_json("session entry", json)?;
+        let needs_id = value.get("id").is_none_or(Value::is_null);
+        if needs_id {
+            value["id"] = Value::String(id.to_owned());
+        }
+        if self.externalize(&mut value, true)? || needs_id {
+            return Self::stored_json(&value).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn stored_json(value: &Value) -> Result<String> {
+        let stored = serde_json::to_string(value)?;
+        validate_sqlite_json_for_write("stored session entry", &stored)?;
+        Ok(stored)
+    }
+
+    fn externalize(&mut self, value: &mut Value, allow_stored_refs: bool) -> Result<bool> {
+        let Some(blocks) = message_blocks(value) else {
+            return Ok(false);
         };
         let mut count = 0usize;
+        let mut changed = false;
         for block in blocks {
             if !is_attachment(block) {
                 continue;
@@ -223,26 +253,27 @@ impl<'a> EntryEncoder<'a> {
             let Some(data) = block.get_mut("data") else {
                 continue;
             };
-            let encoded = data
-                .as_str()
-                .ok_or_else(|| blob_error("in-memory attachment data must be a string"))?;
-            let Some((reference, bytes)) = prepare(encoded)? else {
-                continue;
+            let pending = if let Some(encoded) = data.as_str() {
+                let Some(blob) = prepare(encoded)? else {
+                    continue;
+                };
+                Some(blob)
+            } else if allow_stored_refs && data.is_object() {
+                None
+            } else {
+                return Err(blob_error("in-memory attachment data must be a string"));
             };
             count += 1;
             if count > MAX_REFERENCES {
                 return Err(blob_error("too many attachment references in one entry"));
             }
-            self.store(&reference, bytes)?;
-            *data = serde_json::to_value(reference)?;
+            if let Some((reference, bytes)) = pending {
+                self.store(&reference, bytes)?;
+                *data = serde_json::to_value(reference)?;
+                changed = true;
+            }
         }
-        if count == 0 {
-            Ok(json.to_string())
-        } else {
-            let encoded = serde_json::to_string(&value)?;
-            validate_sqlite_json_for_write("stored session entry", &encoded)?;
-            Ok(encoded)
-        }
+        Ok(changed)
     }
 
     fn store(&mut self, reference: &BlobRef, bytes: Vec<u8>) -> Result<()> {
@@ -1098,6 +1129,8 @@ mod tests {
             ..SessionHeader::default()
         };
         let original = fixture("legacy-entry", 7);
+        let mut historical = serde_json::to_value(&original).expect("legacy message");
+        historical["message"]["content"][0]["caption"] = Value::String("archived scan".into());
         run_on_sqlite_thread(|| {
             let conn = map_sqlite_result(SqliteConnection::open_read_write(&path))?;
             map_sqlite_result(conn.execute_raw(INIT_SQL))?;
@@ -1110,7 +1143,7 @@ mod tests {
             ))?;
             map_sqlite_result(conn.execute_sync(
                 "INSERT INTO pi_session_entries (seq,json) VALUES (1,?1)",
-                &[SqliteValue::from(encoded(&original))],
+                &[SqliteValue::from(serde_json::to_string(&historical)?)],
             ))?;
             map_sqlite_result(conn.close())?;
             Ok(())
@@ -1131,6 +1164,19 @@ mod tests {
             Ok::<_, Error>(())
         })
         .expect("migration and portable copy");
+        run_on_sqlite_thread(|| {
+            let conn = map_sqlite_result(SqliteConnection::open_read_only(&path))?;
+            let rows = map_sqlite_result(
+                conn.query_sync("SELECT json FROM pi_session_entries WHERE seq = 1", &[]),
+            )?;
+            let json = super::super::row_get_string(&rows[0], 0, "json")?;
+            let stored: Value = serde_json::from_str(&json)?;
+            let image = &stored["message"]["content"][0];
+            assert_eq!(image["caption"], "archived scan");
+            assert!(image["data"]["$piBlob"].is_string());
+            map_sqlite_result(conn.close())
+        })
+        .expect("retain the original attachment's extra fields during migration");
         for database in [path, copy] {
             run_on_sqlite_thread(|| {
                 let conn = map_sqlite_result(SqliteConnection::open_read_only(&database))?;
