@@ -212,9 +212,10 @@ pub async fn pick_session(override_dir: Option<&Path>) -> Option<Session> {
         return None;
     }
 
+    let workspace = DiscoveryWorkspace::new(&cwd);
     if sessions.len() == 1 {
         // Only one session, just open it
-        return Session::open_picker_choice(&sessions[0], &alternates, &base_dir).await;
+        return Session::open_picker_choice(&sessions[0], &alternates, &base_dir, &workspace).await;
     }
 
     let config = Config::load().unwrap_or_default();
@@ -236,7 +237,7 @@ pub async fn pick_session(override_dir: Option<&Path>) -> Option<Session> {
             }
 
             let selected = picker.sessions.get(picker.chosen?)?;
-            Session::open_picker_choice(selected, &alternates, &base_dir).await
+            Session::open_picker_choice(selected, &alternates, &base_dir, &workspace).await
         }
         Err(_) => None,
     }

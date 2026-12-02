@@ -4498,7 +4498,7 @@ impl Session {
                 Ok(selection) if selection > 0 && selection <= entries.len() => {
                     let selected = &entries[selection - 1];
                     if let Some(session) =
-                        Self::open_picker_choice(selected, &alternates, &base_dir).await
+                        Self::open_picker_choice(selected, &alternates, &base_dir, &workspace).await
                     {
                         return Ok(session);
                     }
@@ -4528,19 +4528,25 @@ impl Session {
         selected: &crate::session_index::SessionMeta,
         alternates: &HashMap<String, Vec<String>>,
         base_dir: &Path,
+        workspace: &DiscoveryWorkspace,
     ) -> Option<Self> {
         let index = SessionIndex::for_sessions_root(base_dir);
+        let mut recovered = None;
         let paths = std::iter::once(&selected.path)
             .chain(alternates.get(&selected.id).into_iter().flatten());
         for path in paths {
-            match Self::open(path).await {
-                Ok(mut session) if selected.id.is_empty() || session.header.id == selected.id => {
+            match Self::open_discovered_session(path, &selected.id, workspace, &index).await {
+                Ok(Some(mut session)) => {
                     session.session_dir = Some(base_dir.to_path_buf());
-                    return Some(session);
+                    if !session.source_integrity_failed {
+                        return Some(session);
+                    }
+                    // Preserve access to the recovery view if no intact copy exists.
+                    if recovered.is_none() {
+                        recovered = Some(session);
+                    }
                 }
-                Ok(_) => {
-                    tracing::warn!(%path, "Selected session file was replaced after discovery");
-                }
+                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(%path, %error, "Failed to open selected session while resuming");
                     prune_session_index_path(
@@ -4551,7 +4557,49 @@ impl Session {
                 }
             }
         }
-        None
+        recovered
+    }
+
+    /// A restored backup may preserve both fields of the discovery cache key
+    /// (size and mtime) while replacing the session or its workspace binding.
+    async fn open_discovered_session(
+        path: &str,
+        expected_id: &str,
+        workspace: &DiscoveryWorkspace,
+        index: &SessionIndex,
+    ) -> Result<Option<Self>> {
+        let session = Self::open(path).await?;
+        let matches = if !expected_id.is_empty() && session.header.id != expected_id {
+            false
+        } else if session.v2_partial_hydration {
+            // A binding anywhere in the history applies, including off-branch
+            // rows omitted from the loaded V2 tail. Skip media hydration.
+            let saved =
+                crate::session_workdir::inspect_saved_session_workdir(Path::new(path)).await?;
+            saved.session_id == session.header.id
+                && saved.workdir.original_cwd == Path::new(&session.header.cwd)
+                && saved
+                    .workdir
+                    .bound_cwd
+                    .to_str()
+                    .is_some_and(|cwd| workspace.matches(cwd))
+        } else {
+            let bound = crate::session_workdir::binding_path_from_entries(
+                &session.header,
+                &session.entries,
+            )?;
+            bound.to_str().is_some_and(|cwd| workspace.matches(cwd))
+        };
+        if matches {
+            return Ok(Some(session));
+        }
+
+        tracing::warn!(%path, "Session identity or workspace changed after discovery");
+        // Refresh the discovered path (which can be a symlink), so the new
+        // occupant is discoverable under its own ID and workspace.
+        let updated = load_session_meta(Path::new(path))?;
+        refresh_session_index_entries(index, &[updated], "Refreshing replaced session row");
+        Ok(None)
     }
 
     /// Create an in-memory (ephemeral) session.
@@ -5492,8 +5540,8 @@ impl Session {
         candidates.sort_unstable_by(crate::session_index::SessionMeta::resume_order);
 
         for entry in candidates {
-            match Self::open(&entry.path).await {
-                Ok(session) if session.source_integrity_failed => {
+            match Self::open_discovered_session(&entry.path, &entry.id, &workspace, &index).await {
+                Ok(Some(session)) if session.source_integrity_failed => {
                     // Explicit open still permits inspection of recovered rows. Automatic
                     // continuation must choose a session whose next turn can be persisted.
                     tracing::warn!(
@@ -5501,10 +5549,11 @@ impl Session {
                         "Skipping recovered read-only session while continuing"
                     );
                 }
-                Ok(mut session) => {
+                Ok(Some(mut session)) => {
                     session.session_dir = Some(base_dir.clone());
                     return Ok(Some((session, PathBuf::from(entry.path))));
                 }
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
                         path = %entry.path,
@@ -16463,11 +16512,97 @@ mod tests {
             &selected,
             &alternates,
             root.path(),
+            &DiscoveryWorkspace::new(Path::new(&selected.cwd)),
         ))
         .expect("open the surviving copy with the selected ID");
         assert_eq!(opened.header.id, selected.id);
         assert_eq!(opened.path.as_deref(), Some(remaining.as_path()));
         assert_eq!(opened.session_dir.as_deref(), Some(root.path()));
+    }
+
+    #[test]
+    fn picker_prefers_an_intact_copy_but_preserves_the_only_recovery_view() {
+        let root = tempfile::tempdir().unwrap();
+        let damaged = root.path().join("damaged.jsonl");
+        let intact = root.path().join("intact.jsonl");
+        let mut session = Session::create_with_dir(Some(root.path().to_path_buf()));
+        session.path = Some(damaged.clone());
+        session.append_message(make_test_message("surviving user turn"));
+        run_async(session.save()).unwrap();
+        std::fs::copy(&damaged, &intact).unwrap();
+
+        let selected = crate::session_index::build_meta_from_file(&damaged).unwrap();
+        let workspace = DiscoveryWorkspace::new(Path::new(&selected.cwd));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&damaged)
+            .unwrap();
+        writeln!(file, "{{invalid row").unwrap();
+        drop(file);
+        let original = std::fs::read(&damaged).unwrap();
+        let alternates = HashMap::from([(selected.id.clone(), vec![intact.display().to_string()])]);
+        let mut usable = run_async(Session::open_picker_choice(
+            &selected,
+            &alternates,
+            root.path(),
+            &workspace,
+        ))
+        .expect("open the intact duplicate");
+        assert_eq!(usable.path.as_deref(), Some(intact.as_path()));
+        usable.append_message(make_test_message("continue the selected session"));
+        run_async(usable.save()).expect("the chosen copy can persist another turn");
+        let recovered = run_async(Session::open_picker_choice(
+            &selected,
+            &HashMap::new(),
+            root.path(),
+            &workspace,
+        ))
+        .expect("the only recovery view remains inspectable");
+        assert!(recovered.source_integrity_failed);
+        assert_eq!(std::fs::read(&damaged).unwrap(), original);
+    }
+
+    #[test]
+    fn continue_skips_a_replaced_workspace_even_when_the_cached_file_stamp_matches() {
+        let _lock = current_dir_lock();
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("work-a");
+        let foreign = root.path().join("work-b");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        let _guard = CurrentDirGuard::new(&local);
+        let cwd = std::env::current_dir().unwrap();
+        let sessions = root.path().join("sessions");
+        let folder = sessions.join(encode_cwd(&cwd));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("restored.jsonl");
+        let mut header = SessionHeader::new();
+        header.cwd = cwd.display().to_string();
+        let write_header = |header: &SessionHeader| {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "{}", serde_json::to_string(header).unwrap()).unwrap();
+        };
+        write_header(&header);
+        let index = SessionIndex::for_sessions_root(&sessions);
+        index.reindex_all().unwrap();
+        let before = session_file_stats(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // This backup has the same logical ID, length and modification time.
+        // Its reopened workspace is the only distinction from the cached row.
+        header.cwd = cwd.with_file_name("work-b").display().to_string();
+        write_header(&header);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(session_file_stats(&path).unwrap(), before);
+        let recent = run_async(Session::recent_session_path_in_dir(Some(&sessions))).unwrap();
+        assert!(recent.is_none());
+        let repaired = index.list_sessions_for_workspace(&foreign).unwrap();
+        assert!(repaired.iter().any(|entry| entry.id == header.id));
     }
 
     /// `--continue` on a surface that builds from a PATH must land on exactly
