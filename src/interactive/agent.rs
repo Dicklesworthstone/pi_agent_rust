@@ -4211,6 +4211,12 @@ After approving access in the browser, press Enter in Pi to complete login."
                 Some("MCP authentication is still running; Escape cancels it".to_string());
             return;
         }
+        if let Some((command, _)) = self.registered_extension_command(trimmed) {
+            self.status_message = Some(format!(
+                "Extension command '/{command}' cannot be queued while busy"
+            ));
+            return;
+        }
         if self.handoff_request_id.is_some()
             || matches!(
                 SlashCommand::parse(trimmed),
@@ -4221,16 +4227,6 @@ After approving access in the browser, press Enter in Pi to complete login."
                 "Handoff must finish before submitting another request; Escape cancels it"
                     .to_string(),
             );
-            return;
-        }
-
-        if let Some((command, _args)) = parse_extension_command(trimmed)
-            && let Some(manager) = &self.extensions
-            && manager.has_command(&command)
-        {
-            self.status_message = Some(format!(
-                "Extension command '/{command}' cannot be queued while busy"
-            ));
             return;
         }
 
@@ -4818,6 +4814,12 @@ After approving access in the browser, press Enter in Pi to complete login."
         None
     }
 
+    fn registered_extension_command<'a>(&self, input: &'a str) -> Option<(String, &'a str)> {
+        let manager = self.extensions.as_ref()?;
+        let (token, args) = parse_extension_command(input)?;
+        manager.resolve_command_name(&token).map(|name| (name, args))
+    }
+
     /// Submit a message to the agent.
     #[allow(clippy::too_many_lines)]
     pub(super) fn submit_message(&mut self, message: &str) -> Option<Cmd> {
@@ -4940,6 +4942,17 @@ After approving access in the browser, press Enter in Pi to complete login."
             return self.submit_bash_command(message, command, exclude_from_context);
         }
 
+        // Settling session controls and active goals reserve native /exit.
+        // Otherwise the currently registered command owns its token, including
+        // names shared with a built-in or a prompt template.
+        if self.model_selection.is_none()
+            && self.plan_request.is_none()
+            && self.goal_invocation.is_none()
+            && let Some((command, args)) = self.registered_extension_command(message)
+        {
+            return self.dispatch_extension_command(&command, args);
+        }
+
         if SlashCommand::parse(message).is_none() && !self.ensure_pending_credentials_ready() {
             return None;
         }
@@ -4950,13 +4963,6 @@ After approving access in the browser, press Enter in Pi to complete login."
         // Check for slash commands
         if let Some((cmd, args)) = SlashCommand::parse(message) {
             return self.handle_slash_command(cmd, args);
-        }
-
-        if let Some((command, args)) = parse_extension_command(message)
-            && let Some(manager) = &self.extensions
-            && manager.has_command(&command)
-        {
-            return self.dispatch_extension_command(&command, args);
         }
 
         // Bare prompt-template invocation (#172): autocomplete advertises
@@ -7265,50 +7271,6 @@ mod stream_delta_batcher_tests {
         );
     }
 
-    fn build_test_extension_manager_with_command_output(
-        output: &Value,
-    ) -> crate::extensions::ExtensionManager {
-        let manager = crate::extensions::ExtensionManager::new();
-        let temp = tempfile::tempdir().expect("tempdir");
-        let entry = temp.path().join("test-extension.native.json");
-        let descriptor = json!({
-            "id": "test-extension",
-            "name": "test-extension",
-            "version": "1.0.0",
-            "apiVersion": crate::extensions::PROTOCOL_VERSION,
-            "slashCommands": [
-                {
-                    "name": "deploy",
-                    "description": "Deploy"
-                }
-            ],
-            "commandOutputs": {
-                "deploy": output
-            }
-        });
-        std::fs::write(
-            &entry,
-            serde_json::to_vec(&descriptor).expect("serialize native extension descriptor"),
-        )
-        .expect("write native extension descriptor");
-
-        runtime().block_on(async {
-            let native_runtime = crate::extensions::NativeRustExtensionRuntimeHandle::start()
-                .await
-                .expect("start native runtime");
-            manager.set_native_runtime(native_runtime);
-            manager
-                .load_native_extensions(vec![
-                    crate::extensions::NativeRustExtensionLoadSpec::from_entry_path(&entry)
-                        .expect("build native extension load spec"),
-                ])
-                .await
-                .expect("load native extension");
-        });
-
-        manager
-    }
-
     fn build_test_extension_manager_with_before_agent_start_output(
         output: &Value,
     ) -> crate::extensions::ExtensionManager {
@@ -9046,14 +9008,40 @@ mod stream_delta_batcher_tests {
     }
 
     #[test]
-    fn submit_message_preserves_raw_extension_command_args() {
+    fn registered_classic_command_owns_its_token_and_arguments() {
         let raw_args = r#"--message "hello world"   --force"#;
         let (mut app, mut event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
-        app.extensions = Some(build_test_extension_manager_with_command_output(&json!(
-            raw_args
-        )));
-
-        let _ = app.submit_message(r#"/deploy   --message "hello world"   --force"#);
+        let directory = tempfile::tempdir().expect("extension directory");
+        let entry = directory.path().join("classic-command.mjs");
+        std::fs::write(
+            &entry,
+            r"export default function(pi) {
+                pi.registerCommand('HeLp', { handler: args => args });
+            }",
+        )
+        .expect("write command fixture");
+        app.extensions = Some(runtime().block_on(async {
+            let mut agent = app.agent.try_lock().expect("idle agent");
+            agent
+                .handle
+                .session_mut()
+                .enable_extensions(&[], directory.path(), None, &[entry])
+                .await
+                .expect("load command");
+            agent.handle.extension_manager().expect("manager").clone()
+        }));
+        assert!(app.registered_extension_command("/helper").is_none());
+        assert!(app.registered_extension_command("help").is_none());
+        let input = format!("/help   {raw_args}");
+        app.input.set_value(&input);
+        app.queue_input(QueuedMessageKind::Steering);
+        assert_eq!(app.input.value(), input);
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|status| status.contains("/HeLp") && status.contains("cannot be queued"))
+        );
+        let _ = app.submit_message(&input);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut completion = None;

@@ -542,17 +542,8 @@ impl SlashCommand {
 
 pub(super) fn parse_extension_command(input: &str) -> Option<(String, &str)> {
     let input = input.trim();
-    if !input.starts_with('/') {
-        return None;
-    }
-
-    // Built-in slash commands are handled elsewhere.
-    if SlashCommand::parse(input).is_some() {
-        return None;
-    }
-
+    let input = input.strip_prefix('/')?;
     let (cmd, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-    let cmd = cmd.trim_start_matches('/').trim();
     if cmd.is_empty() {
         return None;
     }
@@ -10203,12 +10194,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_ext_cmd_builtin_filtered() {
-        assert!(parse_extension_command("/help").is_none());
-        assert!(parse_extension_command("/clear").is_none());
-        assert!(parse_extension_command("/model").is_none());
-        assert!(parse_extension_command("/exit").is_none());
-        assert!(parse_extension_command("/compact").is_none());
+    fn extension_command_tokens_can_overlap_native_commands() {
+        assert_eq!(
+            parse_extension_command("/compact my notes"),
+            Some(("compact".to_string(), "my notes"))
+        );
         assert!(matches!(
             super::SlashCommand::parse("/undo 3 force"),
             Some((super::SlashCommand::Undo, "3 force"))
@@ -10221,7 +10211,6 @@ mod tests {
             super::SlashCommand::parse("/tan update the changelog"),
             Some((super::SlashCommand::Tan, "update the changelog"))
         ));
-        assert!(parse_extension_command("/tan inspect this").is_none());
     }
 
     #[test]

@@ -797,8 +797,8 @@ fn resolve_extension_command(
     let manager = manager?;
     let (command_name, args) = parse_extension_command_line(message)?;
     manager
-        .has_command(&command_name)
-        .then_some((command_name, args))
+        .resolve_command_name(&command_name)
+        .map(|name| (name, args))
 }
 
 /// Transport-only output policy. Native messages and extension callbacks keep
@@ -25108,6 +25108,25 @@ export default function init(pi) {
     #[test]
     fn parse_extension_command_line_rejects_blank_command_name() {
         assert_eq!(parse_extension_command_line("/   "), None);
+    }
+
+    #[test]
+    fn rpc_extension_commands_preserve_exact_registration_and_argument_text() {
+        let manager = ExtensionManager::new();
+        manager.register(
+            serde_json::from_value(json!({
+                "name": "commands", "version": "1", "api_version": "1",
+                "slash_commands": [{"name": "Run"}, {"name": "RUN"}]
+            }))
+            .expect("fixture registration"),
+        );
+        for (input, registered) in [("/RUN  a  b ", "RUN"), ("/run  a  b ", "Run")] {
+            assert_eq!(
+                resolve_extension_command(input, Some(&manager)),
+                Some((registered.to_string(), "a  b ".to_string()))
+            );
+        }
+        assert!(resolve_extension_command("/runner", Some(&manager)).is_none());
     }
 
     #[test]

@@ -3956,6 +3956,25 @@ impl ExtensionManager {
         self.read_snapshot().command_names.contains(&needle)
     }
 
+    /// Resolve the command as registered. The JavaScript handler map uses
+    /// case-sensitive keys, even though interactive lookup accepts folded names.
+    pub(crate) fn resolve_command_name(&self, name: &str) -> Option<String> {
+        let name = js_command_route_name(name);
+        let snapshot = self.read_snapshot();
+        if name.is_empty() || !snapshot.command_names.contains(&name.to_ascii_lowercase()) {
+            return None;
+        }
+        let mut names = snapshot
+            .all_commands
+            .iter()
+            .filter_map(|command| command.get("name")?.as_str().map(js_command_route_name));
+        names
+            .clone()
+            .find(|registered| *registered == name)
+            .or_else(|| names.find(|registered| registered.eq_ignore_ascii_case(name)))
+            .map(str::to_owned)
+    }
+
     pub fn has_callable_command(&self, name: &str) -> bool {
         self.has_command(name) && (self.runtime().is_some() || self.has_wasm_command(name))
     }
