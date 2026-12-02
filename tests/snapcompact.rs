@@ -185,10 +185,10 @@ fn rendering_is_deterministic_byte_for_byte() {
 // Golden hash pins the exact renderer output (font table + palette +
 // geometry + flate2 output). Any intentional visual change requires updating
 // this constant in the same commit, with a reviewer-visible diff of the
-// rendered output. Last change: e40fe1b76 pads short frames to 64px, so this
-// one-line frame grew from 960x32 to 960x64; the extra 32 rows are
-// background and the raster above them is unchanged.
-const GOLDEN_SHA256: &str = "3713201a8b60e8471c8d644a56ecf969ad856a1239bc7acc17e614a2b9d6b6b7";
+// rendered output. Last change: 0e3c34114 enabled `flate2`'s `zlib-rs`
+// backend in Cargo.toml (`src/compaction_snap.rs` and the 960x64 raster are
+// unchanged; only the deflate bitstream differs from `miniz_oxide`).
+const GOLDEN_SHA256: &str = "93b87c0e8637c675f1b298f2a844101cd1a187275f4b96911899b012c5b0fa09";
 
 #[test]
 fn golden_hash_matches_committed_renderer_output() {

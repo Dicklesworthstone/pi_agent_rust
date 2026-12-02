@@ -229,7 +229,7 @@ pub fn builtin_one_liner(name: &str) -> Option<&'static str> {
             "Drive a real native/Python/Go debugger: launch/attach, retained breakpoints, thread-aware…"
         }
         "jobs" => {
-            "Manage this session's background bash jobs, async subagent tasks and retained eval model …"
+            "Manage this session's background bash jobs, async subagent tasks, whole eval cells and re…"
         }
         "hub" => "Supervise long-running processes and manage background jobs",
         "subagent" => "Delegate an isolated task to a named Pi child agent",

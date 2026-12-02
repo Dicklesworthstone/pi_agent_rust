@@ -730,6 +730,8 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/acp/client_terminals/tests.rs` | Test suite for `src/acp/client_terminals.rs` | Test module. |
 | `src/acp/elicitation.rs` | Native clarification questions over ACP negotiated form elicitation | Unit (in-module tests); `src/acp/recovery_tests.rs`. |
 | `src/acp/planning.rs` | ACP v1 editor plan selection and exact-proposal review | Unit; `src/acp/recovery_tests.rs`. |
+| `src/agent/background_tools.rs` | Revocable owned background tool hosts for `eval` cells | `src/agent/background_tools/tests.rs` (11 tests). |
+| `src/agent/background_tools/tests.rs` | Test suite for `src/agent/background_tools.rs` | Test module (11 tests). |
 | `src/agent/sampling.rs` | Agent sampling bridge for MCP/extension completion requests | Unit; exercised through `src/agent.rs` and MCP sampling suites. |
 | `src/agent_hub/ipc/cost.rs` | Child-to-parent cost accounting over authenticated hub IPC | Unit; exercised through `tests/agent_hub.rs`. |
 | `src/agent_hub/session_tests.rs` | Test suite for live session, invocation, and native tool hub isolation | Test module. |
@@ -738,15 +740,19 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/archive_read/tar/tests.rs` | Test suite for `src/archive_read/tar.rs` | Test module. |
 | `src/cost.rs` | Session and turn cost accounting | Unit; exercised through provider and agent cost suites. |
 | `src/cost/durability.rs` | Durable cost journal and crash-safe settlement | Unit; exercised through `src/provider.rs` journal tests. |
+| `src/eval/background.rs` | Owned native background job execution for Python and JS `eval` cells | `src/eval/background/tests.rs` (11 tests). |
+| `src/eval/background/tests.rs` | Test suite for `src/eval/background.rs` | Test module (11 tests). |
 | `src/eval/js_kernel/modules/commonjs.rs` | Scoped CommonJS loader for `eval` JS kernel | `src/eval/js_kernel/modules/commonjs/tests.rs`. |
 | `src/eval/js_kernel/modules/commonjs/tests.rs` | Test suite for `src/eval/js_kernel/modules/commonjs.rs` | Test module. |
 | `src/eval/judgment/fallback.rs` | Structured judgment fallback policies | Unit; exercised through `src/eval/judgment` tests. |
+| `src/extensions_js/compression.rs` | Native incremental gzip/deflate codecs for `node:zlib` and Web compression streams | Unit (4 in-module tests); `src/extensions_js.rs` compression stream tests. |
 | `src/extensions_js/executable.rs` | Bounded executable discovery for QuickJS extensions | `tests/extensions_executable_discovery.rs`. |
 | `src/extensions_js/intl.rs` | Deterministic `Intl` runtime shims for QuickJS | Unit; exercised through QuickJS runtime tests. |
 | `src/extensions_js/process_session.rs` | Persistent supervised child-process sessions for QuickJS | Unit; `tests/extensions_process_shim.rs`, `tests/node_child_process_shim.rs`. |
 | `src/extensions_js/sqlite.rs` | Native FrankenSQLite backing for `node:sqlite` and `better-sqlite3` | Unit; `tests/extensions_sqlite.rs`, `tests/extensions_better_sqlite3.rs`. |
 | `src/extensions_js/worktree_metadata.rs` | Worktree and git metadata alignment for extension persistence | Unit; `tests/e2e_ts_extension_loading.rs`. |
 | `src/extensions_js_storage.rs` | Per-extension persistent storage root provisioning and confinement | Unit; `tests/e2e_ts_extension_loading.rs`, `tests/extensions_fs_shim.rs`. |
+| `src/interactive/program_status.rs` | Fixed-vocabulary OSC 7501 interactive terminal status reporter | Unit (1 in-module test); `src/interactive/tests.rs`, `src/interactive_ftui.rs` tests. |
 | `src/interactive_ftui/browser.rs` | FrankenTUI browser companion lifecycle integration | Unit; exercised through `src/interactive_ftui.rs` tests. |
 | `src/interactive_ftui/goal_control.rs` | FrankenTUI goal-mode budget and control surface | `src/interactive_ftui/goal_control/tests.rs`. |
 | `src/interactive_ftui/goal_control/tests.rs` | Test suite for `src/interactive_ftui/goal_control.rs` | Test module. |
@@ -773,6 +779,8 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/notebook.rs` | Jupyter `.ipynb` parsing, rendering, and cell editing | `src/notebook/tests.rs`, `src/tools/notebook_tests.rs`. |
 | `src/notebook/tests.rs` | Test suite for `src/notebook.rs` | Test module. |
 | `src/providers/azure/usage.rs` | Azure OpenAI streaming usage extraction | Unit; exercised through `src/providers/azure.rs` tests. |
+| `src/providers/model_fetch/anthropic.rs` | Paginated native Anthropic `/v1/models` catalog discovery | Exercised through `src/providers/model_fetch.rs` and `tests/e2e_cli.rs`. |
+| `src/providers/model_fetch/gemini.rs` | Paginated native Google Gemini `/models` catalog discovery | Unit (2 in-module tests); `src/providers/model_fetch.rs`, `tests/e2e_cli.rs`. |
 | `src/providers/tool_schema.rs` | Provider-specific JSON Schema normalization and strict-mode repair | Unit; exercised through provider schema and streaming suites. |
 | `src/subagents/model_selection.rs` | Role-based child model selection for subagents | Unit; exercised through `src/subagents.rs` tests. |
 | `src/subagents/task_file.rs` | Durable task-file contract for subagent delegation | `src/subagents/task_file/tests.rs`. |
