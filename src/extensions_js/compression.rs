@@ -178,9 +178,11 @@ impl Codec {
                     4 => FlushCompress::Finish,
                     _ => FlushCompress::None,
                 };
-                let status = encoder.compress(input, &mut output, mode).map_err(|error| {
-                    Failure::new("Z_STREAM_ERROR", format!("Compression failed: {error}"))
-                })?;
+                let status = encoder
+                    .compress(input, &mut output, mode)
+                    .map_err(|error| {
+                        Failure::new("Z_STREAM_ERROR", format!("Compression failed: {error}"))
+                    })?;
                 (
                     status,
                     encoder.total_in() - before_in,
@@ -286,7 +288,10 @@ impl<'js> IntoJs<'js> for Handle {
         object.set(
             "step",
             Func::from(
-                move |ctx: Ctx<'_>, input: TypedArray<'_, u8>, flush: u8| -> rquickjs::Result<Step> {
+                move |ctx: Ctx<'_>,
+                      input: TypedArray<'_, u8>,
+                      flush: u8|
+                      -> rquickjs::Result<Step> {
                     let owner = current_extension_id(&ctx);
                     let result = {
                         let mut resource = state.borrow_mut();
@@ -294,7 +299,10 @@ impl<'js> IntoJs<'js> for Handle {
                             let result = input
                                 .as_bytes()
                                 .ok_or_else(|| {
-                                    Failure::new("ERR_INVALID_ARG_TYPE", "Detached compression input")
+                                    Failure::new(
+                                        "ERR_INVALID_ARG_TYPE",
+                                        "Detached compression input",
+                                    )
                                 })
                                 .and_then(|input| {
                                     resource
