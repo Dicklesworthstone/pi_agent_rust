@@ -33970,10 +33970,13 @@ mod tests {
         // Shared write admission normalizes encoded bytes before scalar or
         // vector dispatch and preserves rejected-final-chunk callback ownership.
         // Embedded regressions cover binary file pipelines and invalid input.
+        // Direct Web ReadableStream/WritableStream/TransformStream pipeline
+        // stages, object-mode value preservation, null refusal, and owned
+        // cancellation teardown add 3_119 reviewed bytes (53d08a36e).
         (
             "node:stream",
-            70_870,
-            "d3f15912cd7737a560baa242c5b84b9d08cba86b14ccbb501fd47e3d09b14ef5",
+            73_989,
+            "b32d08e6442ac6c7b2cb005f3d659121d77e876a78fc960ee434865b973a9a86",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (

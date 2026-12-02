@@ -21,8 +21,8 @@ use crate::auth::AuthStorage;
 #[cfg(test)]
 use crate::compaction::prepare_compaction;
 use crate::compaction::{
-    CompactionPreparation, ManualCompactionMode, ResolvedCompactionSettings, compact,
-    compact_auto, compaction_details_to_value,
+    CompactionPreparation, ManualCompactionMode, ResolvedCompactionSettings, compact, compact_auto,
+    compaction_details_to_value,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -20536,8 +20536,7 @@ mod tests {
                     keep_recent_tokens: Some(12_000),
                     ..Default::default()
                 });
-                let mut request =
-                    json!({"id":"policy","type":"compact","keepRecentTokens":3600});
+                let mut request = json!({"id":"policy","type":"compact","keepRecentTokens":3600});
                 if let Some(mode) = mode {
                     request["mode"] = json!(mode);
                 }
@@ -20565,8 +20564,7 @@ mod tests {
                 assert_eq!(frames[1]["result"], frames[2]["data"]);
                 assert_eq!(requests.lock().unwrap().len(), provider_calls, "{mode:?}");
                 assert_eq!(
-                    frames[2]["data"]["firstKeptEntryId"],
-                    user_ids[first_retained_turn],
+                    frames[2]["data"]["firstKeptEntryId"], user_ids[first_retained_turn],
                     "{mode:?}",
                 );
                 if mode == Some("shake") {
@@ -20628,8 +20626,7 @@ mod tests {
             ];
             let (in_tx, in_rx) = mpsc::channel(16);
             for (index, mode) in invalid.iter().enumerate() {
-                let request =
-                    json!({"id":format!("bad-{index}"),"type":"compact","mode":mode});
+                let request = json!({"id":format!("bad-{index}"),"type":"compact","mode":mode});
                 assert!(!command_payload_can_advance_rpc_session(
                     "compact", &request, None,
                 ));
@@ -20647,7 +20644,9 @@ mod tests {
                 .unwrap();
             drop(in_tx);
             let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
-            Box::pin(run(session, options, in_rx, out_tx)).await.unwrap();
+            Box::pin(run(session, options, in_rx, out_tx))
+                .await
+                .unwrap();
             let frames = out_rx
                 .try_iter()
                 .map(|line| parse_response(&line))
@@ -21161,8 +21160,7 @@ mod tests {
                     "session actions",
                 ]
                 .map(|boundary| (mode, boundary))
-            })
-            {
+            }) {
                 let directory = tempfile::tempdir().expect("session directory");
                 let mut stored = seed_auto_compaction_session(Session::create_with_dir(Some(
                     directory.path().join("sessions"),

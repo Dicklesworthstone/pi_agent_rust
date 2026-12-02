@@ -5879,9 +5879,11 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
         ] {
             let mut events = Vec::new();
             let result = if mode == ManualCompactionMode::Summary {
-                run_async(client.compact_with_events(Some("retain decisions"), |event| {
-                    events.push(event);
-                }))
+                run_async(
+                    client.compact_with_events(Some("retain decisions"), |event| {
+                        events.push(event);
+                    }),
+                )
             } else {
                 run_async(client.compact_in_mode_with_events(
                     mode,
@@ -5904,7 +5906,11 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
         let result = run_async(client.compact_in_mode(ManualCompactionMode::Shake, None))
             .expect("nonstreaming policy method");
         assert_eq!(result.details["request"]["mode"], "shake");
-        assert!(result.details["request"].get("customInstructions").is_none());
+        assert!(
+            result.details["request"]
+                .get("customInstructions")
+                .is_none()
+        );
         let probe = run_async(client.request("probe", Map::new()))
             .expect("terminal responses leave the connection reusable");
         assert_eq!(probe["id"], "rpc-5");
