@@ -894,21 +894,42 @@ pub(crate) struct ModelCatalogProviderConfig {
     pub(crate) auth_header: bool,
 }
 
-pub(crate) fn uses_anthropic_model_catalog(provider: &str, api: &str) -> bool {
-    canonical_provider_id(provider) == Some("anthropic") && api == "anthropic-messages"
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NativeModelCatalog {
+    Anthropic,
+    Gemini,
+}
+
+impl NativeModelCatalog {
+    pub(crate) fn for_route(provider: &str, api: &str) -> Option<Self> {
+        match (canonical_provider_id(provider)?, api) {
+            ("anthropic", "anthropic-messages") => Some(Self::Anthropic),
+            ("google", "google-generative-ai") => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn key_header(self) -> &'static str {
+        match self {
+            Self::Anthropic => "x-api-key",
+            Self::Gemini => "x-goog-api-key",
+        }
+    }
 }
 
 impl ModelCatalogProviderConfig {
-    pub(crate) fn needs_catalog_credential(&self, native_anthropic: bool) -> bool {
-        (self.auth_header || native_anthropic)
+    pub(crate) fn needs_catalog_credential(&self, native: Option<NativeModelCatalog>) -> bool {
+        (self.auth_header || native.is_some())
             && !has_complete_catalog_header(&self.headers, "authorization")
-            && !(native_anthropic && has_complete_catalog_header(&self.headers, "x-api-key"))
+            && !native.is_some_and(|protocol| {
+                has_complete_catalog_header(&self.headers, protocol.key_header())
+            })
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedModelCatalogProviderConfig {
-    native_anthropic: bool,
+    native: Option<NativeModelCatalog>,
     route: ModelCatalogProviderConfig,
     fallback_api_key: Option<String>,
     deferred_headers: HashMap<String, String>,
@@ -917,7 +938,7 @@ pub(crate) struct PreparedModelCatalogProviderConfig {
 
 impl PreparedModelCatalogProviderConfig {
     pub(crate) fn requires_runtime_api_key(&self) -> bool {
-        self.route.needs_catalog_credential(self.native_anthropic)
+        self.route.needs_catalog_credential(self.native)
     }
 
     pub(crate) fn into_route(
@@ -4626,16 +4647,13 @@ fn has_complete_catalog_header(headers: &HashMap<String, String>, header: &str) 
 fn prepare_model_catalog_headers(
     headers: Option<&HashMap<String, String>>,
     base_dir: Option<&Path>,
-    native_anthropic: bool,
+    native: Option<NativeModelCatalog>,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut deferred = headers.cloned().unwrap_or_default();
     let mut resolved = HashMap::new();
-    let auth_names: &[&str] = if native_anthropic {
-        &["authorization", "x-api-key"]
-    } else {
-        &["authorization"]
-    };
-    for auth_name in auth_names {
+    for auth_name in
+        std::iter::once("authorization").chain(native.map(NativeModelCatalog::key_header))
+    {
         let mut names = deferred
             .keys()
             .filter(|name| name.eq_ignore_ascii_case(auth_name));
@@ -5418,15 +5436,9 @@ fn prepare_model_catalog_provider_config_from_loaded(
     let (_, api, base_url, auth_header) =
         resolved_provider_transport(configured_provider, provider_config);
     let base_dir = models_path.parent();
-    let native_anthropic = uses_anthropic_model_catalog(configured_provider, &api);
+    let native = NativeModelCatalog::for_route(configured_provider, &api);
     let (headers, deferred_headers) = provider_headers_snapshot.map_or_else(
-        || {
-            prepare_model_catalog_headers(
-                provider_config.headers.as_ref(),
-                base_dir,
-                native_anthropic,
-            )
-        },
+        || prepare_model_catalog_headers(provider_config.headers.as_ref(), base_dir, native),
         |snapshot| {
             (
                 snapshot
@@ -5438,7 +5450,7 @@ fn prepare_model_catalog_provider_config_from_loaded(
         },
     );
     Ok(Some(PreparedModelCatalogProviderConfig {
-        native_anthropic,
+        native,
         route: ModelCatalogProviderConfig {
             base_url,
             api,

@@ -35,11 +35,12 @@
 //!
 //! ## Native endpoints
 //!
-//! Anthropic discovery follows the native Models API pagination with the same
+//! Anthropic and Gemini discovery follow their native Models APIs with the same
 //! API-key and OAuth credential conventions as inference. All pages share a
 //! single request deadline and size budget.
 
 mod anthropic;
+mod gemini;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(unix, windows))]
@@ -66,13 +67,13 @@ use crate::models::FETCHED_MODELS_SCHEMA;
 use crate::models::{
     MAX_FETCHED_CATALOG_BYTES, MAX_FETCHED_MODEL_BYTES_PER_PROVIDER, MAX_FETCHED_MODEL_ID_BYTES,
     MAX_FETCHED_MODELS_PER_PROVIDER, MAX_FETCHED_PROVIDER_ID_BYTES, ModelCatalogProviderConfig,
-    ModelRegistry, PersistedFetchedCatalog, PersistedFetchedModel, PersistedFetchedProvider,
-    PreparedModelCatalogProviderConfig, canonicalize_model_id_for_provider, default_models_path,
-    effective_model_catalog_api_key, ensure_model_catalog_persistence_access, fetched_models_path,
-    is_safe_model_catalog_identifier, model_catalog_provider_route_shape,
-    model_catalog_route_fingerprint, model_catalog_route_is_persistable, normalized_registry_key,
-    parse_persisted_fetched_catalog, prepare_model_catalog_provider_config,
-    uses_anthropic_model_catalog, validate_persisted_fetched_catalog,
+    ModelRegistry, NativeModelCatalog, PersistedFetchedCatalog, PersistedFetchedModel,
+    PersistedFetchedProvider, PreparedModelCatalogProviderConfig,
+    canonicalize_model_id_for_provider, default_models_path, effective_model_catalog_api_key,
+    ensure_model_catalog_persistence_access, fetched_models_path, is_safe_model_catalog_identifier,
+    model_catalog_provider_route_shape, model_catalog_route_fingerprint,
+    model_catalog_route_is_persistable, normalized_registry_key, parse_persisted_fetched_catalog,
+    prepare_model_catalog_provider_config, validate_persisted_fetched_catalog,
 };
 use crate::provider::ServiceTier;
 use crate::provider_metadata::{canonical_provider_id, provider_routing_defaults};
@@ -296,7 +297,7 @@ fn cache_key(provider: &str, api_key: &str, route: &ModelCatalogProviderConfig) 
     let mut hasher = Sha256::new();
     let route_fingerprint = model_catalog_route_fingerprint(provider, route);
     let transmitted_api_key =
-        if route.needs_catalog_credential(uses_anthropic_model_catalog(provider, &route.api)) {
+        if route.needs_catalog_credential(NativeModelCatalog::for_route(provider, &route.api)) {
             api_key.trim()
         } else {
             ""
@@ -2174,7 +2175,7 @@ fn catalog_parent(path: &Path) -> &Path {
 /// JSON shape returned by an OpenAI-compatible `/v1/models` endpoint.
 #[derive(Debug, Deserialize)]
 struct OpenAiModelsResponse {
-    #[serde(deserialize_with = "deserialize_openai_model_rows")]
+    #[serde(deserialize_with = "deserialize_catalog_rows")]
     data: Vec<OpenAiModelRow>,
 }
 
@@ -2352,16 +2353,25 @@ where
     Ok(id.to_string())
 }
 
-fn deserialize_openai_model_rows<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<OpenAiModelRow>, D::Error>
+trait CatalogRow {
+    fn model_id(&self) -> &str;
+}
+
+impl CatalogRow for OpenAiModelRow {
+    fn model_id(&self) -> &str {
+        &self.id
+    }
+}
+
+fn deserialize_catalog_rows<'de, D, Row>(deserializer: D) -> std::result::Result<Vec<Row>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    Row: Deserialize<'de> + CatalogRow,
 {
-    struct RowsVisitor;
+    struct RowsVisitor<Row>(std::marker::PhantomData<Row>);
 
-    impl<'de> Visitor<'de> for RowsVisitor {
-        type Value = Vec<OpenAiModelRow>;
+    impl<'de, Row: Deserialize<'de> + CatalogRow> Visitor<'de> for RowsVisitor<Row> {
+        type Value = Vec<Row>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a bounded sequence of provider model rows")
@@ -2377,14 +2387,14 @@ where
                     .min(MAX_FETCHED_MODELS_PER_PROVIDER),
             );
             let mut total_bytes = 0usize;
-            while let Some(model) = rows.next_element::<OpenAiModelRow>()? {
+            while let Some(model) = rows.next_element::<Row>()? {
                 if models.len() >= MAX_FETCHED_MODELS_PER_PROVIDER {
                     return Err(serde::de::Error::custom(format!(
                         "more than {MAX_FETCHED_MODELS_PER_PROVIDER} raw model rows"
                     )));
                 }
                 total_bytes = total_bytes
-                    .checked_add(model.id.len())
+                    .checked_add(model.model_id().len())
                     .ok_or_else(|| serde::de::Error::custom("provider model-ID size overflow"))?;
                 if total_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER {
                     return Err(serde::de::Error::custom(format!(
@@ -2397,7 +2407,7 @@ where
         }
     }
 
-    deserializer.deserialize_seq(RowsVisitor)
+    deserializer.deserialize_seq(RowsVisitor(std::marker::PhantomData))
 }
 
 /// Morse exposes a public catalog at its built-in endpoint and an
@@ -2440,8 +2450,8 @@ async fn fetch_live_models(
     })?;
     let client = Client::new();
     let fetch = async {
-        if uses_anthropic_model_catalog(provider, &route.api) {
-            return anthropic::fetch(&client, provider, api_key, route, &url).await;
+        if let Some(native) = NativeModelCatalog::for_route(provider, &route.api) {
+            return fetch_native_pages(native, &client, provider, api_key, route, &url).await;
         }
         let mut request = client.get(&url).header("Accept", "application/json");
         if let Some(token) = catalog_bearer_token(provider, api_key, route)? {
@@ -2475,6 +2485,90 @@ async fn fetch_live_models(
     }
 }
 
+struct NativeCatalogPage {
+    models: Vec<String>,
+    cursor: Option<String>,
+    raw_count: usize,
+    raw_id_bytes: usize,
+}
+
+impl NativeCatalogPage {
+    fn from_rows<Row: CatalogRow>(
+        rows: Vec<Row>,
+        cursor: Option<String>,
+        eligible_id: impl Fn(Row) -> Option<String>,
+    ) -> Self {
+        Self {
+            raw_count: rows.len(),
+            raw_id_bytes: rows.iter().map(|row| row.model_id().len()).sum(),
+            models: rows.into_iter().filter_map(eligible_id).collect(),
+            cursor,
+        }
+    }
+}
+
+async fn fetch_native_pages(
+    native: NativeModelCatalog,
+    client: &Client,
+    provider: &str,
+    api_key: &str,
+    route: &ModelCatalogProviderConfig,
+    url: &str,
+) -> Result<DiscoveredModels> {
+    let mut base =
+        url::Url::parse(url).map_err(|_| Error::api("invalid native model catalog URL"))?;
+    let (page_size, cursor_key) = match native {
+        NativeModelCatalog::Anthropic => ("limit", "after_id"),
+        NativeModelCatalog::Gemini => ("pageSize", "pageToken"),
+    };
+    base.query_pairs_mut().append_pair(page_size, "1000");
+    let mut next = base.clone();
+    let mut cursors = HashSet::new();
+    let mut ids = Vec::new();
+    let mut row_count = 0;
+    let mut id_bytes = 0;
+    let mut bytes_left = MAX_FETCHED_CATALOG_BYTES;
+    for _ in 0..64 {
+        let request = match native {
+            NativeModelCatalog::Anthropic => {
+                anthropic::catalog_request(client, &next, provider, api_key, route)?
+            }
+            NativeModelCatalog::Gemini => gemini::catalog_request(client, &next, api_key, route)?,
+        };
+        let body =
+            read_catalog_page(request, provider, api_key, route, next.as_str(), bytes_left).await?;
+        bytes_left -= body.len();
+        let body = decode_model_catalog_body(provider, &body)?;
+        let page = match native {
+            NativeModelCatalog::Anthropic => anthropic::parse_page(body)?,
+            NativeModelCatalog::Gemini => gemini::parse_page(body)?,
+        };
+        row_count += page.raw_count;
+        id_bytes += page.raw_id_bytes;
+        if row_count > MAX_FETCHED_MODELS_PER_PROVIDER
+            || id_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER
+        {
+            return Err(Error::api(format!(
+                "{provider} model catalog exceeds the model-ID budget"
+            )));
+        }
+        ids.extend(page.models);
+        let Some(cursor) = page.cursor else {
+            return Ok(normalize_model_ids(provider, ids)?.into());
+        };
+        if !cursors.insert(cursor.clone()) {
+            return Err(Error::api(format!(
+                "{provider} model catalog repeated a pagination cursor"
+            )));
+        }
+        next = base.clone();
+        next.query_pairs_mut().append_pair(cursor_key, &cursor);
+    }
+    Err(Error::api(format!(
+        "{provider} model catalog exceeds the pagination limit"
+    )))
+}
+
 async fn read_catalog_page(
     mut request: crate::http::client::RequestBuilder<'_>,
     provider: &str,
@@ -2486,8 +2580,8 @@ async fn read_catalog_page(
     for (name, value) in sorted_route_headers(route) {
         if value.trim().is_empty()
             && (name.eq_ignore_ascii_case("Authorization")
-                || (uses_anthropic_model_catalog(provider, &route.api)
-                    && name.eq_ignore_ascii_case("x-api-key")))
+                || NativeModelCatalog::for_route(provider, &route.api)
+                    .is_some_and(|protocol| name.eq_ignore_ascii_case(protocol.key_header())))
         {
             continue;
         }
@@ -2670,10 +2764,12 @@ fn model_catalog_error_body_is_credential_free(
 }
 
 fn catalog_models_url(provider: &str, base_url: &str, api: &str) -> Option<String> {
-    if uses_anthropic_model_catalog(provider, api) {
-        anthropic::models_url(base_url).map(|url| url.to_string())
-    } else {
-        openai_compat_models_url(base_url, api)
+    match NativeModelCatalog::for_route(provider, api) {
+        Some(NativeModelCatalog::Anthropic) => {
+            anthropic::models_url(base_url).map(|url| url.to_string())
+        }
+        Some(NativeModelCatalog::Gemini) => gemini::models_url(base_url).map(|url| url.to_string()),
+        None => openai_compat_models_url(base_url, api),
     }
 }
 
@@ -3465,6 +3561,22 @@ mod tests {
 
     #[test]
     fn cache_key_canonicalizes_providers_and_isolates_credentials() {
+        let mut google = built_in_route("google");
+        assert_eq!(
+            cache_key("google", "one", &google),
+            cache_key("gemini", "one", &google)
+        );
+        assert_ne!(
+            cache_key("google", "one", &google),
+            cache_key("google", "two", &google)
+        );
+        google
+            .headers
+            .insert("X-Goog-Api-Key".to_owned(), "custom-key".to_owned());
+        assert_eq!(
+            cache_key("google", "one", &google),
+            cache_key("google", "two", &google)
+        );
         let mut native = built_in_route("anthropic");
         assert_ne!(
             cache_key("anthropic", "account-a", &native),

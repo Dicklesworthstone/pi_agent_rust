@@ -355,9 +355,10 @@ aliases, and secret resolution (env vars and `!command` shell lookups).
 
 ### Refreshing provider model catalogs
 
-For Anthropic and OpenAI-compatible providers, model discovery prints one model
-ID per stdout line. Anthropic discovery follows all pages of the Models API
-using the configured API key or OAuth credential.
+Model discovery prints one model ID per line for Anthropic, Google Gemini, and
+OpenAI-compatible providers. Anthropic and Gemini discovery follow all pages
+of their native model catalogs. Gemini lists models that advertise
+`generateContent`, using IDs you can pass directly to `--model`.
 
 ```bash
 # Use a successful live response or (with a warning on stderr) the static
@@ -367,6 +368,7 @@ pi --fetch-models openrouter
 # Bypass the cache and require a genuinely live response; never fall back
 pi --fetch-models openrouter --refresh-models
 pi --fetch-models anthropic --refresh-models
+pi --fetch-models google --refresh-models
 
 # Make a successful live/cache catalog available to future --list-models and
 # interactive /model pickers

@@ -1,8 +1,6 @@
 use super::{
-    Client, DiscoveredModels, Error, HashSet, MAX_FETCHED_CATALOG_BYTES,
-    MAX_FETCHED_MODEL_BYTES_PER_PROVIDER, MAX_FETCHED_MODELS_PER_PROVIDER,
-    ModelCatalogProviderConfig, OpenAiModelRow, Result, custom_authorization_header,
-    deserialize_openai_model_rows, normalize_model_ids, read_catalog_page,
+    Client, Error, ModelCatalogProviderConfig, NativeCatalogPage, NativeModelCatalog,
+    OpenAiModelRow, Result, custom_authorization_header, deserialize_catalog_rows,
 };
 use crate::auth::unmark_anthropic_oauth_bearer_token;
 use crate::http::client::RequestBuilder;
@@ -40,7 +38,7 @@ pub(super) fn models_url(base_url: &str) -> Option<Url> {
     Some(url)
 }
 
-fn catalog_request<'a>(
+pub(super) fn catalog_request<'a>(
     client: &'a Client,
     url: &Url,
     provider: &str,
@@ -51,7 +49,7 @@ fn catalog_request<'a>(
         .get(url.as_str())
         .header("Accept", "application/json")
         .header("anthropic-version", ANTHROPIC_API_VERSION);
-    let is_bearer = if route.needs_catalog_credential(true) {
+    let is_bearer = if route.needs_catalog_credential(Some(NativeModelCatalog::Anthropic)) {
         let key = api_key.trim();
         if key.is_empty() {
             return Err(Error::api(
@@ -80,72 +78,29 @@ fn catalog_request<'a>(
 
 #[derive(Deserialize)]
 struct ModelPage {
-    #[serde(deserialize_with = "deserialize_openai_model_rows")]
+    #[serde(deserialize_with = "deserialize_catalog_rows")]
     data: Vec<OpenAiModelRow>,
     has_more: bool,
     last_id: Option<String>,
 }
 
-pub(super) async fn fetch(
-    client: &Client,
-    provider: &str,
-    api_key: &str,
-    route: &ModelCatalogProviderConfig,
-    url: &str,
-) -> Result<DiscoveredModels> {
-    let mut base =
-        Url::parse(url).map_err(|_| Error::api("invalid Anthropic model catalog URL"))?;
-    base.query_pairs_mut().append_pair("limit", "1000");
-    let mut next = base.clone();
-    let mut cursors = HashSet::new();
-    let mut ids = Vec::new();
-    let mut id_bytes = 0;
-    let mut bytes_left = MAX_FETCHED_CATALOG_BYTES;
-    // Even a gateway returning just one row per page must finish promptly.
-    for _ in 0..64 {
-        let request = catalog_request(client, &next, provider, api_key, route)?;
-        let body =
-            read_catalog_page(request, provider, api_key, route, next.as_str(), bytes_left).await?;
-        bytes_left -= body.len();
-        let page: ModelPage = serde_json::from_slice(&body).map_err(|err| {
-            Error::api(format!(
-                "invalid Anthropic model catalog page at line {}, column {}",
-                err.line(),
-                err.column()
-            ))
-        })?;
-        let next_cursor = if page.has_more {
-            let last = page.data.last().map(|row| &row.id);
-            let cursor = page.last_id.filter(|id| Some(id) == last).ok_or_else(|| {
-                Error::api("Anthropic model catalog has an invalid pagination cursor")
-            })?;
-            Some(cursor)
-        } else {
-            None
-        };
-        for row in page.data {
-            id_bytes += row.id.len();
-            if ids.len() >= MAX_FETCHED_MODELS_PER_PROVIDER
-                || id_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER
-            {
-                return Err(Error::api(
-                    "Anthropic model catalog exceeds the model-ID budget",
-                ));
-            }
-            ids.push(row.id);
-        }
-        let Some(cursor) = next_cursor else {
-            return Ok(normalize_model_ids(provider, ids)?.into());
-        };
-        if !cursors.insert(cursor.clone()) {
-            return Err(Error::api(
-                "Anthropic model catalog repeated a pagination cursor",
-            ));
-        }
-        next = base.clone();
-        next.query_pairs_mut().append_pair("after_id", &cursor);
-    }
-    Err(Error::api(
-        "Anthropic model catalog exceeds the pagination limit",
-    ))
+pub(super) fn parse_page(body: &str) -> Result<NativeCatalogPage> {
+    let page: ModelPage = serde_json::from_str(body).map_err(|err| {
+        Error::api(format!(
+            "invalid Anthropic model catalog page at line {}, column {}",
+            err.line(),
+            err.column()
+        ))
+    })?;
+    let cursor = if page.has_more {
+        let last = page.data.last().map(|row| &row.id);
+        Some(page.last_id.filter(|id| Some(id) == last).ok_or_else(|| {
+            Error::api("Anthropic model catalog has an invalid pagination cursor")
+        })?)
+    } else {
+        None
+    };
+    Ok(NativeCatalogPage::from_rows(page.data, cursor, |row| {
+        Some(row.id)
+    }))
 }

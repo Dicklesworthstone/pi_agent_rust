@@ -1218,6 +1218,87 @@ fn e2e_cli_fetch_models_is_a_standalone_stdout_command() {
     );
 }
 
+#[test]
+fn e2e_cli_gemini_catalog_filters_models_and_rejects_partial_replacement() {
+    let harness = CliTestHarness::new("e2e_cli_gemini_catalog");
+    let server = harness.harness.start_mock_http_server();
+    let agent_dir = PathBuf::from(&harness.env["PI_CODING_AGENT_DIR"]);
+    fs::create_dir_all(&agent_dir).expect("create isolated agent directory");
+    let route =
+        json!({"api":"google-generative-ai","baseUrl":format!("{}/v1beta", server.base_url())});
+    let settings = agent_dir.join("models.json");
+    fs::write(&settings, json!({"providers":{"google":route}}).to_string())
+        .expect("configure Gemini route");
+    let first = json!({"models":[
+        {"name":"models/text-embedding","supportedGenerationMethods":["embedContent"]},
+        {"name":"models/unspecified"},
+        {"name":"models/gemini-z","supportedGenerationMethods":["countTokens","generateContent"]}
+    ],"nextPageToken":"next/+&="});
+    server.add_route(
+        "GET",
+        "/v1beta/models?pageSize=1000",
+        MockHttpResponse::json(200, &first),
+    );
+    let last = json!({"models":[{"name":"models/gemini-a","supportedGenerationMethods":["generateContent"]}]});
+    server.add_route_queue(
+        "GET",
+        "/v1beta/models?pageSize=1000&pageToken=next%2F%2B%26%3D",
+        vec![
+            MockHttpResponse::json(200, &last),
+            MockHttpResponse::json(200, &first),
+        ],
+    );
+    let args = [
+        "--fetch-models",
+        "gemini",
+        "--refresh-models",
+        "--persist-models",
+        "--api-key",
+        "fixture-runtime",
+    ];
+    let ok = harness.run(&args);
+    assert_exit_code(&harness.harness, &ok, 0);
+    assert_eq!(ok.stdout, "gemini-a\ngemini-z\n");
+    let saved_path = agent_dir.join("models.fetched.json");
+    let saved = fs::read_to_string(&saved_path).expect("complete generated catalog");
+    assert!(!saved.contains("fixture-runtime"));
+
+    let mut overridden = route;
+    overridden["headers"] = json!({"Authorization":"Bearer route-owned"});
+    fs::write(
+        &settings,
+        json!({"providers":{"google":overridden}}).to_string(),
+    )
+    .expect("configure route auth");
+    let bad = harness.run(&args);
+    assert_ne!(bad.exit_code, 0);
+    assert_contains(
+        &harness.harness,
+        &bad.stderr,
+        "repeated a pagination cursor",
+    );
+    assert!(bad.stdout.is_empty());
+    assert_eq!(fs::read_to_string(saved_path).unwrap(), saved);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        if index < 2 {
+            assert_eq!(header("x-goog-api-key"), Some("fixture-runtime"));
+            assert_eq!(header("Authorization"), None);
+        } else {
+            assert_eq!(header("Authorization"), Some("Bearer route-owned"));
+            assert_eq!(header("x-goog-api-key"), None);
+        }
+    }
+}
+
 /// Drain one HTTP request's headers off a catalog fixture socket, patiently.
 ///
 /// The three catalog fixtures below each had their own copy of this loop with a

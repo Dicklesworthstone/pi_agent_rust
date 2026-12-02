@@ -724,7 +724,7 @@ pub struct Cli {
     pub list_providers: bool,
 
     /// Fetch the live model catalog from a provider's `/v1/models` endpoint
-    /// (Anthropic and OpenAI-compatible providers). Falls back to the static registry
+    /// (Anthropic, Google Gemini, and OpenAI-compatible providers). Falls back to the static registry
     /// when the live call fails. Long-lived library callers reuse successful
     /// results in-process for 5 minutes; separate CLI invocations do not share
     /// that cache. Set `PI_DISABLE_MODEL_CACHE=1` to bypass it.
