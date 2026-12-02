@@ -15183,6 +15183,7 @@ export function openSync(path, flags = "r", _mode) {
     rawPaths: resolution.rawPaths.slice(),
     readable: opts.readable,
     writable: opts.writable,
+    closed: false,
     append: opts.append,
     position: opts.append ? file.bytes.byteLength : 0,
     file,
@@ -15194,7 +15195,15 @@ export function closeSync(fd) {
   // Releasing this virtual handle performs no filesystem I/O. Its owner must
   // be able to discard cached bytes after a path or capability is revoked.
   __pi_vfs.assertFdOwner(entry, entry.readable ? "read" : "write");
-  __pi_vfs.fds.delete(fd);
+  releaseDescriptor(fd, entry);
+}
+function releaseDescriptor(fd, entry) {
+  // Stream cleanup may run after a principal change or lifecycle reset. It
+  // can release only the exact entry it previously claimed.
+  if (entry && __pi_vfs.fds.get(fd) === entry) {
+    __pi_vfs.fds.delete(fd);
+    entry.closed = true;
+  }
 }
 function readableFdEntry(fd) {
   const entry = __pi_vfs.getFdEntry(fd);
@@ -15691,9 +15700,7 @@ export function createReadStream(path, opts) {
   const mode = options.mode;
   const start = options.start;
   const end = options.end === undefined ? Infinity : options.end;
-  if (suppliedFd !== null && (!Number.isSafeInteger(suppliedFd) || suppliedFd < 0)) {
-    throw new TypeError("read stream fd must be a nonnegative integer");
-  }
+  const handleDescriptor = streamFileHandle(suppliedFd);
   if (typeof autoClose !== "boolean") {
     throw new TypeError("read stream autoClose must be a boolean");
   }
@@ -15718,13 +15725,7 @@ export function createReadStream(path, opts) {
     ownedFd = null;
     fdEntry = null;
     try {
-      if (fd === null || __pi_vfs.fds.get(fd) !== entry) return;
-      try { closeSync(fd); }
-      finally {
-        // Cleanup may run under a different principal or after lifecycle
-        // scrubbing. Release only this stream's exact descriptor entry.
-        if (__pi_vfs.fds.get(fd) === entry) __pi_vfs.fds.delete(fd);
-      }
+      releaseDescriptor(fd, entry);
     } finally {
       // A frozen or throwing public field cannot prevent private cleanup.
       try { stream.fd = null; } catch (_) {}
@@ -15783,11 +15784,12 @@ export function createReadStream(path, opts) {
   if (suppliedFd !== null) {
     // Claim only a descriptor belonging to this creator, including when the
     // stream is destroyed before its first pull.
-    const entry = __pi_vfs.getFdEntry(suppliedFd);
+    const fd = handleDescriptor ? handleDescriptor() : suppliedFd;
+    const entry = __pi_vfs.getFdEntry(fd);
     __pi_vfs.assertFdOwner(entry, "read");
-    ownedFd = suppliedFd;
+    ownedFd = fd;
     fdEntry = entry;
-    stream.fd = suppliedFd;
+    stream.fd = fd;
   }
   return stream;
 }
@@ -15809,9 +15811,7 @@ export function createWriteStream(path, opts) {
   if (typeof autoClose !== "boolean") {
     throw new TypeError("write stream autoClose must be a boolean");
   }
-  if (suppliedFd !== null && (!Number.isSafeInteger(suppliedFd) || suppliedFd < 0)) {
-    throw new TypeError("write stream fd must be a nonnegative integer");
-  }
+  const handleDescriptor = streamFileHandle(suppliedFd);
   const owner = { extensionId: __pi_vfs.currentExtensionId() };
   // Supplied descriptors ignore path, including its coercion and authority.
   const sourcePath = suppliedFd === null
@@ -15828,10 +15828,11 @@ export function createWriteStream(path, opts) {
     if (closed) throw new Error("EBADF: write stream descriptor is closed");
     if (fd === null) {
       if (suppliedFd !== null) {
-        const entry = __pi_vfs.getFdEntry(suppliedFd);
+        const descriptor = handleDescriptor ? handleDescriptor() : suppliedFd;
+        const entry = __pi_vfs.getFdEntry(descriptor);
         // Never claim a foreign handle, even for error-path cleanup.
         __pi_vfs.assertFdOwner(entry, "write");
-        fd = suppliedFd;
+        fd = descriptor;
         fdEntry = entry;
       } else {
         fd = openSync(sourcePath, flags, options.mode);
@@ -15851,11 +15852,7 @@ export function createWriteStream(path, opts) {
     if (closed) return;
     closed = true;
     try {
-      if (fd === null || __pi_vfs.fds.get(fd) !== fdEntry) return;
-      try { closeSync(fd); }
-      finally {
-        if (__pi_vfs.fds.get(fd) === fdEntry) __pi_vfs.fds.delete(fd);
-      }
+      releaseDescriptor(fd, fdEntry);
     } finally {
       fd = null;
       fdEntry = null;
@@ -16128,6 +16125,13 @@ export function access(_path, modeOrCb, cb) {
 const fileHandleDescriptors = new WeakMap();
 const getFileHandle = fileHandleDescriptors.get.bind(fileHandleDescriptors);
 const setFileHandle = fileHandleDescriptors.set.bind(fileHandleDescriptors);
+function streamFileHandle(fd) {
+  const descriptor = getFileHandle(fd);
+  if (fd !== null && !descriptor && (!Number.isSafeInteger(fd) || fd < 0)) {
+    throw new TypeError("stream fd must be a nonnegative integer or an open FileHandle");
+  }
+  return descriptor;
+}
 function promiseFileTarget(path) {
   const descriptor = getFileHandle(path);
   if (descriptor) return descriptor();
@@ -16138,15 +16142,23 @@ function promiseFileTarget(path) {
 }
 function makeFileHandle(fd) {
   const fdEntry = __pi_vfs.getFdEntry(fd);
-  let closed = false;
+  let publicFd = fd;
   const requireOpen = () => {
-    if (closed || __pi_vfs.fds.get(fd) !== fdEntry) {
+    if (__pi_vfs.fds.get(fd) !== fdEntry) {
       throw new Error(`EBADF: bad file descriptor, fd ${String(fd)}`);
     }
     return fdEntry;
   };
+  // Always bind streams to this private identity, even if options contain fd
+  // or the public handle.fd was replaced. Stream construction rechecks it
+  // after reading user options and before taking ownership.
+  const streamOptions = opts => typeof opts === "string"
+    ? { encoding: opts, fd: handle } : { ...opts, fd: handle };
   const handle = {
-    fd,
+    get fd() { return fdEntry.closed ? -1 : publicFd; },
+    set fd(value) { publicFd = value; },
+    createReadStream(opts) { return createReadStream(null, streamOptions(opts)); },
+    createWriteStream(opts) { return createWriteStream(null, streamOptions(opts)); },
     async readFile(opts) { requireOpen(); return readFileSync(fd, opts); },
     async writeFile(data, opts) { requireOpen(); writeFileSync(fd, data, opts); },
     async appendFile(data, opts) { requireOpen(); appendFileSync(fd, data, opts); },
@@ -16166,9 +16178,9 @@ function makeFileHandle(fd) {
     async sync() { __pi_vfs.authorizeFdWrite(requireOpen()); },
     async datasync() { __pi_vfs.authorizeFdWrite(requireOpen()); },
     async close() {
+      if (fdEntry.closed) return;
       requireOpen();
       closeSync(fd);
-      closed = true;
     },
   };
   setFileHandle(handle, () => { requireOpen(); return fd; });
@@ -34255,8 +34267,8 @@ mod tests {
         // real Writable corking removes 62 bytes (4091581a1).
         (
             "node:fs",
-            111_508,
-            "8c43bb3185c5e04540adb0b6234eb170d4937a3bfca8778c4d2ba8898b5d3ec5",
+            112_139,
+            "14e74db09343bd6095c9e11897db7a58983b1358482dfb7003dbe9b03c935d58",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -54223,6 +54235,81 @@ globalThis.fsBulkFd = { done: false };
                     "callback": "new12", "readOnly": true, "closed": true, "numericPath": false,
                     "writeOnly": true, "invalid": true, "foreignRead": true, "foreignWrite": true,
                     "closedHandle": true
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn pijs_file_handle_streams_use_the_owned_descriptor() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            let script = r#"
+globalThis.handleStreams = {};
+(async () => {
+    const fs = await import("node:fs");
+    const { promises: { pipeline } } = await import("node:stream");
+    const collect = async stream => {
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        return Buffer.concat(chunks).toString();
+    };
+    const fails = async (fn, expected) => {
+        try { await fn(); return false; }
+        catch (err) { return String(err).includes(expected); }
+    };
+    const owner = fn => __pi_with_extension_async(__pi_test_secret, "ext.stream.owner", fn);
+    const other = fn => __pi_with_extension_async(__pi_test_secret, "ext.stream.other", fn);
+    let source, dest;
+    const result = {};
+    await owner(async () => {
+        fs.writeFileSync("/tmp/input", "abcdef");
+        source = await fs.promises.open("/tmp/input", "r");
+        dest = await fs.promises.open("/tmp/output", "w+");
+        source.fd = dest.fd;
+        // Both factories ignore the public fd, the caller's fd override, and
+        // a path whose coercion would otherwise throw.
+        const decoy = { toString() { throw new Error("coerced path"); } };
+        await pipeline(source.createReadStream({ start: 1, end: 3, fd: dest.fd, autoClose: false }),
+            fs.createWriteStream(decoy, { fd: dest, autoClose: false }));
+        result.written = fs.readFileSync("/tmp/output", "utf8");
+        result.sequential = await collect(fs.createReadStream(decoy, { fd: source, autoClose: false }));
+        result.fake = await fails(() => fs.createReadStream(null, { fd: { fd: dest.fd } }), "FileHandle");
+    });
+    await other(async () => {
+        result.foreignRead = await fails(() => source.createReadStream(), "host read denied");
+        result.foreignWrite = await fails(() => collectWriteError(dest.createWriteStream()), "host write denied");
+    });
+    function collectWriteError(stream) {
+        return new Promise((resolve, reject) => stream.once("error", reject).once("finish", resolve));
+    }
+    await owner(async () => {
+        const output = dest.createWriteStream({ start: 1 });
+        await new Promise((resolve, reject) => output.once("error", reject).end("Z", resolve));
+        result.updated = fs.readFileSync("/tmp/output", "utf8");
+        result.autoClosed = dest.fd === -1 && await fails(() => dest.stat(), "EBADF");
+        await dest.close();
+        await collect(source.createReadStream({ start: 0 }));
+        await source.close();
+        result.closed = await fails(() => fs.createReadStream(null, { fd: source }), "EBADF");
+    });
+    globalThis.handleStreams = result;
+})().catch(err => { globalThis.handleStreams = { error: String(err) }; });
+"#;
+            runtime
+                .eval(&privileged_test_script(&runtime, script))
+                .await
+                .expect("evaluate FileHandle stream operations");
+            drain_until_idle(&runtime, &clock).await;
+            assert_eq!(
+                get_global_json(&runtime, "handleStreams").await,
+                json!({
+                    "written": "bcd", "sequential": "abcdef", "fake": true,
+                    "foreignRead": true, "foreignWrite": true, "updated": "bZd",
+                    "autoClosed": true, "closed": true
                 })
             );
         });
