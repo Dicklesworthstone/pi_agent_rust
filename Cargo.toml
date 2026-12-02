@@ -354,7 +354,8 @@ memchr = "2.8.0"
 signal-hook = "0.4.4"
 base64 = "0.23"
 blake2 = "=0.11.0"
-flate2 = "1.1.9"
+# Incremental gzip framing/checksums use the existing pure-Rust zlib backend.
+flate2 = { version = "1.1.9", features = ["zlib-rs"] }
 toml = "1.2.2"
 sha2 = "0.11"
 sha1 = "0.11"

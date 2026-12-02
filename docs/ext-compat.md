@@ -71,6 +71,7 @@ with a clear error message identifying the unsupported call.
 |--------|-----------|-------------|-------|
 | `node:net` | `createConnection` (stub), `Socket` (stub) | `createServer` | Stubbed sockets (no network I/O); use `pi.http()` |
 | `node:readline` | Stream-backed `createInterface`, line/close/error events, async iteration, `promises.createInterface` | Terminal editing and history | Reads UTF-8 protocol lines from supplied streams; console questions keep the `pi.ui('input')` fallback |
+| `node:zlib` | Whole-buffer gzip/gunzip; incremental gzip, deflate and raw-deflate Transform streams | Brotli, whole-buffer deflate/inflate, dictionaries and custom codec strategies | Native bounded codecs; see Streaming compression |
 | `node:timers` and global timers | Timeout handles, shared cancellation, `ref`, `unref`, `hasRef`, `refresh`, `close`, numeric coercion | Control over the host process's lifetime | Deterministic host scheduler; handles keep their original owner and session provenance |
 
 ### Mixing Node and Web streams
@@ -116,6 +117,71 @@ before acquiring Web readers or writers. The promise forms accept a final
 cancels readable sides, aborts writable sides, and waits for their cleanup and
 lock release before settling. An already-aborted signal does not acquire new
 Web locks. Function stages and `end: false` remain unsupported.
+
+### Streaming compression
+
+Extensions can use `CompressionStream` and `DecompressionStream` directly or
+import them from `node:stream/web`. Both accept `"gzip"`, `"deflate"`
+(the zlib-wrapped format), and `"deflate-raw"`. Their writable sides accept
+`ArrayBuffer` and typed-array/DataView chunks; their readable sides emit
+`Uint8Array` chunks. Buffer views retain their byte offset and length.
+
+`node:zlib` provides `createGzip`, `createGunzip`, `createDeflate`,
+`createInflate`, `createDeflateRaw`, and `createInflateRaw`, with matching
+`Gzip`, `Gunzip`, `Deflate`, `Inflate`, `DeflateRaw`, and `InflateRaw`
+classes. These are real Node `Transform` streams: they accept strings and
+binary chunks, expose `bytesWritten`, and work with the callback and promise
+pipeline APIs, including mixed Web stages:
+
+```javascript
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
+
+const restored = [];
+await pipeline(
+  Readable.from(["first chunk ", "second chunk"]),
+  createGzip({ level: 6 }),
+  new DecompressionStream("gzip"),
+  new Writable({
+    write(chunk, encoding, callback) {
+      restored.push(chunk);
+      callback();
+    },
+  }),
+);
+console.log(Buffer.concat(restored).toString());
+```
+
+The native codec retains its compression window and advances incrementally.
+Each native operation consumes at most 64 KiB and emits at most 64 KiB; a
+paused reader holds the pending write acknowledgement. Web output queues use
+a 64 KiB high-water mark, while Node streams honor their readable and writable
+high-water marks. Every stream has cumulative limits of 16 MiB input and
+64 MiB output, with at most 32 active native codecs per runtime.
+`ERR_PI_COMPRESSION_LIMIT` reports an exceeded limit, including excessive
+decompression expansion.
+
+Node streaming options support `level` from -1 through 9, `chunkSize` from
+64 through 65,536 bytes (default 16,384), binary stream high-water marks,
+and `signal`. The `flush` option accepts `Z_NO_FLUSH`, `Z_SYNC_FLUSH`,
+or `Z_FULL_FLUSH`. Calling `stream.flush(kind, callback)` queues the flush
+after earlier writes; omitting `kind` selects `Z_FULL_FLUSH`. End-of-input
+always uses `Z_FINISH` and validates the final block and checksum.
+`finishFlush` values other than `Z_FINISH`, dictionaries, and non-default
+`windowBits`, `memLevel`, or `strategy` settings reject explicitly.
+
+Web decompression rejects truncated data, invalid checksums, trailing bytes,
+and concatenated gzip members. Node `Gunzip` accepts concatenated members,
+including a member boundary split across writes. Other decoders reject data
+after their stream terminator. `destroy()`, `close()`, pipeline cancellation,
+Web readable cancellation, and Web writable abortion release the native
+codec and settle any blocked write. Garbage collection and realm retirement
+also release retained native codec state.
+
+The existing sync, callback, and promise whole-buffer `gzip`/`gunzip` APIs
+remain available. Brotli and whole-buffer deflate/inflate APIs are not
+implemented.
 
 ### Reading subprocess protocol lines
 

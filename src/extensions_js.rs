@@ -61,6 +61,7 @@ use swc_ecma_parser::{Parser as SwcParser, StringInput, Syntax, TsSyntax};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_transforms_typescript::strip;
 
+mod compression;
 mod executable;
 mod intl;
 pub(crate) mod process_session;
@@ -19849,21 +19850,31 @@ export default { connect, createServer, TLSSocket, DEFAULT_MIN_VERSION, DEFAULT_
         .to_string(),
     );
 
-    // node:zlib - demand-driven gzip/gunzip subset; stream/Brotli APIs are unavailable.
+    // node:zlib - bounded native streaming codecs plus whole-buffer gzip/gunzip.
     modules.insert(
         "node:zlib".to_string(),
         compressed_js_literal!(r"
 import { Buffer } from 'node:buffer';
+import { Transform } from 'node:stream';
 
-const constants = {
+export const constants = {
+  Z_NO_FLUSH: 0,
+  Z_PARTIAL_FLUSH: 1,
+  Z_SYNC_FLUSH: 2,
+  Z_FULL_FLUSH: 3,
+  Z_FINISH: 4,
+  Z_BLOCK: 5,
   Z_NO_COMPRESSION: 0,
   Z_BEST_SPEED: 1,
   Z_BEST_COMPRESSION: 9,
   Z_DEFAULT_COMPRESSION: -1,
+  Z_DEFAULT_STRATEGY: 0,
 };
 
 function unsupported(name) {
-  throw new Error(`node:zlib.${name} is not available in PiJS`);
+  const error = new Error('node:zlib.' + name + ' is not available in PiJS');
+  error.code = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
+  throw error;
 }
 
 function toBuffer(value) {
@@ -19884,56 +19895,209 @@ function runNative(name, buffer) {
   const nativeName = name === 'gzip' ? '__pi_zlib_gzip_native' : '__pi_zlib_gunzip_native';
   const native = globalThis[nativeName];
   if (typeof native !== 'function') {
-    throw new Error(`node:zlib.${name} native helper is not available in PiJS`);
+    throw new Error('node:zlib.' + name + ' native helper is not available in PiJS');
   }
   return fromBase64(native(toBuffer(buffer)));
 }
 
 function normalizeCallback(options, callback) {
   const cb = typeof options === 'function' ? options : callback;
-  if (typeof cb !== 'function') {
-    throw new TypeError('node:zlib callback must be a function');
-  }
+  if (typeof cb !== 'function') throw new TypeError('node:zlib callback must be a function');
   return cb;
 }
 
-function scheduleCallback(callback, err, result) {
-  const enqueue = typeof queueMicrotask === 'function'
-    ? queueMicrotask
-    : (fn) => Promise.resolve().then(fn);
-  enqueue(() => callback(err, result));
-}
+const enqueue = typeof queueMicrotask === 'function'
+  ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+function scheduleCallback(callback, err, result) { enqueue(() => callback(err, result)); }
 
-export function gzipSync(buffer, _options) {
-  return runNative('gzip', buffer);
-}
-
-export function gunzipSync(buffer, _options) {
-  return runNative('gunzip', buffer);
-}
-
+export function gzipSync(buffer, _options) { return runNative('gzip', buffer); }
+export function gunzipSync(buffer, _options) { return runNative('gunzip', buffer); }
 export function gzip(buffer, options, callback) {
   const cb = normalizeCallback(options, callback);
-  try {
-    scheduleCallback(cb, null, gzipSync(buffer, typeof options === 'function' ? undefined : options));
-  } catch (err) {
-    scheduleCallback(cb, err);
-  }
+  try { scheduleCallback(cb, null, gzipSync(buffer, typeof options === 'function' ? undefined : options)); }
+  catch (err) { scheduleCallback(cb, err); }
 }
-
 export function gunzip(buffer, options, callback) {
   const cb = normalizeCallback(options, callback);
-  try {
-    scheduleCallback(cb, null, gunzipSync(buffer, typeof options === 'function' ? undefined : options));
-  } catch (err) {
-    scheduleCallback(cb, err);
+  try { scheduleCallback(cb, null, gunzipSync(buffer, typeof options === 'function' ? undefined : options)); }
+  catch (err) { scheduleCallback(cb, err); }
+}
+
+function optionError(message) {
+  const error = new RangeError(message);
+  error.code = 'ERR_OUT_OF_RANGE';
+  return error;
+}
+
+function flushMode(value) {
+  if (value !== 0 && value !== 2 && value !== 3) {
+    throw optionError('PiJS compression flush must be Z_NO_FLUSH, Z_SYNC_FLUSH, or Z_FULL_FLUSH');
+  }
+  return value;
+}
+
+function streamOptions(options) {
+  if (options === undefined) options = {};
+  if (!options || typeof options !== 'object') throw new TypeError('Expected zlib options');
+  const result = { ...options };
+  result.level = result.level === undefined ? -1 : result.level;
+  result.chunkSize = result.chunkSize === undefined ? 16384 : result.chunkSize;
+  result.flush = flushMode(result.flush === undefined ? 0 : result.flush);
+  if (!Number.isInteger(result.level) || result.level < -1 || result.level > 9) {
+    throw optionError('Compression level must be an integer from -1 through 9');
+  }
+  if (!Number.isInteger(result.chunkSize) || result.chunkSize < 64 || result.chunkSize > 65536) {
+    throw optionError('PiJS compression chunkSize must be an integer from 64 through 65536');
+  }
+  if (result.finishFlush !== undefined && result.finishFlush !== 4) {
+    throw optionError('PiJS compression requires Z_FINISH at end of input');
+  }
+  if (result.windowBits !== undefined && result.windowBits !== 15) unsupported('windowBits other than 15');
+  if (result.memLevel !== undefined && result.memLevel !== 8) unsupported('memLevel other than 8');
+  if (result.strategy !== undefined && result.strategy !== 0) unsupported('non-default strategy');
+  if (result.dictionary !== undefined) unsupported('dictionary');
+  if (result.objectMode || result.readableObjectMode || result.writableObjectMode || result.decodeStrings === false) {
+    throw new TypeError('Compression streams require binary mode and string decoding');
+  }
+  if (result.signal !== undefined && (!result.signal || typeof result.signal.aborted !== 'boolean' ||
+      typeof result.signal.addEventListener !== 'function' || typeof result.signal.removeEventListener !== 'function')) {
+    throw new TypeError('Expected an AbortSignal');
+  }
+  return result;
+}
+
+function abortError(signal) {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  error.cause = signal.reason;
+  return error;
+}
+
+const createNative = globalThis.__pi_compression_create_native;
+class ZlibTransform extends Transform {
+  constructor(format, decode, concatenate, options) {
+    const opts = streamOptions(options);
+    super({ ...opts, decodeStrings: true, objectMode: false, readableObjectMode: false, writableObjectMode: false });
+    this._codecWork = null;
+    this._codecPumpQueued = false;
+    this._codecFlush = opts.flush;
+    this._codecMarkers = new WeakMap();
+    this._codecBytesWritten = 0;
+    this._codecSignal = opts.signal;
+    this._codecAbort = () => { if (this._codecSignal.aborted) this.destroy(abortError(this._codecSignal)); };
+    this._codec = opts.signal?.aborted ? null : createNative(format, decode, concatenate, opts.level, opts.chunkSize);
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', this._codecAbort, { once: true });
+      if (opts.signal.aborted) enqueue(this._codecAbort);
+    }
+  }
+
+  get bytesWritten() { return this._codecBytesWritten; }
+
+  _closeCodec() {
+    const codec = this._codec;
+    this._codec = null;
+    if (codec) codec.close();
+  }
+
+  _startCodec(bytes, flush, callback) {
+    if (this._codecSignal?.aborted) { callback(abortError(this._codecSignal)); return; }
+    if (bytes.byteLength > 16 * 1024 * 1024 - this._codecBytesWritten) {
+      const error = new RangeError('Compression input exceeds the 16 MiB stream limit');
+      error.code = 'ERR_PI_COMPRESSION_LIMIT';
+      callback(error);
+      return;
+    }
+    this._codecWork = { bytes, offset: 0, flush, callback };
+    this._pumpCodec();
+  }
+
+  _pumpCodec() {
+    if (this._codecPumpQueued || !this._codecWork || this.destroyed) return;
+    const state = this._readableState;
+    if (state.length > 0 && state.length >= state.highWaterMark) return;
+    this._codecPumpQueued = true;
+    enqueue(() => {
+      this._codecPumpQueued = false;
+      const work = this._codecWork;
+      if (!work || this.destroyed) return;
+      try {
+        const end = Math.min(work.bytes.byteLength, work.offset + 65536);
+        const flush = end === work.bytes.byteLength ? work.flush : 0;
+        const result = this._codec.step(work.bytes.subarray(work.offset, end), flush);
+        work.offset += result.consumed;
+        this._codecBytesWritten += result.consumed;
+        if (result.output.byteLength) {
+          this.push(Buffer.from(result.output.buffer, result.output.byteOffset, result.output.byteLength));
+        }
+        if (this.destroyed || this._codecWork !== work) return;
+        if (work.offset === work.bytes.byteLength && !result.pending) {
+          this._codecWork = null;
+          if (work.flush === 4) this._closeCodec();
+          work.callback(null);
+        }
+        this._pumpCodec();
+      } catch (error) {
+        this._codecWork = null;
+        try { this._closeCodec(); } catch (_) {}
+        work.callback(error);
+      }
+    });
+  }
+
+  _transform(chunk, encoding, callback) {
+    const mode = this._codecMarkers.get(chunk);
+    if (mode !== undefined) this._codecMarkers.delete(chunk);
+    this._startCodec(chunk, mode === undefined ? this._codecFlush : mode, callback);
+  }
+
+  _flush(callback) { this._startCodec(Buffer.alloc(0), 4, callback); }
+
+  _read() {
+    super._read();
+    this._pumpCodec();
+  }
+
+  _destroy(error, callback) {
+    this._codecWork = null;
+    this._codecSignal?.removeEventListener('abort', this._codecAbort);
+    try { this._closeCodec(); }
+    catch (failure) { error = error || failure; }
+    super._destroy(error, callback);
+  }
+
+  flush(kind, callback) {
+    if (typeof kind === 'function') { callback = kind; kind = undefined; }
+    const mode = flushMode(kind === undefined ? 3 : kind);
+    if (callback !== undefined && typeof callback !== 'function') throw new TypeError('Expected a flush callback');
+    const marker = Buffer.alloc(0);
+    this._codecMarkers.set(marker, mode);
+    this.write(marker, callback);
+  }
+
+  close(callback) {
+    if (callback !== undefined && typeof callback !== 'function') throw new TypeError('Expected a close callback');
+    if (callback) {
+      if (this.closed) enqueue(callback);
+      else this.once('close', callback);
+    }
+    this.destroy();
   }
 }
 
-export function createGzip() { unsupported('createGzip'); }
-export function createGunzip() { unsupported('createGunzip'); }
-export function createDeflate() { unsupported('createDeflate'); }
-export function createInflate() { unsupported('createInflate'); }
+export class Gzip extends ZlibTransform { constructor(options) { super('gzip', false, false, options); } }
+export class Gunzip extends ZlibTransform { constructor(options) { super('gzip', true, true, options); } }
+export class Deflate extends ZlibTransform { constructor(options) { super('deflate', false, false, options); } }
+export class Inflate extends ZlibTransform { constructor(options) { super('deflate', true, false, options); } }
+export class DeflateRaw extends ZlibTransform { constructor(options) { super('deflate-raw', false, false, options); } }
+export class InflateRaw extends ZlibTransform { constructor(options) { super('deflate-raw', true, false, options); } }
+export function createGzip(options) { return new Gzip(options); }
+export function createGunzip(options) { return new Gunzip(options); }
+export function createDeflate(options) { return new Deflate(options); }
+export function createInflate(options) { return new Inflate(options); }
+export function createDeflateRaw(options) { return new DeflateRaw(options); }
+export function createInflateRaw(options) { return new InflateRaw(options); }
 export function createBrotliCompress() { unsupported('createBrotliCompress'); }
 export function createBrotliDecompress() { unsupported('createBrotliDecompress'); }
 
@@ -19944,16 +20108,10 @@ export const promises = {
 
 export default {
   constants,
-  gzip,
-  gunzip,
-  gzipSync,
-  gunzipSync,
-  createGzip,
-  createGunzip,
-  createDeflate,
-  createInflate,
-  createBrotliCompress,
-  createBrotliDecompress,
+  gzip, gunzip, gzipSync, gunzipSync,
+  Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw,
+  createGzip, createGunzip, createDeflate, createInflate, createDeflateRaw, createInflateRaw,
+  createBrotliCompress, createBrotliDecompress,
   promises,
 };
 ")
@@ -22441,6 +22599,7 @@ pub struct PiJsRuntime<C: SchedulerClock = WallClock> {
     /// leave this unset so low-level bridge tests can model multiple identities.
     owner_extension_id: Option<Arc<str>>,
     sqlite_state: Rc<RefCell<sqlite::SqliteRuntime>>,
+    compression_state: Rc<RefCell<compression::CompressionRuntime>>,
     process_sessions: process_session::ProcessSessions,
 }
 
@@ -22792,6 +22951,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
             runtime_id,
             owner_extension_id,
             sqlite_state: Rc::new(RefCell::new(sqlite::SqliteRuntime::default())),
+            compression_state: Rc::new(RefCell::new(compression::CompressionRuntime::default())),
             process_sessions,
         };
 
@@ -22866,6 +23026,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     /// their workers only until cancellation actually finishes.
     pub(crate) fn cancel_native_resources_for_quarantine(&self) {
         self.process_sessions.close_all();
+        self.compression_state.borrow_mut().retire();
         self.sqlite_state.borrow_mut().retire();
         let streams = std::mem::take(&mut *self.deferred_hostcalls.borrow_mut());
         drop(streams);
@@ -22881,6 +23042,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     /// after a clean scrub.
     pub async fn scrub_for_cold_drop(&self) -> Result<PiJsRealmScrubReport> {
         self.process_sessions.close_all();
+        self.compression_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -23122,6 +23284,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     #[cfg(test)]
     fn reset_host_bookkeeping_before_drop(&self) {
         self.process_sessions.close_all();
+        self.compression_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -24225,6 +24388,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
 
                 storage::install(&ctx, &module_state, &process_cwd)?;
                 intl::install(&ctx)?;
+                compression::install(&ctx, Rc::clone(&self.compression_state))?;
                 sqlite::install(
                     &ctx,
                     Rc::clone(&self.sqlite_state),
@@ -33548,6 +33712,162 @@ if (typeof globalThis.fetch !== 'function') {
     globalThis.__pi_fetch_for_node_http = (input, init) => __pi_fetch(input, init, true);
 }
 
+
+// Stateful native codecs feed one bounded output frame at a time. A pending
+// input write retains its acknowledgement while the readable side is full;
+// compression therefore follows consumer demand instead of buffering a body.
+(() => {
+    const Readable = globalThis.ReadableStream;
+    const Writable = globalThis.WritableStream;
+    const create = globalThis.__pi_compression_create_native;
+    const frames = 65536;
+    const maxInput = 16 * 1024 * 1024;
+    const empty = new Uint8Array(0);
+    const schedule = fn => Promise.resolve().then(fn);
+    const defer = () => {
+        let resolve;
+        const promise = new Promise(yes => { resolve = yes; });
+        return { promise, resolve };
+    };
+
+    function bytes(value) {
+        if (value instanceof ArrayBuffer) return new Uint8Array(value);
+        if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        throw new TypeError('CompressionStream chunks must be ArrayBuffer or ArrayBufferView values');
+    }
+
+    function createPair(format, decode) {
+        format = String(format);
+        if (format !== 'gzip' && format !== 'deflate' && format !== 'deflate-raw') {
+            throw new TypeError('Unsupported compression format: ' + format);
+        }
+        const codec = create(format, decode, false, -1, frames);
+        let readableController, writableController;
+        let current = null, pull = null, queued = false, stopped = false, failure;
+        let inputBytes = 0;
+
+        const wake = () => {
+            const waiting = pull;
+            pull = null;
+            if (waiting) waiting.resolve();
+        };
+        const onAbort = () => { if (writableController.signal.aborted) fail(writableController.signal.reason); };
+        const release = () => {
+            writableController?.signal.removeEventListener('abort', onAbort);
+            codec.close();
+        };
+        const fail = error => {
+            if (stopped) return;
+            stopped = true;
+            failure = error;
+            const work = current;
+            current = null;
+            try { release(); } catch (_) {}
+            try { readableController?.error(error); } catch (_) {}
+            try { writableController?.error(error); } catch (_) {}
+            if (work) work.reject(error);
+            wake();
+        };
+        const pump = () => {
+            if (queued || stopped || !current) return;
+            if (!pull && readableController.desiredSize <= 0) return;
+            queued = true;
+            schedule(() => {
+                queued = false;
+                const work = current;
+                if (stopped || !work) return;
+                try {
+                    const end = Math.min(work.bytes.byteLength, work.offset + frames);
+                    const result = codec.step(work.bytes.subarray(work.offset, end),
+                        work.finish && end === work.bytes.byteLength ? 4 : 0);
+                    work.offset += result.consumed;
+                    if (result.output.byteLength) {
+                        readableController.enqueue(result.output);
+                        wake();
+                    }
+                    if (stopped || current !== work) return;
+                    if (work.offset === work.bytes.byteLength && !result.pending) {
+                        if (work.finish) {
+                            release();
+                            readableController.close();
+                            stopped = true;
+                            wake();
+                        }
+                        current = null;
+                        work.resolve();
+                    }
+                    pump();
+                } catch (error) { fail(error); }
+            });
+        };
+        const write = (value, finish = false) => {
+            if (stopped) return Promise.reject(failure);
+            let input;
+            try {
+                input = finish ? empty : bytes(value);
+                if (input.byteLength > maxInput - inputBytes) {
+                    const error = new RangeError('Compression input exceeds the 16 MiB stream limit');
+                    error.code = 'ERR_PI_COMPRESSION_LIMIT';
+                    throw error;
+                }
+                inputBytes += input.byteLength;
+                // Own this one admitted chunk across asynchronous demand.
+                // No chunk from a later write is copied before its turn.
+                input = finish ? input : new Uint8Array(input);
+            } catch (error) { fail(error); return Promise.reject(error); }
+            return new Promise((resolve, reject) => {
+                current = { bytes: input, offset: 0, finish, resolve, reject };
+                pump();
+            });
+        };
+
+        try {
+            const readable = new Readable({
+                start(controller) { readableController = controller; },
+                pull() {
+                    if (stopped) return;
+                    if (!pull) pull = defer();
+                    const waiting = pull.promise;
+                    pump();
+                    return waiting;
+                },
+                cancel(reason) { fail(reason); },
+            }, { highWaterMark: frames, size: value => value.byteLength });
+            const writable = new Writable({
+                start(controller) {
+                    writableController = controller;
+                    // Abort signals an active write before sink.abort runs.
+                    // Releasing that write here avoids a backpressure deadlock.
+                    controller.signal.addEventListener('abort', onAbort);
+                },
+                write(value) { return write(value); },
+                close() { return write(empty, true); },
+                abort(reason) { fail(reason); },
+            });
+            return { readable, writable };
+        } catch (error) {
+            fail(error);
+            throw error;
+        }
+    }
+
+    const compressed = new WeakMap(), decompressed = new WeakMap();
+    if (typeof globalThis.CompressionStream !== 'function') {
+        globalThis.CompressionStream = class CompressionStream {
+            constructor(format) { compressed.set(this, createPair(format, false)); }
+            get readable() { return compressed.get(this).readable; }
+            get writable() { return compressed.get(this).writable; }
+        };
+    }
+    if (typeof globalThis.DecompressionStream !== 'function') {
+        globalThis.DecompressionStream = class DecompressionStream {
+            constructor(format) { decompressed.set(this, createPair(format, true)); }
+            get readable() { return decompressed.get(this).readable; }
+            get writable() { return decompressed.get(this).writable; }
+        };
+    }
+})();
+
 // Tool invocation lifetime is separate from extension ownership. In particular,
 // a timer or persistent subprocess owned by the same extension is not implicitly
 // cancelled with a tool. Consumers use the supplied signal to stop their work.
@@ -33917,10 +34237,13 @@ mod tests {
         // ReadableStream.from (7cf056f7f), queued-read preservation in async
         // iteration (95d73c0bc), and TextEncoder.encodeInto scalar-boundary
         // UTF-8 encoding (f774e7185), adding 4,300 reviewed bytes.
+        // Native incremental gzip/deflate/raw compression adds 6,793 bytes.
+        // Readable demand bounds each output frame; cancellation releases the
+        // active native codec and any backpressured write acknowledgement.
         (
             BRIDGE_RECEIPT,
-            328_589,
-            "b94f7efe3c325abca7fdc423b6c67dd915b2e8c7d06fc5281399ab9879d126a8",
+            335_382,
+            "52b538dd6a64ce207435f116bcc96e01428a11d36a41b8298208b8ee5afc4385",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized
@@ -33977,6 +34300,14 @@ mod tests {
             "node:stream",
             73_989,
             "b32d08e6442ac6c7b2cb005f3d659121d77e876a78fc960ee434865b973a9a86",
+        ),
+        // First receipt for node:zlib: its 3,065-byte whole-buffer subset
+        // grows to 10,729 bytes with native incremental Transform factories,
+        // ordered flush commands, per-frame backpressure, and owned teardown.
+        (
+            "node:zlib",
+            10_729,
+            "7bcbb6042260ce33b7be96e3fd4dc8c4a752898c4af9fda74483d29d73442ff9",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
@@ -47076,7 +47407,7 @@ globalThis.__spawn_abort_result = result;
                         });
 
                         try {
-                            zlib.createGzip();
+                            zlib.createBrotliCompress();
                             globalThis.zlibResults.unsupported = 'missing throw';
                         } catch (err) {
                             globalThis.zlibResults.unsupported = String(err && err.message || err);
@@ -47103,8 +47434,255 @@ globalThis.__spawn_abort_result = result;
             assert!(
                 r["unsupported"]
                     .as_str()
-                    .is_some_and(|msg| msg.contains("createGzip"))
+                    .is_some_and(|msg| msg.contains("createBrotliCompress"))
             );
+        });
+    }
+
+
+    #[test]
+    fn pijs_zlib_streams_emit_before_finish_flush_and_preserve_binary_data() {
+        assert_web_stream_fixture(
+            r"
+const zlib = await import('node:zlib');
+const { Readable, Writable, Transform, promises } = await import('node:stream');
+const input = Buffer.from(Array.from({ length: 131072 }, (_, index) => index % 251));
+for (const [encode, decode] of [
+    [zlib.createGzip, zlib.createGunzip],
+    [zlib.createDeflate, zlib.createInflate],
+    [zlib.createDeflateRaw, zlib.createInflateRaw],
+]) {
+    const encoder = encode({ level: 0, chunkSize: 1024 });
+    const chunks = [], progress = defer();
+    let outputBytes = 0;
+    encoder.on('data', value => {
+        chunks.push(value);
+        outputBytes += value.byteLength;
+        if (outputBytes > 32) progress.resolve();
+    });
+    const encoding = promises.finished(encoder);
+    const first = new Promise((resolve, reject) => encoder.write(input.subarray(0, 98304), error => error ? reject(error) : resolve()));
+    await success(progress.promise, 'encoded output before final input');
+    check(!encoder.writableEnded && outputBytes > 32, 'native codec emits compressed blocks before end');
+    await success(first, 'first incremental compression write');
+    encoder.end(input.subarray(98304));
+    await success(encoding, 'compression final block');
+    const decoder = decode({ chunkSize: 1024 });
+    const decoded = [];
+    const sink = new Writable({ write(value, encoding, callback) { decoded.push(value); callback(); } });
+    await success(promises.pipeline(Readable.from(chunks), decoder, sink), 'incremental decompression');
+    const output = Buffer.concat(decoded);
+    check(output.length === input.length && output.every((value, index) => value === input[index]), 'streaming codec preserves all binary bytes');
+    check(encoder.bytesWritten === input.length && encoder.closed && decoder.closed, 'successful pipelines close native resources and retain input accounting');
+}
+
+const gzip = zlib.createGzip({ chunkSize: 1024 }), gunzip = zlib.createGunzip({ chunkSize: 1024 });
+let text = '';
+gunzip.on('data', value => { text += value.toString(); });
+const flushing = promises.pipeline(gzip, gunzip);
+gzip.write('visible before close');
+await success(new Promise((resolve, reject) => gzip.flush(zlib.constants.Z_SYNC_FLUSH, error => error ? reject(error) : resolve())), 'sync flush');
+await tick(128);
+check(text === 'visible before close' && !gzip.writableEnded, 'explicit sync flush makes a partial message readable');
+gzip.end(' plus tail');
+await success(flushing, 'finish flushed stream');
+check(text === 'visible before close plus tail', 'flush preserves subsequent input and final checksum');
+
+const invalid = [
+    { level: 10 }, { chunkSize: 63 }, { dictionary: Buffer.from('x') },
+    { windowBits: 14 }, { flush: 4 }, { finishFlush: 0 },
+];
+check(invalid.every(options => { try { zlib.createGzip(options); return false; } catch (_) { return true; } }),
+    'unsupported or unsafe codec options fail at construction');
+const typed = zlib.createGzip();
+check(typed instanceof Transform && typed instanceof zlib.Gzip, 'factories return real Node transform instances');
+typed.close();
+
+const abort = new AbortController(), reason = new Error('pre-aborted codec');
+abort.abort(reason);
+const stopped = zlib.createGzip({ signal: abort.signal });
+const stoppedResult = await settle(promises.finished(stopped), 'pre-aborted zlib stream');
+check(!stoppedResult.ok && stoppedResult.error.name === 'AbortError' && stoppedResult.error.cause === reason && stopped.closed,
+    'pre-aborted construction rejects without retaining a codec');
+return checks;
+",
+            14,
+        );
+    }
+
+    #[test]
+    fn pijs_web_compression_joins_pipeline_and_rejects_invalid_streams() {
+        assert_web_stream_fixture(
+            r"
+const zlib = await import('node:zlib');
+const { Readable, Writable, promises } = await import('node:stream');
+const web = await import('node:stream/web');
+check(web.CompressionStream === CompressionStream && web.DecompressionStream === DecompressionStream,
+    'Web compression constructors are reachable through globals and node:stream/web');
+const storage = Uint8Array.from([255, 0, 1, 2, 3, 128, 254, 99]);
+const expected = storage.subarray(1, 7);
+for (const format of ['gzip', 'deflate', 'deflate-raw']) {
+    const encode = new CompressionStream(format), decode = new DecompressionStream(format), received = [];
+    const source = new ReadableStream({ start(controller) {
+        controller.enqueue(new DataView(storage.buffer, 1, 3));
+        controller.enqueue(storage.subarray(4, 7));
+        controller.close();
+    } });
+    const sink = new WritableStream({ write(value) { received.push(...value); } });
+    const result = await success(promises.pipeline(source, encode, decode, sink), 'Web compression pipeline');
+    check(received.length === expected.length && received.every((value, index) => value === expected[index]),
+        'Web codec supports the format and exact buffer-view boundaries');
+    check(result === sink && !encode.readable.locked && !encode.writable.locked && !decode.readable.locked && !decode.writable.locked,
+        'Web pipelines release every compression endpoint');
+}
+check([CompressionStream, DecompressionStream].every(Type => { try { new Type('brotli'); return false; } catch (error) { return error instanceof TypeError; } }),
+    'unsupported Web formats reject before resource allocation');
+
+const invalid = new CompressionStream('gzip'), invalidReader = invalid.readable.getReader(), invalidWriter = invalid.writable.getWriter();
+const invalidRead = settle(invalidReader.read(), 'invalid Web input reader');
+const invalidWrite = await settle(invalidWriter.write('text is not a BufferSource'), 'invalid Web input write');
+const invalidReadResult = await invalidRead;
+check(!invalidWrite.ok && invalidWrite.error instanceof TypeError && !invalidReadResult.ok && invalidReadResult.error === invalidWrite.error,
+    'invalid Web chunks error both sides with the originating failure');
+invalidReader.releaseLock();
+invalidWriter.releaseLock();
+
+const compressed = zlib.gzipSync(Buffer.from('checksum fixture'));
+const corrupt = Buffer.from(compressed);
+corrupt[corrupt.length - 8] ^= 1;
+const malformed = [
+    compressed.subarray(0, compressed.length - 1),
+    corrupt,
+    Buffer.concat([compressed, compressed]),
+    Buffer.concat([compressed, Buffer.from([99])]),
+];
+for (const payload of malformed) {
+    const decoder = new DecompressionStream('gzip');
+    const writer = decoder.writable.getWriter(), reader = decoder.readable.getReader();
+    const reading = (async () => {
+        try { while (!(await reader.read()).done) {} }
+        finally { reader.releaseLock(); }
+    })();
+    const writing = (async () => {
+        try { await writer.write(payload); await writer.close(); }
+        finally { writer.releaseLock(); }
+    })();
+    const [readResult, writeResult] = await Promise.all([settle(reading, 'malformed Web read'), settle(writing, 'malformed Web write')]);
+    check(!readResult.ok && !writeResult.ok && readResult.error === writeResult.error &&
+        ['Z_DATA_ERROR', 'Z_BUF_ERROR'].includes(readResult.error.code),
+        'truncation, checksum corruption, extra members and trailing data fail closed');
+}
+
+let combined = '';
+const nodeSink = new Writable({ write(value, encoding, callback) { combined += value.toString(); callback(); } });
+await success(promises.pipeline(Readable.from([compressed, compressed]), zlib.createGunzip(), nodeSink), 'concatenated Node gzip');
+check(combined === 'checksum fixturechecksum fixture', 'Node gunzip accepts concatenated gzip members across writes');
+
+const handles = [];
+try {
+    for (let index = 0; index < 32; index++) handles.push(__pi_compression_create_native('gzip', false, false, -1, 1024));
+    let refused = false;
+    try { __pi_compression_create_native('gzip', false, false, -1, 1024); } catch (error) { refused = error.code === 'ERR_PI_COMPRESSION_LIMIT'; }
+    check(handles.length === 32 && refused, 'success and failure release resources while the active-codec quota stays enforced');
+} finally { for (const handle of handles) handle.close(); }
+return checks;
+",
+            15,
+        );
+    }
+
+    #[test]
+    fn pijs_compression_backpressure_and_cancellation_release_inflight_work() {
+        assert_web_stream_fixture(
+            r"
+const zlib = await import('node:zlib');
+const { promises } = await import('node:stream');
+const packed = zlib.gzipSync(Buffer.alloc(1024 * 1024, 65));
+const node = zlib.createGunzip({ chunkSize: 1024, readableHighWaterMark: 2048 });
+const nodeFinished = settle(promises.finished(node), 'cancelled Node codec');
+let callbacks = 0, callbackError;
+node.write(packed, error => { callbacks++; callbackError = error; });
+await tick(128);
+check(callbacks === 0 && node.readableLength >= 2048 && node.readableLength <= 3072 && !node.destroyed,
+    'paused Node output stops inflation and retains the active write');
+const nodeReason = new Error('cancel paused inflate');
+node.destroy(nodeReason);
+const nodeResult = await nodeFinished;
+check(!nodeResult.ok && nodeResult.error === nodeReason && callbacks === 1 && callbackError === nodeReason && node.closed,
+    'Node destruction settles the pending write once with the originating reason');
+
+const decoder = new DecompressionStream('gzip'), writer = decoder.writable.getWriter();
+let settled = false;
+const writing = writer.write(packed).then(value => { settled = true; return { ok: true, value }; },
+    error => { settled = true; return { ok: false, error }; });
+await tick(128);
+check(!settled, 'an unread Web output retains backpressure on a high-expansion input');
+const reader = decoder.readable.getReader();
+const first = await success(reader.read(), 'first bounded Web decompression frame');
+await tick(128);
+check(first.value instanceof Uint8Array && first.value.byteLength <= 65536 && !settled,
+    'one Web read grants only bounded output progress');
+const reason = new Error('cancel Web inflation');
+await success(reader.cancel(reason), 'Web codec cancellation');
+const writeResult = await success(writing, 'cancelled Web writer');
+check(!writeResult.ok && writeResult.error === reason, 'readable cancellation releases the in-flight write with the original reason');
+const closed = await settle(writer.closed, 'cancelled Web writer closure');
+reader.releaseLock();
+writer.releaseLock();
+check(!closed.ok && closed.error === reason && !decoder.readable.locked && !decoder.writable.locked,
+    'cancelled Web endpoints release locks after native cleanup');
+
+const blocked = new DecompressionStream('gzip'), abortWriter = blocked.writable.getWriter();
+let abortSettled = false;
+const activeWrite = abortWriter.write(packed).then(value => { abortSettled = true; return { ok: true, value }; },
+    error => { abortSettled = true; return { ok: false, error }; });
+await tick(128);
+check(!abortSettled, 'writer abort starts with an in-flight backpressured operation');
+const abortReason = new Error('abort a blocked Web writer');
+await success(abortWriter.abort(abortReason), 'backpressured writer abort');
+const activeResult = await success(activeWrite, 'aborted active Web write');
+const abortReader = blocked.readable.getReader();
+const readAbort = await settle(abortReader.read(), 'reader after writer abort');
+abortReader.releaseLock();
+abortWriter.releaseLock();
+check(!activeResult.ok && activeResult.error === abortReason && !readAbort.ok && readAbort.error === abortReason &&
+    !blocked.readable.locked && !blocked.writable.locked,
+    'writer abort releases the pending write and errors the reader without deadlock');
+
+let allCancelled = true;
+const unusedReason = new Error('unused codec');
+for (let index = 0; index < 64; index++) {
+    const unused = new CompressionStream('gzip'), unusedWriter = unused.writable.getWriter();
+    await success(unused.readable.cancel(unusedReason), 'unused codec cancellation');
+    const unusedClosed = await settle(unusedWriter.closed, 'unused writable closure');
+    allCancelled &&= !unusedClosed.ok && unusedClosed.error === unusedReason;
+    unusedWriter.releaseLock();
+}
+check(allCancelled, 'unused cancellation closes the writable and repeatedly returns its native resource quota');
+return checks;
+",
+            9,
+        );
+    }
+
+    #[test]
+    fn pijs_compression_resources_retire_without_guest_cleanup() {
+        futures::executor::block_on(async {
+            let runtime = PiJsRuntime::new().await.expect("create runtime");
+            runtime
+                .eval(
+                    r"
+globalThis.retainedCompressor = new CompressionStream('gzip');
+globalThis.retainedDecompressor = new DecompressionStream('deflate');
+",
+                )
+                .await
+                .expect("allocate native compression resources");
+            assert_eq!(runtime.compression_state.borrow().active_count(), 2);
+            runtime.cancel_native_resources_for_quarantine();
+            assert_eq!(runtime.compression_state.borrow().active_count(), 0);
+            runtime.cancel_native_resources_for_quarantine();
+            assert_eq!(runtime.compression_state.borrow().active_count(), 0);
         });
     }
 
