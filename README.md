@@ -355,8 +355,9 @@ aliases, and secret resolution (env vars and `!command` shell lookups).
 
 ### Refreshing provider model catalogs
 
-For OpenAI-compatible providers, model discovery is a standalone command: it
-prints one model ID per stdout line and exits without starting the TUI.
+For Anthropic and OpenAI-compatible providers, model discovery prints one model
+ID per stdout line. Anthropic discovery follows all pages of the Models API
+using the configured API key or OAuth credential.
 
 ```bash
 # Use a successful live response or (with a warning on stderr) the static
@@ -365,6 +366,7 @@ pi --fetch-models openrouter
 
 # Bypass the cache and require a genuinely live response; never fall back
 pi --fetch-models openrouter --refresh-models
+pi --fetch-models anthropic --refresh-models
 
 # Make a successful live/cache catalog available to future --list-models and
 # interactive /model pickers

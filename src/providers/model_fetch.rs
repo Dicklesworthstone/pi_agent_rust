@@ -33,14 +33,13 @@
 //! resource-exceeding local catalog data is rejected instead of being emitted
 //! as a misleading fallback.
 //!
-//! ## Extending to non-OpenAI endpoints
+//! ## Native endpoints
 //!
-//! Providers that do not speak `/v1/models` (e.g. Google Gemini's
-//! `/v1beta/models?key=…`, Vertex AI, Bedrock listing APIs, Anthropic's
-//! `x-api-key` + `anthropic-version` flavoured `/v1/models`) can be added by
-//! branching inside [`fetch_live_models`] on the canonical provider id and
-//! supplying a bespoke request builder + JSON shape parser.  Keep the cache
-//! key + fallback paths unchanged; only the network call shape varies.
+//! Anthropic discovery follows the native Models API pagination with the same
+//! API-key and OAuth credential conventions as inference. All pages share a
+//! single request deadline and size budget.
+
+mod anthropic;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(unix, windows))]
@@ -73,7 +72,7 @@ use crate::models::{
     is_safe_model_catalog_identifier, model_catalog_provider_route_shape,
     model_catalog_route_fingerprint, model_catalog_route_is_persistable, normalized_registry_key,
     parse_persisted_fetched_catalog, prepare_model_catalog_provider_config,
-    validate_persisted_fetched_catalog,
+    uses_anthropic_model_catalog, validate_persisted_fetched_catalog,
 };
 use crate::provider::ServiceTier;
 use crate::provider_metadata::{canonical_provider_id, provider_routing_defaults};
@@ -296,11 +295,12 @@ fn custom_authorization_header(route: &ModelCatalogProviderConfig) -> Option<&st
 fn cache_key(provider: &str, api_key: &str, route: &ModelCatalogProviderConfig) -> String {
     let mut hasher = Sha256::new();
     let route_fingerprint = model_catalog_route_fingerprint(provider, route);
-    let transmitted_api_key = if route.auth_header && custom_authorization_header(route).is_none() {
-        api_key.trim()
-    } else {
-        ""
-    };
+    let transmitted_api_key =
+        if route.needs_catalog_credential(uses_anthropic_model_catalog(provider, &route.api)) {
+            api_key.trim()
+        } else {
+            ""
+        };
     for component in [
         b"pi.models.fetch-cache.v1".as_slice(),
         route_fingerprint.as_bytes(),
@@ -537,7 +537,7 @@ fn provider_model_catalog_route_is_configured_at_path(
     let Some((base_url, api)) = model_catalog_provider_route_shape(provider, models_path)? else {
         return Ok(false);
     };
-    Ok(openai_compat_models_url(&base_url, &api).is_some())
+    Ok(catalog_models_url(provider, &base_url, &api).is_some())
 }
 
 /// Resolve a provider's catalog route while leaving every unused credential
@@ -2433,37 +2433,36 @@ async fn fetch_live_models(
 ) -> Result<DiscoveredModels> {
     let provider = validate_provider_id(provider)?;
     validate_route_headers(route)?;
-    let bearer = catalog_bearer_token(provider, api_key, route)?;
-
-    let url = openai_compat_models_url(&route.base_url, &route.api).ok_or_else(|| {
+    let url = catalog_models_url(provider, &route.base_url, &route.api).ok_or_else(|| {
         Error::api(format!(
-            "provider {provider:?} is not configured with an OpenAI-compatible model catalog endpoint"
+            "provider {provider:?} has no supported model catalog endpoint"
         ))
     })?;
-
     let client = Client::new();
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if let Some(token) = bearer {
-        request = request.try_header("Authorization", format!("Bearer {token}"))?;
-    }
-    for (name, value) in sorted_route_headers(route) {
-        if name.eq_ignore_ascii_case("Authorization") && value.trim().is_empty() {
-            continue;
+    let fetch = async {
+        if uses_anthropic_model_catalog(provider, &route.api) {
+            return anthropic::fetch(&client, provider, api_key, route, &url).await;
         }
-        request = request.try_header(name, value)?;
-    }
-
-    let request_and_body = async move {
-        let response = request.send().await?;
-        let status = response.status();
-        let body = response.bytes_limited(MAX_FETCHED_CATALOG_BYTES).await?;
-        Ok::<_, Error>((status, body))
+        let mut request = client.get(&url).header("Accept", "application/json");
+        if let Some(token) = catalog_bearer_token(provider, api_key, route)? {
+            request = request.try_header("Authorization", format!("Bearer {token}"))?;
+        }
+        let body = read_catalog_page(
+            request,
+            provider,
+            api_key,
+            route,
+            &url,
+            MAX_FETCHED_CATALOG_BYTES,
+        )
+        .await?;
+        parse_openai_model_catalog(provider, decode_model_catalog_body(provider, &body)?)
     };
-    let result = if let Some(timeout) = effective_default_request_timeout(&url) {
+    if let Some(timeout) = effective_default_request_timeout(&url) {
         asupersync::time::timeout(
             asupersync::time::wall_now(),
             timeout,
-            Box::pin(request_and_body),
+            Box::pin(fetch),
         )
         .await
         .map_err(|_| {
@@ -2472,11 +2471,33 @@ async fn fetch_live_models(
             ))
         })?
     } else {
-        request_and_body.await
-    };
-    let (status, body) = result?;
-    let body = decode_model_catalog_body(provider, &body)?;
+        fetch.await
+    }
+}
+
+async fn read_catalog_page(
+    mut request: crate::http::client::RequestBuilder<'_>,
+    provider: &str,
+    api_key: &str,
+    route: &ModelCatalogProviderConfig,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    for (name, value) in sorted_route_headers(route) {
+        if value.trim().is_empty()
+            && (name.eq_ignore_ascii_case("Authorization")
+                || (uses_anthropic_model_catalog(provider, &route.api)
+                    && name.eq_ignore_ascii_case("x-api-key")))
+        {
+            continue;
+        }
+        request = request.try_header(name, value)?;
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.bytes_limited(max_bytes).await?;
     if !(200..300).contains(&status) {
+        let body = decode_model_catalog_body(provider, &body)?;
         let mut secrets = route
             .headers
             .values()
@@ -2485,13 +2506,13 @@ async fn fetch_live_models(
         secrets.push(api_key);
         let may_include_body =
             model_catalog_error_body_is_credential_free(provider, api_key, route);
-        let snippet = response_error_snippet(&url, body, &secrets, may_include_body);
+        let snippet = response_error_snippet(url, body, &secrets, may_include_body);
         return Err(Error::api(format!(
             "provider {provider:?} returned HTTP {status} from its model catalog endpoint: {snippet}"
         )));
     }
 
-    parse_openai_model_catalog(provider, body)
+    Ok(body)
 }
 
 fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredModels> {
@@ -2646,6 +2667,14 @@ fn model_catalog_error_body_is_credential_free(
         && provider_routing_defaults(provider).is_some_and(|defaults| {
             defaults.api == route.api && defaults.base_url == route.base_url
         })
+}
+
+fn catalog_models_url(provider: &str, base_url: &str, api: &str) -> Option<String> {
+    if uses_anthropic_model_catalog(provider, api) {
+        anthropic::models_url(base_url).map(|url| url.to_string())
+    } else {
+        openai_compat_models_url(base_url, api)
+    }
 }
 
 /// Derive an OpenAI-compatible `/v1/models` URL from a provider's routing
@@ -3436,6 +3465,18 @@ mod tests {
 
     #[test]
     fn cache_key_canonicalizes_providers_and_isolates_credentials() {
+        let mut native = built_in_route("anthropic");
+        assert_ne!(
+            cache_key("anthropic", "account-a", &native),
+            cache_key("anthropic", "account-b", &native)
+        );
+        native
+            .headers
+            .insert("X-Api-Key".to_string(), "route-owned".to_string());
+        assert_eq!(
+            cache_key("anthropic", "account-a", &native),
+            cache_key("anthropic", "account-b", &native)
+        );
         let openai = built_in_route("openai");
         let first = cache_key("OpenAI", "credential-a", &openai);
         assert_eq!(first, cache_key("openai", "credential-a", &openai));

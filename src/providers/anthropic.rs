@@ -29,7 +29,7 @@ mod transport;
 // ============================================================================
 
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
-const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+pub(super) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 const ANTHROPIC_OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 /// Beta flags added when using Anthropic OAuth bearer tokens.
@@ -46,7 +46,7 @@ const ANTHROPIC_EXTENDED_CACHE_TTL_BETA_FLAG: &str = "extended-cache-ttl-2025-04
 const ANTHROPIC_FAST_MODE_BETA_FLAG: &str = "fast-mode-2026-02-01";
 const KIMI_SHARE_DIR_ENV_KEY: &str = "KIMI_SHARE_DIR";
 
-fn anthropic_oauth_beta_flags() -> String {
+pub(super) fn anthropic_oauth_beta_flags() -> String {
     std::env::var("PI_ANTHROPIC_BETA_FLAGS")
         .ok()
         .filter(|v| !v.is_empty())
@@ -108,7 +108,7 @@ fn is_anthropic_provider(provider: &str) -> bool {
 }
 
 #[inline]
-fn is_anthropic_bearer_token(provider: &str, token: &str) -> bool {
+pub(super) fn is_anthropic_bearer_token(provider: &str, token: &str) -> bool {
     if !is_anthropic_provider(provider) {
         return false;
     }
@@ -136,7 +136,7 @@ fn is_kimi_oauth_token(provider: &str, token: &str) -> bool {
     is_kimi_coding_provider(provider) && !token.starts_with("sk-")
 }
 
-fn bearer_token_from_authorization_header(value: &str) -> Option<String> {
+pub(super) fn bearer_token_from_authorization_header(value: &str) -> Option<String> {
     let mut parts = value.split_whitespace();
     let scheme = parts.next()?;
     let bearer_value = parts.next()?;

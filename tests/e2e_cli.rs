@@ -1258,6 +1258,87 @@ fn read_catalog_request_headers(stream: &mut std::net::TcpStream) -> Vec<u8> {
     request
 }
 
+#[test]
+fn e2e_cli_fetch_anthropic_models_paginates_and_preserves_last_complete_catalog() {
+    let harness = CliTestHarness::new("e2e_cli_fetch_anthropic_models");
+    let server = harness.harness.start_mock_http_server();
+    let agent_dir = PathBuf::from(&harness.env["PI_CODING_AGENT_DIR"]);
+    fs::create_dir_all(&agent_dir).expect("create isolated agent directory");
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({"providers": {"anthropic": {"baseUrl": format!("{}/v1/messages", server.base_url())}}}).to_string(),
+    ).expect("configure loopback Anthropic endpoint");
+    let first_page =
+        json!({"data":[{"id":"claude/fixture-z"}],"last_id":"claude/fixture-z","has_more":true});
+    let next_page =
+        json!({"data":[{"id":"claude-fixture-a"}],"last_id":"claude-fixture-a","has_more":false});
+    server.add_route(
+        "GET",
+        "/v1/models?limit=1000",
+        MockHttpResponse::json(200, &first_page),
+    );
+    server.add_route_queue(
+        "GET",
+        "/v1/models?limit=1000&after_id=claude%2Ffixture-z",
+        vec![
+            MockHttpResponse::json(200, &next_page),
+            MockHttpResponse::json(200, &first_page),
+        ],
+    );
+    let fetch = [
+        "--fetch-models",
+        "anthropic",
+        "--refresh-models",
+        "--persist-models",
+        "--api-key",
+    ];
+    let mut args = fetch.to_vec();
+    args.push("sk-ant-api-fixture");
+    let first = harness.run(&args);
+    assert_exit_code(&harness.harness, &first, 0);
+    assert_eq!(first.stdout, "claude-fixture-a\nclaude/fixture-z\n");
+    let catalog_path = agent_dir.join("models.fetched.json");
+    let saved = fs::read_to_string(&catalog_path).expect("read complete persisted catalog");
+    assert!(saved.contains("claude-fixture-a") && saved.contains("claude/fixture-z"));
+    assert!(!saved.contains("sk-ant-api-fixture"));
+
+    let mut args = fetch.to_vec();
+    args.push("sk-ant-oat-fixture");
+    let failed = harness.run(&args);
+    assert_ne!(failed.exit_code, 0);
+    assert!(failed.stdout.is_empty());
+    assert_contains(
+        &harness.harness,
+        &failed.stderr,
+        "repeated a pagination cursor",
+    );
+    assert_eq!(
+        fs::read_to_string(catalog_path).expect("read retained catalog"),
+        saved
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("anthropic-version"), Some("2023-06-01"));
+        if index < 2 {
+            assert_eq!(header("x-api-key"), Some("sk-ant-api-fixture"));
+            assert_eq!(header("authorization"), None);
+        } else {
+            assert_eq!(header("authorization"), Some("Bearer sk-ant-oat-fixture"));
+            assert_eq!(header("x-api-key"), None);
+            assert!(header("anthropic-beta").is_some());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]

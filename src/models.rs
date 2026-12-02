@@ -880,7 +880,7 @@ where
     deserializer.deserialize_seq(ModelsVisitor)
 }
 
-/// Effective provider settings used by OpenAI-compatible model discovery.
+/// Effective provider settings used by live model discovery.
 ///
 /// This mirrors the provider-level merge performed for normal inference so a
 /// `models.json` endpoint, credential, header, or auth-header override cannot
@@ -894,8 +894,21 @@ pub(crate) struct ModelCatalogProviderConfig {
     pub(crate) auth_header: bool,
 }
 
+pub(crate) fn uses_anthropic_model_catalog(provider: &str, api: &str) -> bool {
+    canonical_provider_id(provider) == Some("anthropic") && api == "anthropic-messages"
+}
+
+impl ModelCatalogProviderConfig {
+    pub(crate) fn needs_catalog_credential(&self, native_anthropic: bool) -> bool {
+        (self.auth_header || native_anthropic)
+            && !has_complete_catalog_header(&self.headers, "authorization")
+            && !(native_anthropic && has_complete_catalog_header(&self.headers, "x-api-key"))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedModelCatalogProviderConfig {
+    native_anthropic: bool,
     route: ModelCatalogProviderConfig,
     fallback_api_key: Option<String>,
     deferred_headers: HashMap<String, String>,
@@ -904,7 +917,7 @@ pub(crate) struct PreparedModelCatalogProviderConfig {
 
 impl PreparedModelCatalogProviderConfig {
     pub(crate) fn requires_runtime_api_key(&self) -> bool {
-        self.route.auth_header && !has_complete_custom_authorization_header(&self.route.headers)
+        self.route.needs_catalog_credential(self.native_anthropic)
     }
 
     pub(crate) fn into_route(
@@ -4600,38 +4613,42 @@ fn resolve_headers_with_base(
     resolved
 }
 
-fn has_complete_custom_authorization_header(headers: &HashMap<String, String>) -> bool {
-    let mut authorization_headers = headers
+fn has_complete_catalog_header(headers: &HashMap<String, String>, header: &str) -> bool {
+    let mut matching = headers
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"));
-    let Some((_, value)) = authorization_headers.next() else {
+        .filter(|(name, _)| name.eq_ignore_ascii_case(header));
+    let Some((_, value)) = matching.next() else {
         return false;
     };
-
-    !value.trim().is_empty() && authorization_headers.next().is_none()
+    !value.trim().is_empty() && matching.next().is_none()
 }
 
 fn prepare_model_catalog_headers(
     headers: Option<&HashMap<String, String>>,
     base_dir: Option<&Path>,
+    native_anthropic: bool,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut deferred = headers.cloned().unwrap_or_default();
-    let mut authorization_names = deferred
-        .keys()
-        .filter(|name| name.eq_ignore_ascii_case("Authorization"));
-    let Some(authorization_name) = authorization_names.next().cloned() else {
-        return (HashMap::new(), deferred);
+    let mut resolved = HashMap::new();
+    let auth_names: &[&str] = if native_anthropic {
+        &["authorization", "x-api-key"]
+    } else {
+        &["authorization"]
     };
-    if authorization_names.next().is_some() {
-        return (HashMap::new(), deferred);
+    for auth_name in auth_names {
+        let mut names = deferred
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case(auth_name));
+        let Some(name) = names.next().cloned() else {
+            continue;
+        };
+        if names.next().is_none()
+            && let Some(raw) = deferred.remove(&name)
+            && let Some(value) = resolve_value_with_base(&raw, base_dir)
+        {
+            resolved.insert(name, value);
+        }
     }
-
-    let Some(unresolved_value) = deferred.remove(&authorization_name) else {
-        return (HashMap::new(), deferred);
-    };
-    let resolved = resolve_value_with_base(&unresolved_value, base_dir)
-        .map(|value| HashMap::from([(authorization_name, value)]))
-        .unwrap_or_default();
     (resolved, deferred)
 }
 
@@ -5401,8 +5418,15 @@ fn prepare_model_catalog_provider_config_from_loaded(
     let (_, api, base_url, auth_header) =
         resolved_provider_transport(configured_provider, provider_config);
     let base_dir = models_path.parent();
+    let native_anthropic = uses_anthropic_model_catalog(configured_provider, &api);
     let (headers, deferred_headers) = provider_headers_snapshot.map_or_else(
-        || prepare_model_catalog_headers(provider_config.headers.as_ref(), base_dir),
+        || {
+            prepare_model_catalog_headers(
+                provider_config.headers.as_ref(),
+                base_dir,
+                native_anthropic,
+            )
+        },
         |snapshot| {
             (
                 snapshot
@@ -5414,6 +5438,7 @@ fn prepare_model_catalog_provider_config_from_loaded(
         },
     );
     Ok(Some(PreparedModelCatalogProviderConfig {
+        native_anthropic,
         route: ModelCatalogProviderConfig {
             base_url,
             api,
