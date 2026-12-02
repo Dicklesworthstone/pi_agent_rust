@@ -2239,7 +2239,48 @@ impl RpcTransportClient {
         custom_instructions: Option<&str>,
         on_event: impl FnMut(Value),
     ) -> Result<RpcCompactionResult> {
+        self.compact_in_mode_with_events(
+            ManualCompactionMode::Summary,
+            custom_instructions,
+            on_event,
+        )
+        .await
+    }
+
+    /// Compact with an explicit policy for this request. Aggressive mode
+    /// halves the server's keep-recent window; shake uses the native local
+    /// compactor without a summary model request or credential refresh.
+    /// Extension hooks retain the same veto and replacement authority.
+    pub async fn compact_in_mode(
+        &mut self,
+        mode: ManualCompactionMode,
+        custom_instructions: Option<&str>,
+    ) -> Result<RpcCompactionResult> {
+        self.compact_in_mode_with_events(mode, custom_instructions, |_| {})
+            .await
+    }
+
+    /// Select a manual policy while forwarding progress and extension UI
+    /// events. Await the terminal response after sending an abort through
+    /// [`Self::control_handle`]; progress alone does not acknowledge persistence.
+    pub async fn compact_in_mode_with_events(
+        &mut self,
+        mode: ManualCompactionMode,
+        custom_instructions: Option<&str>,
+        on_event: impl FnMut(Value),
+    ) -> Result<RpcCompactionResult> {
         let mut payload = Map::new();
+        payload.insert(
+            "mode".to_string(),
+            Value::String(
+                match mode {
+                    ManualCompactionMode::Summary => "summary",
+                    ManualCompactionMode::Aggressive => "aggressive",
+                    ManualCompactionMode::Shake => "shake",
+                }
+                .to_string(),
+            ),
+        );
         if let Some(custom_instructions) = custom_instructions {
             payload.insert(
                 "customInstructions".to_string(),
@@ -5807,6 +5848,67 @@ mod tests {
                 payload
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rpc_compaction_policy_methods_preserve_wire_events_and_connection() {
+        let mut client = RpcTransportClient::connect(RpcTransportOptions {
+            binary_path: PathBuf::from("/bin/bash"),
+            args: vec![
+                "-c".to_string(),
+                r#"
+for round in 1 2 3 4; do
+    IFS= read -r -t 5 command || exit 1
+    printf '%s\n' '{"type":"manual_compaction_start"}'
+    printf '%s\n' '{"type":"manual_compaction_end","aborted":false}'
+    printf '{"type":"response","id":"rpc-%s","command":"compact","success":true,"data":{"summary":"retained decisions","firstKeptEntryId":"kept","tokensBefore":4000,"tokensAfter":1000,"details":{"request":%s}}}\n' "$round" "$command"
+done
+IFS= read -r -t 5 query || exit 1
+printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":%s}\n' "$query"
+"#
+                .to_string(),
+            ],
+            cwd: None,
+        })
+        .expect("spawn compaction protocol fixture");
+        for (mode, wire_mode) in [
+            (ManualCompactionMode::Summary, "summary"),
+            (ManualCompactionMode::Aggressive, "aggressive"),
+            (ManualCompactionMode::Shake, "shake"),
+        ] {
+            let mut events = Vec::new();
+            let result = if mode == ManualCompactionMode::Summary {
+                run_async(client.compact_with_events(Some("retain decisions"), |event| {
+                    events.push(event);
+                }))
+            } else {
+                run_async(client.compact_in_mode_with_events(
+                    mode,
+                    Some("retain decisions"),
+                    |event| events.push(event),
+                ))
+            }
+            .expect("policy returns typed terminal result");
+            assert_eq!(result.summary, "retained decisions");
+            assert_eq!(result.tokens_after, 1000);
+            assert_eq!(result.details["request"]["mode"], wire_mode);
+            assert_eq!(
+                result.details["request"]["customInstructions"],
+                "retain decisions",
+            );
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["type"], "manual_compaction_start");
+            assert_eq!(events[1]["type"], "manual_compaction_end");
+        }
+        let result = run_async(client.compact_in_mode(ManualCompactionMode::Shake, None))
+            .expect("nonstreaming policy method");
+        assert_eq!(result.details["request"]["mode"], "shake");
+        assert!(result.details["request"].get("customInstructions").is_none());
+        let probe = run_async(client.request("probe", Map::new()))
+            .expect("terminal responses leave the connection reusable");
+        assert_eq!(probe["id"], "rpc-5");
+        client.shutdown().expect("subprocess shutdown");
     }
 
     #[cfg(unix)]

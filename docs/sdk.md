@@ -237,6 +237,22 @@ retained `AbortHandle`, then keep awaiting the operation after cancellation so
 provider cleanup and any admitted durable save can finish. Manual lifecycle
 events are paired on success, no-op, failure, and cancellation.
 
+For subprocess sessions, `RpcTransportClient::compact_in_mode(mode, instructions)`
+returns a typed `RpcCompactionResult`. Use `ManualCompactionMode::Summary` for
+the normal keep-recent window, `Aggressive` to halve it for this request, or
+`Shake` for local removal of bulky older tool output. Native shake processing
+does not request a model summary or refresh credentials. All modes keep the
+native extension hooks, privacy handling, source checks and durable installation
+boundary. They do not change automatic compaction settings.
+
+`compact_in_mode_with_events(mode, instructions, callback)` also forwards live
+progress and extension UI frames. Existing `compact`, `compact_with_instructions`
+and `compact_with_events` calls select `Summary`. Retain a cloned
+`control_handle()` before starting the operation so another task can send
+`abort()`; continue awaiting its terminal response after cancellation.
+An unavailable cut or skipped pass returns the RPC error after paired progress
+events, matching the existing subprocess compaction contract.
+
 For an in-process controlled turn, its `SessionControlHandle` can insert one
 `insert_yield_barrier()`. Input already admitted runs before the barrier; later
 input remains in the mailbox. Await the controlled turn, check

@@ -21,8 +21,8 @@ use crate::auth::AuthStorage;
 #[cfg(test)]
 use crate::compaction::prepare_compaction;
 use crate::compaction::{
-    CompactionPreparation, ResolvedCompactionSettings, compact, compact_auto,
-    compaction_details_to_value,
+    CompactionPreparation, ManualCompactionMode, ResolvedCompactionSettings, compact,
+    compact_auto, compaction_details_to_value,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -202,6 +202,23 @@ fn parse_streaming_behavior(value: Option<&Value>) -> Result<Option<StreamingBeh
         "steer" => Ok(Some(StreamingBehavior::Steer)),
         "follow-up" | "followUp" | "follow_up" => Ok(Some(StreamingBehavior::FollowUp)),
         _ => Err(Error::validation(format!("Invalid streamingBehavior: {s}"))),
+    }
+}
+
+fn parse_manual_compaction_mode(parsed: &Value) -> Result<ManualCompactionMode> {
+    match parsed.get("mode") {
+        None => Ok(ManualCompactionMode::Summary),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "summary" => Ok(ManualCompactionMode::Summary),
+            "aggressive" => Ok(ManualCompactionMode::Aggressive),
+            "shake" => Ok(ManualCompactionMode::Shake),
+            _ => Err(Error::validation(
+                "Compaction mode must be summary, aggressive, or shake",
+            )),
+        },
+        Some(_) => Err(Error::validation(
+            "Compaction mode must be a string: summary, aggressive, or shake",
+        )),
     }
 }
 
@@ -464,7 +481,8 @@ fn command_payload_can_advance_rpc_session(
         "set_session_name" => parsed.get("name").and_then(Value::as_str).is_some(),
         "bash" => parsed.get("command").and_then(Value::as_str).is_some(),
         "compact" => {
-            parse_optional_u32_field(parsed, "reserveTokens").is_ok()
+            parse_manual_compaction_mode(parsed).is_ok()
+                && parse_optional_u32_field(parsed, "reserveTokens").is_ok()
                 && parse_optional_u32_field(parsed, "keepRecentTokens").is_ok()
         }
         "handoff" => parse_handoff_focus(parsed).is_ok(),
@@ -2207,8 +2225,9 @@ fn run_rpc_manual_compaction(
     client_cx: AgentCx,
     session: Arc<Mutex<AgentSession>>,
     id: Option<String>,
+    mode: ManualCompactionMode,
     custom_instructions: Option<String>,
-    settings: ResolvedCompactionSettings,
+    mut settings: ResolvedCompactionSettings,
     out_tx: std::sync::mpsc::SyncSender<String>,
     output: RpcOutput,
     is_compacting: Arc<AtomicBool>,
@@ -2216,11 +2235,16 @@ fn run_rpc_manual_compaction(
     abort_handle_slot: Arc<Mutex<Option<AbortHandle>>>,
 ) -> impl Future<Output = ()> {
     let event_tx = out_tx.clone();
+    let progress_mode = match mode {
+        ManualCompactionMode::Summary => None,
+        ManualCompactionMode::Aggressive => Some("aggressive".to_string()),
+        ManualCompactionMode::Shake => Some("shake".to_string()),
+    };
     let progress = ManualCompactionProgress::start(
         move |event| {
             let _ = event_tx.send(output.event_line(&event));
         },
-        None,
+        progress_mode,
     );
     let mut completion = RpcManualCompactionCompletion {
         id,
@@ -2284,6 +2308,11 @@ fn run_rpc_manual_compaction(
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>();
+                // Match the native manual policy without changing automatic
+                // configuration. An explicit token override is the base window.
+                if mode == ManualCompactionMode::Aggressive {
+                    settings.keep_recent_tokens /= 2;
+                }
                 // The automatic setting does not disable an explicit request.
                 let Some(prep) =
                     crate::compaction::prepare_manual_compaction(&path_entries, settings)
@@ -2356,21 +2385,28 @@ fn run_rpc_manual_compaction(
                             true,
                         )
                     } else {
-                        let mut stream_options = guard.agent.stream_options().clone();
-                        guard.refresh_compaction_credential(&mut stream_options)?;
                         let privacy = guard.agent.compaction_privacy();
-                        let compact = compact(
-                            prep,
-                            guard.agent.provider(),
-                            &stream_options,
-                            custom_instructions.as_deref(),
-                            &privacy,
-                        );
-                        let cancelled = abort_signal.wait();
-                        futures::pin_mut!(compact, cancelled);
-                        let result_data = match futures::future::select(cancelled, compact).await {
-                            futures::future::Either::Left(_) => return Err(Error::Aborted),
-                            futures::future::Either::Right((result, _)) => result?,
+                        let result_data = if mode == ManualCompactionMode::Shake {
+                            // This path remains usable without provider credentials
+                            // or a working summary service. The native renderer
+                            // owns privacy, tool-tail and prior-summary handling.
+                            crate::compaction::compact_shake(prep, &privacy)
+                        } else {
+                            let mut stream_options = guard.agent.stream_options().clone();
+                            guard.refresh_compaction_credential(&mut stream_options)?;
+                            let compact = compact(
+                                prep,
+                                guard.agent.provider(),
+                                &stream_options,
+                                custom_instructions.as_deref(),
+                                &privacy,
+                            );
+                            let cancelled = abort_signal.wait();
+                            futures::pin_mut!(compact, cancelled);
+                            match futures::future::select(cancelled, compact).await {
+                                futures::future::Either::Left(_) => return Err(Error::Aborted),
+                                futures::future::Either::Right((result, _)) => result?,
+                            }
                         };
                         let details_value = compaction_details_to_value(&result_data.details)?;
                         let details_value = match result_data.snap_payload.as_ref() {
@@ -6069,6 +6105,13 @@ async fn run_with_input(
             }
 
             "compact" => {
+                let mode = match parse_manual_compaction_mode(&parsed) {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "compact", &err));
+                        continue;
+                    }
+                };
                 let custom_instructions = parsed
                     .get("customInstructions")
                     .and_then(Value::as_str)
@@ -6123,6 +6166,7 @@ async fn run_with_input(
                     cx.clone(),
                     Arc::clone(&session),
                     id,
+                    mode,
                     custom_instructions,
                     settings,
                     out_tx.clone(),
@@ -20410,6 +20454,220 @@ mod tests {
     }
 
     #[test]
+    fn rpc_manual_compaction_modes_preserve_native_tail_and_commit_the_selected_policy() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for (mode, first_retained_turn, provider_calls) in [
+                (None, 1, 1),
+                (Some("summary"), 1, 1),
+                (Some("aggressive"), 2, 1),
+                (Some("shake"), 1, 0),
+            ] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut stored = Session::create_with_dir(Some(directory.path().join("sessions")));
+                let mut user_ids = Vec::new();
+                // Each authored turn includes an image (1200 estimated tokens).
+                // A 3600-token override retains three turns. Aggressive halves
+                // it once to retain two; a second halving would retain only one.
+                for turn in 0..4 {
+                    user_ids.push(stored.append_message(SessionMessage::User {
+                        content: UserContent::Blocks(vec![
+                            ContentBlock::Text(TextContent::new(format!("authored turn {turn}"))),
+                            ContentBlock::Image(ImageContent {
+                                data: "aW1hZ2U=".to_string(),
+                                mime_type: "image/png".to_string(),
+                            }),
+                        ]),
+                        timestamp: Some(0),
+                    }));
+                    if turn == 0 {
+                        stored.append_message(SessionMessage::Assistant {
+                            message: AssistantMessage {
+                                content: vec![ContentBlock::ToolCall(crate::model::ToolCall {
+                                    id: "older-read".to_string(),
+                                    name: "read".to_string(),
+                                    arguments: json!({"path":"notes.txt"}),
+                                    thought_signature: None,
+                                })],
+                                stop_reason: StopReason::ToolUse,
+                                ..AssistantMessage::default()
+                            },
+                        });
+                        stored.append_message(SessionMessage::ToolResult {
+                            tool_call_id: "older-read".to_string(),
+                            tool_name: "read".to_string(),
+                            content: vec![ContentBlock::Text(TextContent::new(
+                                "bulky source evidence\n".repeat(1000),
+                            ))],
+                            details: None,
+                            is_error: false,
+                            timestamp: Some(0),
+                        });
+                    }
+                    stored.append_message(SessionMessage::Assistant {
+                        message: AssistantMessage {
+                            content: vec![ContentBlock::Text(TextContent::new(format!(
+                                "completed turn {turn}"
+                            )))],
+                            stop_reason: StopReason::Stop,
+                            ..AssistantMessage::default()
+                        },
+                    });
+                }
+                let original = stored.to_messages_for_current_path();
+                let tail = serde_json::to_value(&original[original.len() - 2..]).unwrap();
+                stored.save().await.expect("save original session");
+                let path = stored.path.clone().expect("session path");
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let provider = Arc::new(OrderedCompactionProvider {
+                    requests: Arc::clone(&requests),
+                    // Shake must work even when the summarizer would fail.
+                    summary: (mode != Some("shake")).then(|| "retained decisions".to_string()),
+                });
+                let session = handoff_agent_session(stored, true, provider);
+                let mut options =
+                    build_test_rpc_options(&runtime_handle, directory.path().join("auth.json"));
+                options.config.compaction = Some(crate::config::CompactionSettings {
+                    enabled: Some(false),
+                    keep_recent_tokens: Some(12_000),
+                    ..Default::default()
+                });
+                let mut request =
+                    json!({"id":"policy","type":"compact","keepRecentTokens":3600});
+                if let Some(mode) = mode {
+                    request["mode"] = json!(mode);
+                }
+                let (in_tx, in_rx) = mpsc::channel(4);
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), request.to_string())
+                    .await
+                    .unwrap();
+                drop(in_tx);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+                Box::pin(run(session, options, in_rx, out_tx))
+                    .await
+                    .expect("EOF drains policy request");
+                let frames = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect::<Vec<_>>();
+                assert_eq!(frames.len(), 3, "{mode:?}");
+                assert_eq!(frames[0]["type"], "manual_compaction_start");
+                assert_eq!(
+                    frames[0].get("mode").and_then(Value::as_str),
+                    mode.filter(|mode| *mode != "summary"),
+                );
+                assert_ok(&frames[2], "compact");
+                assert_eq!(frames[1]["result"], frames[2]["data"]);
+                assert_eq!(requests.lock().unwrap().len(), provider_calls, "{mode:?}");
+                assert_eq!(
+                    frames[2]["data"]["firstKeptEntryId"],
+                    user_ids[first_retained_turn],
+                    "{mode:?}",
+                );
+                if mode == Some("shake") {
+                    assert_eq!(frames[2]["data"]["details"]["mode"], "shake");
+                    let summary = frames[2]["data"]["summary"].as_str().unwrap();
+                    assert!(summary.contains("authored turn 0"));
+                    assert!(summary.contains("bytes dropped"));
+                    assert!(!summary.contains("bulky source evidence"));
+                }
+                let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+                let active = reopened.to_messages_for_current_path();
+                assert_eq!(
+                    serde_json::to_value(&active[active.len() - 2..]).unwrap(),
+                    tail,
+                    "latest native turn must survive {mode:?} verbatim",
+                );
+                let compactions = reopened
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        SessionEntry::Compaction(entry) => Some(entry),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(compactions.len(), 1);
+                assert_eq!(
+                    compactions[0].first_kept_entry_id,
+                    user_ids[first_retained_turn],
+                );
+                assert_eq!(
+                    compactions[0].summary,
+                    frames[2]["data"]["summary"].as_str().unwrap(),
+                );
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_manual_compaction_rejects_invalid_modes_before_admission() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let directory = tempfile::tempdir().unwrap();
+            let session =
+                handoff_agent_session(Session::in_memory(), false, Arc::new(NoopProvider));
+            let options =
+                build_test_rpc_options(&runtime_handle, directory.path().join("auth.json"));
+            let invalid = [
+                json!(null),
+                json!(1),
+                json!(false),
+                json!({}),
+                json!([]),
+                json!("Shake"),
+                json!("unknown"),
+            ];
+            let (in_tx, in_rx) = mpsc::channel(16);
+            for (index, mode) in invalid.iter().enumerate() {
+                let request =
+                    json!({"id":format!("bad-{index}"),"type":"compact","mode":mode});
+                assert!(!command_payload_can_advance_rpc_session(
+                    "compact", &request, None,
+                ));
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), request.to_string())
+                    .await
+                    .unwrap();
+            }
+            in_tx
+                .send(
+                    &asupersync::Cx::for_testing(),
+                    json!({"id":"valid","type":"compact","mode":"shake"}).to_string(),
+                )
+                .await
+                .unwrap();
+            drop(in_tx);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+            Box::pin(run(session, options, in_rx, out_tx)).await.unwrap();
+            let frames = out_rx
+                .try_iter()
+                .map(|line| parse_response(&line))
+                .collect::<Vec<_>>();
+            assert_eq!(frames.len(), invalid.len() + 3);
+            for (index, frame) in frames[..invalid.len()].iter().enumerate() {
+                assert_err(frame, "compact");
+                assert_eq!(frame["id"], format!("bad-{index}"));
+                assert!(frame["error"].as_str().unwrap().contains("Compaction mode"));
+            }
+            assert_eq!(
+                frames[invalid.len()],
+                json!({"type":"manual_compaction_start","mode":"shake"}),
+            );
+            assert_eq!(frames[invalid.len() + 1]["skipped"], true);
+            assert_eq!(frames[invalid.len() + 2]["id"], "valid");
+        }));
+    }
+
+    #[test]
     fn rpc_manual_compaction_progress_precedes_durable_result_and_drains_eof() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
@@ -20568,7 +20826,13 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for mode in ["cancel", "replace", "bridge", "mutate", "save-failure"] {
+            for (mode, compaction_mode) in ["cancel", "replace", "bridge", "mutate", "save-failure"]
+                .into_iter()
+                .flat_map(|mode| {
+                    [ManualCompactionMode::Summary, ManualCompactionMode::Shake]
+                        .map(|compaction_mode| (mode, compaction_mode))
+                })
+            {
                 let temp = tempfile::tempdir().unwrap();
                 let extension_path = temp.path().join("manual-compaction.mjs");
                 std::fs::write(
@@ -20659,6 +20923,7 @@ mod tests {
                         AgentCx::for_testing(),
                         Arc::clone(&session),
                         Some(mode.to_string()),
+                        compaction_mode,
                         Some("keep the unresolved decision".to_string()),
                         ResolvedCompactionSettings {
                             keep_recent_tokens: 1,
@@ -20769,7 +21034,14 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for skip in [true, false] {
+            for (mode, skip) in [
+                ManualCompactionMode::Summary,
+                ManualCompactionMode::Aggressive,
+                ManualCompactionMode::Shake,
+            ]
+            .into_iter()
+            .flat_map(|mode| [true, false].map(|skip| (mode, skip)))
+            {
                 let temp = tempfile::tempdir().unwrap();
                 let mut stored = if skip {
                     Session::in_memory()
@@ -20794,6 +21066,7 @@ mod tests {
                     AgentCx::for_testing(),
                     Arc::clone(&session),
                     Some("manual".to_string()),
+                    mode,
                     None,
                     ResolvedCompactionSettings {
                         keep_recent_tokens: 1,
@@ -20843,6 +21116,7 @@ mod tests {
             AgentCx::for_testing(),
             Arc::new(asupersync::sync::Mutex::new(session)),
             Some("not-polled".to_string()),
+            ManualCompactionMode::Summary,
             None,
             ResolvedCompactionSettings::default(),
             out_tx,
@@ -20873,12 +21147,22 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for boundary in [
-                "outer session",
-                "stored session",
-                "provider",
-                "session actions",
-            ] {
+            for (mode, boundary) in [
+                ManualCompactionMode::Summary,
+                ManualCompactionMode::Aggressive,
+                ManualCompactionMode::Shake,
+            ]
+            .into_iter()
+            .flat_map(|mode| {
+                [
+                    "outer session",
+                    "stored session",
+                    "provider",
+                    "session actions",
+                ]
+                .map(|boundary| (mode, boundary))
+            })
+            {
                 let directory = tempfile::tempdir().expect("session directory");
                 let mut stored = seed_auto_compaction_session(Session::create_with_dir(Some(
                     directory.path().join("sessions"),
@@ -20947,6 +21231,7 @@ mod tests {
                     AgentCx::for_testing(),
                     Arc::clone(&session),
                     Some("cancelled-maintenance".to_string()),
+                    mode,
                     None,
                     ResolvedCompactionSettings {
                         enabled: false,
@@ -20974,8 +21259,10 @@ mod tests {
                 assert!(abort_slot.try_lock().expect("cleared abort slot").is_none());
                 assert_eq!(
                     requests.lock().expect("provider requests").len(),
-                    usize::from(boundary == "session actions"),
-                    "{boundary}",
+                    usize::from(
+                        boundary == "session actions" && mode != ManualCompactionMode::Shake,
+                    ),
+                    "{boundary} ({mode:?})",
                 );
                 drop(held_outer);
                 drop(held_store);

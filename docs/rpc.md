@@ -386,7 +386,7 @@ in-memory content; session resume still hydrates saved sidecar payloads.
 - **export_html**: Export conversation.
   - Params: `outputPath`.
 - **compact**: Trigger context compaction.
-  - Params: `customInstructions` (optional), `reserveTokens` (optional), `keepRecentTokens` (optional).
+  - Params: `mode` (optional: `summary`, `aggressive`, or `shake`), `customInstructions` (optional), `reserveTokens` (optional), `keepRecentTokens` (optional).
 - **handoff**: Generate and durably install a continuation brief in this session.
   - Params: `focus` (optional string, at most 4096 UTF-8 bytes, no NUL).
 - **fork**: Fork from a message.
@@ -491,11 +491,33 @@ plan context; unrelated system instructions are retained.
 {"id":"compact-1","type":"compact","customInstructions":"Retain the decisions and unresolved failures"}
 ```
 
+The optional `mode` selects the policy for this request:
+
+| Mode | Behavior |
+|------|----------|
+| `summary` (default) | Summarize older context with the effective keep-recent window. |
+| `aggressive` | Summarize with half that window, retaining the latest authored turn and safe tool boundaries. |
+| `shake` | Keep older conversation text and replace bulky tool results with stubs using the native local compactor. |
+
+`keepRecentTokens`, when supplied, is the base window before aggressive mode
+halves it. None of these choices changes the session's automatic settings.
+Native shake processing does not refresh credentials or call a summary model,
+so it remains usable when that service is unavailable. Extension hooks still
+receive `customInstructions` and can veto or replace the compaction; a hook
+that explicitly calls a provider owns that additional work.
+
+```json
+{"id":"shake-1","type":"compact","mode":"shake"}
+```
+
+Unknown modes and non-string values, including `null`, are rejected before
+admitting maintenance or changing the session.
+
 An admitted `compact` request emits exactly one `manual_compaction_start` and
 one `manual_compaction_end`, followed by its terminal `compact` response. This
 pair is also emitted when there is too little history to compact. Rejected
-requests, such as a request while the agent is busy or invalid token overrides,
-do not start progress. Manual requests remain available when automatic
+requests, such as a request while the agent is busy, an invalid mode, or invalid
+token overrides, do not start progress. Manual requests remain available when automatic
 compaction is disabled and do not emit automatic compaction events.
 
 ```json
@@ -520,9 +542,12 @@ input drains an admitted request through its final response.
 
 The SDK exposes the same progress through session subscribers and the
 callback passed to `AgentSessionHandle::compact` or `shake`. A shake start has
-`mode: "shake"`; a normal compaction start omits `mode`. Subprocess clients can
-use `RpcTransportClient::compact_with_events` and send cancellation through
-`control_handle().abort()` while continuing to poll the compaction request.
+`mode: "shake"`, and an aggressive start has `mode: "aggressive"`; a summary
+start omits `mode`. Subprocess clients can use
+`RpcTransportClient::compact_in_mode_with_events(ManualCompactionMode::Shake, None, callback)`
+or `compact_with_events` for the default summary policy. Send cancellation
+through `control_handle().abort()` while continuing to poll the compaction
+request.
 
 ### In-place handoff
 
