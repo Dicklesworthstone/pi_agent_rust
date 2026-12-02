@@ -1323,11 +1323,19 @@ for line_number, line in enumerate(artifact_path.read_text(encoding="utf-8").spl
     if not binary.is_absolute():
         raise SystemExit(f"line {line_number}: binary_path must be absolute")
     binary_parent = binary.parent
-    executable_profile_from_path = (
-        binary_parent.parent.name
-        if binary_parent.name in {"deps", "examples"}
-        else binary_parent.name
-    )
+    binary_parts = binary.parts
+    if binary_parent.name in {"deps", "examples"}:
+        executable_profile_from_path = binary_parent.parent.name
+    elif (
+        binary_parent.name == "out"
+        and len(binary_parts) >= 6
+        and re.fullmatch(r"[0-9a-f]{16}", binary_parts[-3]) is not None
+        and re.fullmatch(r"[A-Za-z0-9_-]+", binary_parts[-4]) is not None
+        and binary_parts[-5] == "build"
+    ):
+        executable_profile_from_path = binary_parts[-6]
+    else:
+        executable_profile_from_path = binary_parent.name
     if executable_profile_from_path != expected_profile:
         raise SystemExit(
             f"line {line_number}: binary path does not identify profile {expected_profile}"
@@ -2749,13 +2757,25 @@ for index, record in enumerate(records, start=1):
     claimed_sha256 = record.get("binary_sha256")
     config_hash = record.get("config_hash")
     claimed_parts = Path(claimed_path).parts if isinstance(claimed_path, str) else ()
+    claimed_name_match = (
+        re.fullmatch(r"pijs_workload-([0-9a-f]{16})", Path(claimed_path).name)
+        if isinstance(claimed_path, str)
+        else None
+    )
+    claimed_disambiguator = claimed_name_match.group(1) if claimed_name_match else None
+    valid_cargo_layout = claimed_disambiguator is not None and (
+        (len(claimed_parts) >= 3 and claimed_parts[-3:-1] == ("perf", "deps"))
+        or (
+            len(claimed_parts) >= 6
+            and claimed_parts[-6:-1]
+            == ("perf", "build", "pi_agent_rust", claimed_disambiguator, "out")
+        )
+    )
     if (
         not isinstance(claimed_path, str)
         or not Path(claimed_path).is_absolute()
         or any(part in {"", ".", ".."} for part in Path(claimed_path).parts)
-        or re.fullmatch(r"pijs_workload-[0-9a-f]{16}", Path(claimed_path).name) is None
-        or len(claimed_parts) < 3
-        or claimed_parts[-3:-1] != ("perf", "deps")
+        or not valid_cargo_layout
         or not isinstance(claimed_sha256, str)
         or re.fullmatch(r"[0-9a-f]{64}", claimed_sha256) is None
         or not isinstance(config_hash, str)

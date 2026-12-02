@@ -1079,17 +1079,55 @@ pub fn benchmark_provenance_config_hash(provenance: &BenchmarkProvenance<'_>) ->
     crate::package_manager::hex_encode(&hasher.finalize())
 }
 
+fn is_cargo_metadata_hash(segment: &str) -> bool {
+    segment.len() == 16
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn is_cargo_package_dir(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 /// Attempts to derive the Cargo profile from an executable artifact layout.
 ///
 /// This works with both the default `target/` directory and arbitrary
-/// `CARGO_TARGET_DIR` values. Example/test artifacts live one level below the
-/// profile in `examples/` or `deps/`; ordinary binaries live directly below it.
+/// `CARGO_TARGET_DIR` values. Legacy example/test artifacts live one level
+/// below the profile in `examples/` or `deps/`; Cargo `build.build-dir`
+/// artifacts (Rust 1.98+) live under `<profile>/build/<pkg>/<16-hex>/out/`;
+/// ordinary binaries live directly below `<profile>/`.
 #[must_use]
 pub fn profile_from_target_path(path: &Path) -> Option<String> {
     let artifact_parent = path.parent()?;
     let artifact_parent_name = artifact_parent.file_name()?.to_str()?;
     let profile_dir = if matches!(artifact_parent_name, "deps" | "examples") {
         artifact_parent.parent()?
+    } else if artifact_parent_name == "out" {
+        artifact_parent
+            .parent()
+            .filter(|hash_dir| {
+                hash_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_cargo_metadata_hash)
+            })
+            .and_then(Path::parent)
+            .filter(|pkg_dir| {
+                pkg_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_cargo_package_dir)
+            })
+            .and_then(Path::parent)
+            .filter(|build_dir| {
+                build_dir.file_name().and_then(|name| name.to_str()) == Some("build")
+            })
+            .and_then(Path::parent)
+            .unwrap_or(artifact_parent)
     } else {
         artifact_parent
     };
@@ -1616,6 +1654,44 @@ mod tests {
     fn profile_from_target_path_supports_arbitrary_cargo_target_dir() {
         let path = Path::new("/tmp/pi-build/perf/examples/pijs_workload");
         assert_eq!(profile_from_target_path(path).as_deref(), Some("perf"));
+    }
+
+    #[test]
+    fn profile_from_target_path_detects_cargo_build_dir_layout_and_rejects_forged_out_dirs() {
+        assert_eq!(
+            profile_from_target_path(Path::new(
+                "/data/projects/pi_agent_rust/.rch-target-hz3-pool-abc/perf/build/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90"
+            ))
+            .as_deref(),
+            Some("perf")
+        );
+        assert_eq!(
+            profile_from_target_path(Path::new(
+                "/tmp/repo/target/x86_64-unknown-linux-gnu/perf/build/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90"
+            ))
+            .as_deref(),
+            Some("perf")
+        );
+        assert_eq!(
+            profile_from_target_path(Path::new(
+                "/tmp/repo/target/debug/build/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90"
+            ))
+            .as_deref(),
+            Some("debug")
+        );
+        // Forged or malformed `out/` layouts must not escalate to `perf`.
+        for forged in [
+            "/tmp/repo/perf/out/pijs_workload",
+            "/tmp/repo/perf/build/pi_agent_rust/not16hex/out/pijs_workload-e128b87d788c3d90",
+            "/tmp/repo/perf/build/pi_agent_rust/E128B87D788C3D90/out/pijs_workload-e128b87d788c3d90",
+            "/tmp/repo/perf/other/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90",
+        ] {
+            assert_eq!(
+                profile_from_target_path(Path::new(forged)).as_deref(),
+                Some("out"),
+                "forged path must remain `out`: {forged}"
+            );
+        }
     }
 
     #[test]

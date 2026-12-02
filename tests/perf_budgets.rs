@@ -3550,19 +3550,40 @@ fn require_pijs_perf_binary_path(record: &Value) -> Result<(), String> {
     let cargo_bench_name = binary_name
         .and_then(|name| name.strip_prefix("pijs_workload-"))
         .is_some_and(|disambiguator| {
-            disambiguator.len() == 16
+            let valid_hash = disambiguator.len() == 16
                 && disambiguator
                     .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                && path
-                    .parent()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            if !valid_hash {
+                return false;
+            }
+            let parent = path.parent();
+            let in_deps = parent.and_then(Path::file_name).and_then(OsStr::to_str) == Some("deps");
+            let in_build_out = parent.and_then(Path::file_name).and_then(OsStr::to_str)
+                == Some("out")
+                && parent
+                    .and_then(Path::parent)
                     .and_then(Path::file_name)
                     .and_then(OsStr::to_str)
-                    == Some("deps")
+                    == Some(disambiguator)
+                && parent
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str)
+                    == Some("pi_agent_rust")
+                && parent
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str)
+                    == Some("build");
+            in_deps || in_build_out
         });
     if binary_name != Some("pijs_workload") && !cargo_bench_name {
         return Err(format!(
-            "binary_path must identify the pijs_workload executable or its CargoBench perf/deps artifact (observed={binary_path:?})"
+            "binary_path must identify the pijs_workload executable or its CargoBench perf/deps or perf/build artifact (observed={binary_path:?})"
         ));
     }
     let derived_profile = profile_from_target_path(path);
@@ -5462,6 +5483,42 @@ fn pijs_gate_reader_derives_perf_profile_from_binary_path() {
                 && failure.detail.contains(expected_error)
         }));
     }
+}
+
+#[test]
+fn pijs_gate_reader_accepts_cargo_build_dir_layout_and_rejects_mismatched_hash() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let artifact_path = tmp.path().join("target/perf/perf/pijs_workload_perf.jsonl");
+    let valid_bin = tmp.path().join(
+        "target/perf/build/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90",
+    );
+    let mut rec_one = valid_pijs_gate_record(tmp.path(), 1);
+    let mut rec_ten = valid_pijs_gate_record(tmp.path(), 10);
+    retarget_pijs_record(&mut rec_one, &valid_bin, b"pijs-build-dir-binary");
+    retarget_pijs_record(&mut rec_ten, &valid_bin, b"pijs-build-dir-binary");
+    write_pijs_workload_records(&artifact_path, &[rec_one, rec_ten]);
+    let failures = evaluate_pijs_workload_gate_contract(tmp.path(), DEFAULT_MAX_ARTIFACT_AGE_HOURS);
+    assert!(
+        failures.is_empty(),
+        "canonical Cargo build-dir perf binary must pass gate contract: {failures:?}"
+    );
+
+    // Mismatched hash directory vs binary disambiguator must fail closed.
+    let mismatched_bin = tmp.path().join(
+        "target/perf/build/pi_agent_rust/aaaaaaaaaaaaaaaa/out/pijs_workload-bbbbbbbbbbbbbbbb",
+    );
+    let mut bad_one = valid_pijs_gate_record(tmp.path(), 1);
+    let mut bad_ten = valid_pijs_gate_record(tmp.path(), 10);
+    retarget_pijs_record(&mut bad_one, &mismatched_bin, b"pijs-mismatched");
+    retarget_pijs_record(&mut bad_ten, &mismatched_bin, b"pijs-mismatched");
+    write_pijs_workload_records(&artifact_path, &[bad_one, bad_ten]);
+    let bad_failures =
+        evaluate_pijs_workload_gate_contract(tmp.path(), DEFAULT_MAX_ARTIFACT_AGE_HOURS);
+    assert!(bad_failures.iter().any(|failure| {
+        failure
+            .detail
+            .contains("must identify the pijs_workload executable")
+    }));
 }
 
 #[test]
