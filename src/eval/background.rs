@@ -105,31 +105,23 @@ impl Progress {
                 let output = serde_json::from_value(projected.clone())?;
                 Ok((output, privacy, projected))
             });
-        match screened {
-            Ok((output, privacy, projected)) => {
-                if crate::jobs::publish_owned_task_progress(
-                    &self.session,
-                    &self.job,
-                    output,
-                    &privacy,
-                )
+        if let Ok((output, privacy, projected)) = screened {
+            if crate::jobs::publish_owned_task_progress(&self.session, &self.job, output, &privacy)
                 .is_ok()
-                {
-                    *self
-                        .last
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(projected);
-                }
-            }
-            Err(_) => {
-                // A refused new preview must not leave an older preview
-                // appearing current if the task subsequently stops.
-                let _ = crate::jobs::clear_owned_task_progress(&self.session, &self.job);
+            {
                 *self
                     .last
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(projected);
             }
+        } else {
+            // A refused new preview must not leave an older preview
+            // appearing current if the task subsequently stops.
+            let _ = crate::jobs::clear_owned_task_progress(&self.session, &self.job);
+            *self
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
 }

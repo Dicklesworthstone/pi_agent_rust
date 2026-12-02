@@ -3828,7 +3828,7 @@ fn plan_model_ownership_follows_sdk_branches_and_keeps_append_controls() {
                 state.plan_models.synchronize(handle, &allowed, root.path(), &cx, false).await.unwrap();
                 assert_eq!(handle.model().1, if deferred && navigation != "append" { PRIMARY_MODEL } else { FALLBACK_MODEL }, "deferred selection survives only the original context");
                 let exited = handle.exit_plan_mode(&cx).await.unwrap();
-                assert_eq!(exited.mode, crate::plan::PlanMode::Normal);
+                assert_eq!(exited.mode, crate::plan::PlanMode::Off);
                 assert!(!matches!(
                     exited.persistence,
                     crate::plan::PlanPersistence::Unconfirmed { .. }
@@ -3902,7 +3902,7 @@ fn prompt_cancellation_retires_a_blocked_plan_model_restore_without_losing_its_o
             planning::initialize_models(&mut guard, &cx).await.unwrap();
             let handle = guard.agent_session.as_mut().unwrap();
             let exited = handle.exit_plan_mode(&cx).await.unwrap();
-            assert_eq!(exited.mode, crate::plan::PlanMode::Normal);
+            assert_eq!(exited.mode, crate::plan::PlanMode::Off);
             assert!(!matches!(
                 exited.persistence,
                 crate::plan::PlanPersistence::Unconfirmed { .. }

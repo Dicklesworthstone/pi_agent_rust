@@ -380,9 +380,13 @@ fn retained_host_rechecks_owner_after_suspended_approval() -> Result<()> {
         runtime().block_on(async {
             let (owner, host) = retain(agent.as_ref().expect("live owner")).await?;
             let pending = Box::pin(host.call_tool(call("probe", json!({})), &owner));
-            let pending = match select(pending, Box::pin(approval_gate.wait_entered())).await {
-                Either::Right(((), pending)) => pending,
-                Either::Left(_) => panic!("dispatch completed before its approval gate"),
+            let Either::Right(((), pending)) =
+                select(pending, Box::pin(approval_gate.wait_entered())).await
+            else {
+                return Err(Error::tool(
+                    "eval",
+                    "dispatch completed before its approval gate",
+                ));
             };
             assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
             match mutation {
@@ -439,9 +443,12 @@ fn retained_host_rejects_approval_from_before_a_live_policy_tightening() -> Resu
     runtime().block_on(async {
         let (owner, host) = retain(&agent).await?;
         let pending = Box::pin(host.call_tool(call("probe", json!({})), &owner));
-        let pending = match select(pending, Box::pin(gate.wait_entered())).await {
-            Either::Right(((), pending)) => pending,
-            Either::Left(_) => panic!("dispatch completed before its approval gate"),
+        let Either::Right(((), pending)) = select(pending, Box::pin(gate.wait_entered())).await
+        else {
+            return Err(Error::tool(
+                "eval",
+                "dispatch completed before its approval gate",
+            ));
         };
         approval.set_mode(ApprovalMode::AlwaysAsk);
         gate.release();
@@ -522,9 +529,13 @@ fn retained_host_reads_new_vault_discoveries_before_progress_and_final_output() 
         assert_eq!(admitted_privacy.project_inputs(&[raw])?, vec![raw]);
         let pending =
             Box::pin(host.call_tool(call("probe", json!({"value":raw, "pause":true})), &owner));
-        let pending = match select(pending, Box::pin(probe.suspension.wait_entered())).await {
-            Either::Right(((), pending)) => pending,
-            Either::Left(_) => panic!("dispatch completed before its tool gate"),
+        let Either::Right(((), pending)) =
+            select(pending, Box::pin(probe.suspension.wait_entered())).await
+        else {
+            return Err(Error::tool(
+                "eval",
+                "dispatch completed before its tool gate",
+            ));
         };
         agent.secrets_transform_outbound_text(&format!("API_KEY={raw}"))?;
         let placeholder = agent.mask_secrets_text(raw);

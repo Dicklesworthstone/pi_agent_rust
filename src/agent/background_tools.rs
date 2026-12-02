@@ -227,15 +227,12 @@ impl OwnedHost {
         crate::agent_cx::AgentCx::for_current_or_request()
             .checkpoint()
             .map_err(|_| Error::tool("eval", "EVAL_CANCELLED: background tool stopped"))?;
-        let current = match self.scope.session_id().await {
-            Ok(current) => current,
-            Err(_) => {
-                self.lease.stop();
-                return Err(Error::tool(
-                    "eval",
-                    "EVAL_SESSION_UNAVAILABLE: background host owner is unavailable",
-                ));
-            }
+        let Ok(current) = self.scope.session_id().await else {
+            self.lease.stop();
+            return Err(Error::tool(
+                "eval",
+                "EVAL_SESSION_UNAVAILABLE: background host owner is unavailable",
+            ));
         };
         self.lease.check()?;
         if current != self.expected_session

@@ -1148,7 +1148,7 @@ mod tests {
         let session = CellSession::new(scope.clone(), "a".into());
         let result = run(wait_in_session(
             &owner,
-            Instant::now() + Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_secs(5)),
             &session,
             async {
                 scope.bind(std::sync::Arc::new(|| Box::pin(async { Some("b".into()) })));
@@ -1159,7 +1159,7 @@ mod tests {
         let started = std::cell::Cell::new(false);
         let result = run(wait_in_session(
             &owner,
-            Instant::now() + Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_secs(5)),
             &session,
             async {
                 started.set(true);
@@ -1178,7 +1178,7 @@ mod tests {
         let started = std::cell::Cell::new(false);
         let result = run(wait_in_session(
             &owner,
-            Instant::now() + Duration::from_millis(30),
+            Some(Instant::now() + Duration::from_millis(30)),
             &session,
             async {
                 started.set(true);
@@ -1189,7 +1189,7 @@ mod tests {
         run(async {
             let mut waiting = Box::pin(wait_in_session(
                 &owner,
-                Instant::now() + Duration::from_secs(60),
+                Some(Instant::now() + Duration::from_secs(60)),
                 &session,
                 async {
                     started.set(true);
