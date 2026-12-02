@@ -4,7 +4,7 @@
 use std::io::{self, IsTerminal, Write};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum TerminalStatus {
+pub enum TerminalStatus {
     #[default]
     Idle,
     Working,
@@ -30,23 +30,23 @@ impl TerminalStatus {
 }
 
 #[derive(Default)]
-pub(crate) struct ProgramStatus {
+pub struct ProgramStatus {
     /// Only live UI launchers enable terminal writes.
     enabled: bool,
     last: Option<TerminalStatus>,
     /// Retain a completed result across spinner ticks, resizes and redraws.
-    pub(crate) resting: TerminalStatus,
+    pub resting: TerminalStatus,
 }
 
 impl ProgramStatus {
-    pub(crate) fn start(&mut self) {
+    pub fn start(&mut self) {
         self.enabled = io::stdout().is_terminal()
             && io::stdin().is_terminal()
             && std::env::var_os("TERM").is_none_or(|value| value != "dumb");
         self.refresh(None);
     }
 
-    pub(crate) fn refresh(&mut self, foreground: Option<TerminalStatus>) {
+    pub fn refresh(&mut self, foreground: Option<TerminalStatus>) {
         let Some(report) = self.transition(foreground) else {
             return;
         };
@@ -57,7 +57,7 @@ impl ProgramStatus {
     }
 
     #[cfg(test)]
-    pub(crate) const fn reported(&self) -> Option<TerminalStatus> {
+    pub const fn reported(&self) -> Option<TerminalStatus> {
         self.last
     }
 

@@ -3827,7 +3827,12 @@ fn plan_model_ownership_follows_sdk_branches_and_keeps_append_controls() {
                 allowed.disabled_providers = None;
                 state.plan_models.synchronize(handle, &allowed, root.path(), &cx, false).await.unwrap();
                 assert_eq!(handle.model().1, if deferred && navigation != "append" { PRIMARY_MODEL } else { FALLBACK_MODEL }, "deferred selection survives only the original context");
-                handle.exit_plan_mode(&cx).await.unwrap();
+                let exited = handle.exit_plan_mode(&cx).await.unwrap();
+                assert_eq!(exited.mode, crate::plan::PlanMode::Normal);
+                assert!(!matches!(
+                    exited.persistence,
+                    crate::plan::PlanPersistence::Unconfirmed { .. }
+                ));
                 state.plan_models.synchronize(handle, &allowed, root.path(), &cx, false).await.unwrap();
                 assert_eq!(handle.model().1, if !deferred && navigation != "append" { FALLBACK_MODEL } else { PRIMARY_MODEL }, "only an owned planning selection restores the execution model");
             }));
@@ -3896,7 +3901,12 @@ fn prompt_cancellation_retires_a_blocked_plan_model_restore_without_losing_its_o
                 .unwrap();
             planning::initialize_models(&mut guard, &cx).await.unwrap();
             let handle = guard.agent_session.as_mut().unwrap();
-            handle.exit_plan_mode(&cx).await.unwrap();
+            let exited = handle.exit_plan_mode(&cx).await.unwrap();
+            assert_eq!(exited.mode, crate::plan::PlanMode::Normal);
+            assert!(!matches!(
+                exited.persistence,
+                crate::plan::PlanPersistence::Unconfirmed { .. }
+            ));
             handle.session().provider_admission_gate()
         };
         let held = admission.acquire(&cx).await.unwrap();

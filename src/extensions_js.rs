@@ -45958,11 +45958,11 @@ globalThis.__spawn_abort_result = result;
                 assert_eq!(
                     result["events"],
                     serde_json::json!([
+                        "child:exit",
                         format!("stdout:{event}"),
                         "stdout:close",
                         format!("stderr:{event}"),
                         "stderr:close",
-                        "child:exit",
                         "child:close",
                     ]),
                     "{mode}"

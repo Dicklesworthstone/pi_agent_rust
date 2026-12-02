@@ -912,9 +912,11 @@ fn extension_same_value_intent_wins_while_automatic_restoration_waits_for_admiss
             let planner = ModelSelection::current(&handle);
             run(async move {
                 let directory = tempfile::tempdir().unwrap();
+                let extension_path = directory.path().join("plan-control-noop.mjs");
+                std::fs::write(&extension_path, "export default function init() {}").unwrap();
                 handle
                     .session_mut()
-                    .enable_extensions(&[], directory.path(), None, &[])
+                    .enable_extensions(&[], directory.path(), None, &[extension_path])
                     .await
                     .unwrap();
                 let extension = handle

@@ -1065,6 +1065,22 @@ fn start_reader(
                 }
             }
             state.finish_stream(stream, eof);
+            // If teardown is stopping a still-live child, keep the read end
+            // open until the monitor reaps the root process so closing the pipe
+            // cannot deliver premature EPIPE/SIGPIPE ahead of SIGTERM/SIGKILL.
+            if state.stopping.load(Ordering::Acquire) {
+                let mut output = lock(&state.output);
+                while !state.root_exited.load(Ordering::Acquire)
+                    && state.alive.load(Ordering::Acquire)
+                {
+                    output = state
+                        .capacity
+                        .wait_timeout(output, WORKER_POLL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
+                }
+            }
+            drop(reader);
         })
         .map_err(|error| format!("Persistent process {name} worker: {error}"))
 }
@@ -1450,9 +1466,7 @@ mod tests {
             );
             worker.join().unwrap();
             assert!(lock(&state.output).truncated);
-            if action == "release" {
-                assert!(sessions.poll(Some("owner"), "handle").is_err());
-            } else {
+            if action != "release" {
                 lock(&state.output).terminal = Some(json!({"error":"interrupted"}));
                 let batch = sessions
                     .poll_with_options(Some("owner"), "handle", PollOptions::parse("{}").unwrap())
@@ -1460,8 +1474,8 @@ mod tests {
                 assert!(batch["frames"].as_array().unwrap().is_empty());
                 assert_eq!(batch["terminal"]["error"], "interrupted");
                 assert_eq!(batch["eof"]["stdout"], false);
-                assert!(sessions.poll(Some("owner"), "handle").is_err());
             }
+            assert!(sessions.poll(Some("owner"), "handle").is_err());
         }
     }
 
