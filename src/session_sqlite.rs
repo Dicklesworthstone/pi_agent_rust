@@ -638,7 +638,20 @@ fn compute_message_count_and_name(entries: &[SessionEntry]) -> (u64, Option<Stri
     (message_count, name)
 }
 
-fn read_latest_workdir_binding(conn: &SqliteConnection) -> Result<Option<SessionEntry>> {
+#[derive(Default)]
+struct HistoryMetadata {
+    message_count: u64,
+    name: Option<String>,
+    binding: Option<SessionEntry>,
+}
+
+/// Reconstruct missing discovery fields in sequence order, inside the caller's
+/// read transaction. Attachment bytes are only needed when opening the session.
+fn read_history_metadata(
+    conn: &SqliteConnection,
+    need_name: bool,
+    need_binding: bool,
+) -> Result<HistoryMetadata> {
     #[derive(serde::Deserialize)]
     struct EntryKind {
         #[serde(rename = "type")]
@@ -647,9 +660,22 @@ fn read_latest_workdir_binding(conn: &SqliteConnection) -> Result<Option<Session
         custom_type: Option<String>,
     }
 
-    let mut binding = None;
+    #[derive(serde::Deserialize)]
+    struct EntryName {
+        name: Option<String>,
+    }
+
+    let mut metadata = HistoryMetadata::default();
     entry_io::visit_entry_json(conn, |json| {
         let kind: EntryKind = parse_sqlite_json("session entry metadata", json)?;
+        if kind.kind == "message" {
+            metadata.message_count += 1;
+        } else if need_name && kind.kind == "session_info" {
+            let entry: EntryName = parse_sqlite_json("session name entry", json)?;
+            if entry.name.is_some() {
+                metadata.name = entry.name;
+            }
+        }
         if kind.kind == "custom" && kind.custom_type.is_none() {
             return Err(Error::session(
                 "PI_SESSION_WORKDIR_SOURCE_INVALID: custom entry is missing its type",
@@ -665,11 +691,13 @@ fn read_latest_workdir_binding(conn: &SqliteConnection) -> Result<Option<Session
                     "PI_SESSION_WORKDIR_BINDING_INVALID: workdir metadata is not a custom entry",
                 ));
             }
-            binding = Some(parse_sqlite_json("session workdir metadata", json)?);
+            if need_binding {
+                metadata.binding = Some(parse_sqlite_json("session workdir metadata", json)?);
+            }
         }
         Ok(())
     })?;
-    Ok(binding)
+    Ok(metadata)
 }
 
 struct ReconciledEntries {
@@ -919,21 +947,13 @@ pub async fn load_session_meta(path: &Path) -> Result<SqliteSessionMeta> {
             name = legacy_name;
             name_cached = true;
         }
-        if message_count.is_none() || !name_cached {
-            let entries = read_all_entries(&conn)?;
-            let (fallback_message_count, fallback_name) = compute_message_count_and_name(&entries);
-            if message_count.is_none() {
-                message_count = Some(fallback_message_count);
-            }
+        if message_count.is_none() || !name_cached || binding.is_none() {
+            let history = read_history_metadata(&conn, !name_cached, binding.is_none())?;
+            message_count.get_or_insert(history.message_count);
             if !name_cached {
-                name = fallback_name;
+                name = history.name;
             }
-            if binding.is_none() {
-                binding = Some(crate::session_workdir::latest_workdir_binding(&entries).cloned());
-            }
-        }
-        if binding.is_none() {
-            binding = Some(read_latest_workdir_binding(&conn)?);
+            binding.get_or_insert(history.binding);
         }
 
         let binding = binding.flatten().into_iter().collect::<Vec<_>>();
@@ -1683,6 +1703,15 @@ mod tests {
         );
         assert_eq!(legacy_meta.header.cwd, header.cwd);
         assert_eq!(legacy_meta.message_count, 1);
+        with_write_connection(&path, |conn| {
+            map_sqlite_result(conn.execute_raw("DROP TABLE pi_session_meta"))
+        })
+        .expect("emulate a session without any metadata cache");
+        let uncached_meta = futures::executor::block_on(load_session_meta(&path))
+            .expect("count, name and workspace discovery must not open media blobs");
+        assert_eq!(uncached_meta.cwd, legacy_meta.cwd);
+        assert_eq!(uncached_meta.message_count, 1);
+        assert_eq!(uncached_meta.name, None);
         let error = futures::executor::block_on(load_session(&path))
             .expect_err("opening the session verifies the attachment");
         assert!(error.to_string().contains("PI_SESSION_ATTACHMENT_INVALID"));
