@@ -387,10 +387,21 @@ fn e2e_ftui_universal_skills_reach_catalogue_and_session_prompt() {
     session.launch(&args);
     session.wait_and_capture("startup", "pi interactive stack", STARTUP_TIMEOUT);
 
-    let pane =
-        session.send_text_and_wait("skills", "/skills", "User universal check", COMMAND_TIMEOUT);
-    assert!(pane.contains("Project universal check"), "{pane}");
-    assert!(pane.contains("User universal check"), "{pane}");
+    // Wait for the formatted `/skills` transcript row (which includes the
+    // ` — ` separator) rather than bare `"User universal check"`, which can
+    // prematurely match the slash-autocomplete popup before Enter executes.
+    let pane = session.send_text_and_wait(
+        "skills",
+        "/skills",
+        "user-check — User universal check",
+        COMMAND_TIMEOUT,
+    );
+    assert!(pane.contains("Skills ("), "{pane}");
+    assert!(
+        pane.contains("project-check — Project universal check"),
+        "{pane}"
+    );
+    assert!(pane.contains("user-check — User universal check"), "{pane}");
 
     // `/skillful status` reads the live SDK agent's prompt, so this catches
     // discovery that populated only the UI while omitting model visibility.

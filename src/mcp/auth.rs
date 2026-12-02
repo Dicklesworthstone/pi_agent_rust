@@ -2701,28 +2701,44 @@ pub mod configured_tests {
 
     #[test]
     fn occupied_callback_port_never_falls_back_to_an_unregistered_port() {
-        let (occupied, port) = reserve_localhost_ipv4_listener();
-        let redirect = format!("http://localhost:{port}/registered%20callback");
-        for options in [
-            McpOAuthConfig {
+        let _lock = oauth_callback_port_lock();
+        let mut last_result = None;
+        for _ in 0..16 {
+            let (occupied, port) = reserve_localhost_ipv4_listener();
+            let port_options = McpOAuthConfig {
                 callback_port: Some(port),
                 callback_path: Some("/registered%20callback".to_string()),
                 ..McpOAuthConfig::default()
-            },
-            McpOAuthConfig {
-                redirect_uri: Some(redirect.clone()),
+            };
+            let redirect_options = McpOAuthConfig {
+                redirect_uri: Some(format!("http://localhost:{port}/registered%20callback")),
                 ..McpOAuthConfig::default()
-            },
-        ] {
-            let error = bind_callback(&options).expect_err("fixed port must remain fixed");
-            assert!(error.to_string().contains("MCP_AUTH_CALLBACK"));
+            };
+            for options in [&port_options, &redirect_options] {
+                let error = bind_callback(options).expect_err("fixed port must remain fixed");
+                assert!(error.to_string().contains("MCP_AUTH_CALLBACK"));
+            }
+            drop(occupied);
+            // Retry with a fresh ephemeral port if an unrelated parallel test
+            // claimed `port` between `drop(occupied)` and `bind_callback`.
+            match bind_callback(&redirect_options) {
+                Ok((listeners, registered)) => {
+                    last_result = Some(Ok((
+                        port,
+                        redirect_options.redirect_uri.unwrap_or_default(),
+                        listeners,
+                        registered,
+                    )));
+                    break;
+                }
+                Err(err) => {
+                    last_result = Some(Err(err));
+                }
+            }
         }
-        drop(occupied);
-        let options = McpOAuthConfig {
-            redirect_uri: Some(redirect.clone()),
-            ..McpOAuthConfig::default()
-        };
-        let (listeners, registered) = bind_callback(&options).expect("released registered port");
+        let (port, redirect, listeners, registered) = last_result
+            .expect("at least one loopback callback bind attempt")
+            .expect("released registered port");
         assert_eq!(registered, redirect);
         assert_eq!(
             listeners
@@ -2791,23 +2807,46 @@ pub mod configured_tests {
 
     #[test]
     fn a_localhost_callback_also_receives_a_browser_on_ipv6_loopback() {
-        let Some((occupied, port)) = reserve_localhost_ipv6_listener() else {
-            return; // This host has no IPv6 loopback for a browser to use.
-        };
-        let redirect = format!("http://localhost:{port}/callback");
-        let options = McpOAuthConfig {
-            redirect_uri: Some(redirect.clone()),
-            ..McpOAuthConfig::default()
-        };
-        // A browser that resolves localhost to ::1 would reach that process.
-        let error = bind_callback(&options).expect_err("[::1] belongs to another listener");
-        assert_eq!(
-            error.to_string().matches("[MCP_AUTH_CALLBACK]").count(),
-            1,
-            "{error}"
-        );
-        drop(occupied);
-        let (listeners, _) = bind_callback(&options).expect("both loopback families");
+        let _lock = oauth_callback_port_lock();
+        let mut last_result = None;
+        for _ in 0..16 {
+            let Some((occupied, port)) = reserve_localhost_ipv6_listener() else {
+                if last_result.is_none() {
+                    return; // This host has no IPv6 loopback for a browser to use.
+                }
+                break;
+            };
+            let options = McpOAuthConfig {
+                redirect_uri: Some(format!("http://localhost:{port}/callback")),
+                ..McpOAuthConfig::default()
+            };
+            // A browser that resolves localhost to ::1 would reach that process.
+            let error = bind_callback(&options).expect_err("[::1] belongs to another listener");
+            assert_eq!(
+                error.to_string().matches("[MCP_AUTH_CALLBACK]").count(),
+                1,
+                "{error}"
+            );
+            drop(occupied);
+            // Retry with a fresh ephemeral port if an unrelated parallel test
+            // claimed `port` between `drop(occupied)` and `bind_callback`.
+            match bind_callback(&options) {
+                Ok((listeners, _)) => {
+                    last_result = Some(Ok((
+                        port,
+                        options.redirect_uri.unwrap_or_default(),
+                        listeners,
+                    )));
+                    break;
+                }
+                Err(err) => {
+                    last_result = Some(Err(err));
+                }
+            }
+        }
+        let (port, redirect, listeners) = last_result
+            .expect("at least one loopback callback bind attempt")
+            .expect("both loopback families");
         let addresses: Vec<SocketAddr> = listeners
             .iter()
             .map(|listener| listener.local_addr().expect("callback address"))
