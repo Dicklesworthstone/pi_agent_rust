@@ -2931,21 +2931,13 @@ fn fingerprint_directory_immediate(path: &Path) -> Option<[u8; 32]> {
     )
     .ok()?;
 
-    let mut entries = std::fs::read_dir(path)
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    if entries.len() > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES {
-        return None;
-    }
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-
     let mut hasher = sha2::Sha256::new();
     update_fingerprint_metadata(&mut hasher, Path::new(""), &metadata);
-    for entry in entries {
-        let entry_path = entry.path();
-        let rel = entry.file_name();
-        let rel = Path::new(&rel);
+    let mut entries = Vec::new();
+    let mut remaining = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES;
+    queue_fingerprint_children(path, &mut entries, &mut remaining)?;
+    while let Some(entry_path) = entries.pop() {
+        let rel = Path::new(entry_path.file_name()?);
         let entry_metadata = std::fs::symlink_metadata(&entry_path).ok()?;
         update_fingerprint_metadata(&mut hasher, rel, &entry_metadata);
         if entry_metadata.file_type().is_symlink() {
@@ -2973,10 +2965,9 @@ fn fingerprint_directory_recursive(path: &Path) -> Option<[u8; 32]> {
     )
     .ok()?;
 
-    let mut budget = FingerprintBudget::default();
     let mut hasher = sha2::Sha256::new();
     update_fingerprint_metadata(&mut hasher, Path::new(""), &metadata);
-    fingerprint_tree(path, path, &mut budget, &mut hasher)?;
+    fingerprint_tree(path, &mut hasher)?;
     Some(hasher.finalize().into())
 }
 
@@ -2986,33 +2977,29 @@ struct FingerprintBudget {
     bytes: u64,
 }
 
-fn fingerprint_tree(
-    root: &Path,
+/// Charge entries at enumeration time, before sorting or opening any of them.
+/// Keep paths rather than DirEntry handles so pending siblings do not pin
+/// directory descriptors. Pop in lexical order to preserve the cache digest.
+fn queue_fingerprint_children(
     dir: &Path,
-    budget: &mut FingerprintBudget,
-    hasher: &mut sha2::Sha256,
+    pending: &mut Vec<PathBuf>,
+    remaining: &mut usize,
 ) -> Option<()> {
-    let dir_metadata = std::fs::metadata(dir).ok()?;
-    ensure_effective_mode_access(
-        &dir_metadata,
-        dir,
-        UNIX_ACCESS_READ | UNIX_ACCESS_SEARCH,
-        "cache directory scanning",
-    )
-    .ok()?;
-    let mut entries = std::fs::read_dir(dir)
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    entries.sort_by_key(std::fs::DirEntry::path);
+    let start = pending.len();
+    for entry in std::fs::read_dir(dir).ok()? {
+        *remaining = remaining.checked_sub(1)?;
+        pending.push(entry.ok()?.path());
+    }
+    pending[start..].sort_unstable_by(|a, b| b.cmp(a));
+    Some(())
+}
 
-    for entry in entries {
-        budget.entries = budget.entries.saturating_add(1);
-        if budget.entries > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES {
-            return None;
-        }
-
-        let entry_path = entry.path();
+fn fingerprint_tree(root: &Path, hasher: &mut sha2::Sha256) -> Option<()> {
+    let mut pending = Vec::new();
+    let mut remaining_entries = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES;
+    let mut remaining_bytes = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES;
+    queue_fingerprint_children(root, &mut pending, &mut remaining_entries)?;
+    while let Some(entry_path) = pending.pop() {
         let rel = entry_path.strip_prefix(root).unwrap_or(&entry_path);
         let metadata = std::fs::symlink_metadata(&entry_path).ok()?;
         update_fingerprint_metadata(hasher, rel, &metadata);
@@ -3020,7 +3007,14 @@ fn fingerprint_tree(
         if metadata.file_type().is_symlink() {
             update_symlink_target(hasher, &entry_path);
         } else if metadata.is_dir() {
-            fingerprint_tree(root, &entry_path, budget, hasher)?;
+            ensure_effective_mode_access(
+                &metadata,
+                &entry_path,
+                UNIX_ACCESS_READ | UNIX_ACCESS_SEARCH,
+                "cache directory scanning",
+            )
+            .ok()?;
+            queue_fingerprint_children(&entry_path, &mut pending, &mut remaining_entries)?;
         } else if metadata.is_file() {
             if metadata.len() > TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES {
                 return None;
@@ -3032,12 +3026,11 @@ fn fingerprint_tree(
                 "cache file reading",
             )
             .ok()?;
-            budget.bytes = budget.bytes.saturating_add(metadata.len());
-            if budget.bytes > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES {
+            remaining_bytes = remaining_bytes.checked_sub(metadata.len())?;
+            let bytes = read_file_capped_sync(&entry_path, metadata.len()).ok()?;
+            if u64::try_from(bytes.len()).ok()? != metadata.len() {
                 return None;
             }
-            let bytes =
-                read_file_capped_sync(&entry_path, TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES).ok()?;
             hasher.update(sha2::Sha256::digest(&bytes));
         }
     }
@@ -21440,6 +21433,31 @@ mod tests {
                     .contains("entry-0000-")
             );
         });
+    }
+
+    #[test]
+    fn fingerprint_scan_charges_siblings_before_descending() {
+        let tmp = tempfile::tempdir().expect("cache workspace");
+        let branch = tmp.path().join("a");
+        std::fs::create_dir(&branch).unwrap();
+        std::fs::write(tmp.path().join("z"), []).unwrap();
+        std::fs::write(branch.join("b"), []).unwrap();
+        std::fs::write(branch.join("c"), []).unwrap();
+
+        let mut pending = Vec::new();
+        let mut remaining = 4;
+        queue_fingerprint_children(tmp.path(), &mut pending, &mut remaining).unwrap();
+        assert_eq!(pending.pop().unwrap(), branch);
+        assert_eq!(remaining, 2);
+        queue_fingerprint_children(&branch, &mut pending, &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(pending.pop().unwrap(), branch.join("b"));
+        assert_eq!(pending.pop().unwrap(), branch.join("c"));
+        assert_eq!(pending.pop().unwrap(), tmp.path().join("z"));
+
+        let mut remaining = 1;
+        assert!(queue_fingerprint_children(&branch, &mut pending, &mut remaining).is_none());
+        assert_eq!(pending.len(), 1, "over-budget entries must never be queued");
     }
 
     #[cfg(unix)]
