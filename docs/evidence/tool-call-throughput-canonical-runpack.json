@@ -1,0 +1,79 @@
+{
+  "schema": "pi.evidence.tool_call_throughput_canonical_runpack.v1",
+  "generated_at": "2026-12-02T23:24:01Z",
+  "bead": "bd-tool-call-throughput-canonical-o3ubk",
+  "verdict": "measured_gate_eligible_pair_verified",
+  "canonical_producer_decision": {
+    "canonical_producer": "scripts/perf/orchestrate.sh --require-rch --profile full --suite criterion_pijs (benches/pijs_workload.rs / examples/pijs_workload.rs --regression-gate-pair)",
+    "schema": "pi.perf.workload.v1",
+    "wrapper_alignment": "scripts/perf/run_pijs_workload.py converged onto the exact pi.perf.workload.v1 contract and fails closed without synthetic fallback",
+    "canonical_features": [
+      "clipboard",
+      "image",
+      "image-resize",
+      "sqlite-sessions",
+      "wasm-host"
+    ],
+    "cargo_profile": "perf",
+    "allocator": "system",
+    "root_causes_resolved": [
+      "7d762dbae: propagate -j \"$BUILD_JOBS\" and CARGO_BUILD_JOBS=\"$BUILD_JOBS\" on all 7 raw cargo invocations in scripts/perf/orchestrate.sh so 1-3 slot Linux RCH workers admit criterion_pijs instead of failing [RCH-I003]",
+      "814fa9276: recognize Cargo 1.98+/1.100 build.build-dir artifact layout (<profile>/build/<pkg>/<16-hex>/out/<bin>-<16-hex>) strictly and fail-closed in src/perf_build.rs, tests/perf_budgets.rs, and scripts/perf/orchestrate.sh",
+      "9107ee8af: expect -j \"${CARGO_BUILD_JOBS:?}\" in tests/bench_schema.rs criterion_pijs stub"
+    ]
+  },
+  "live_measurement": {
+    "source_commit": "9107ee8afbbab230dbac452d472bccd219f928ea",
+    "source_dirty": false,
+    "worker": "hz3",
+    "runner_mode": "rch",
+    "remote_execution_verified": true,
+    "correlation_id": "7fd055a43a1a482faa1e115ed65194d2",
+    "run_instance_id": "204c3a456b3f47359c992d817d1ab7a09ddc5df39fb5594374abc514242ae393",
+    "binary_path": "/data/projects/pi_agent_rust/.rch-target-hz3-pool-d227ee123e6864580241fa868d25d011/perf/build/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90",
+    "binary_sha256": "0b89a8b779baf9ae9ab89e4917f324fe96ec47eab3c35c46c50bd55f3fadca92",
+    "config_hash": "579823cf4fd30e85c5e19fc05db521f21dea539a2efe4fbfe921db890977be8c",
+    "build_profile_verified": true,
+    "executable_build_profile": "perf",
+    "executable_profile_verified": true,
+    "build_fingerprint_verified": true,
+    "confidence": "high",
+    "eligible_for_regression_gate": true,
+    "artifact": "tests/perf/reports/pijs_workload_perf.jsonl",
+    "orchestrator_exit_code": 0,
+    "elapsed_ms": 2131902,
+    "lanes": {
+      "tool_call_latency_mean_2000x1": {
+        "iterations": 2000,
+        "tool_calls_per_iteration": 1,
+        "total_calls": 2000,
+        "elapsed_us_f64": 303312.551,
+        "per_call_us_f64": 151.6562755,
+        "calls_per_sec": 6593,
+        "budget_max_us": 200.0,
+        "status": "PASS"
+      },
+      "tool_call_throughput_min_2000x10": {
+        "iterations": 2000,
+        "tool_calls_per_iteration": 10,
+        "total_calls": 20000,
+        "elapsed_us_f64": 2391700.229,
+        "per_call_us_f64": 119.58501145,
+        "calls_per_sec": 8362,
+        "budget_min_calls_per_sec": 5000,
+        "status": "PASS"
+      },
+      "full_e2e_long_session": {
+        "session_turns": 2000,
+        "extension_loads_per_iteration": 2,
+        "tool_calls_per_iteration": 10,
+        "event_hooks_per_iteration": 1,
+        "total_calls": 20000,
+        "elapsed_ms": 26071.757576,
+        "calls_per_sec": 767,
+        "release_claim_eligible": true
+      }
+    }
+  },
+  "no_claim": "Replaces the 20,000 legacy synthetic_stub lines in tests/perf/reports/pijs_workload_perf.jsonl with a real, remote-verified, gate-eligible pi.perf.workload.v1 measurement at clean HEAD 9107ee8af. Does NOT claim release-facing budget_summary.json authorization (which remains blocked on the full strict refresh in bd-ri-phase1-full-refresh-rndeg / bd-3ar8v.2.8)."
+}
