@@ -36,6 +36,18 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
   Added exact-proposal RPC plan review approval and honored manual compaction mode selection through queued recovery in FrankenTUI.
 - **Dedicated `pi_agent_rust_soak` DSR lane and Linux-hosted Windows cross-compile check.**
   Added the opt-in session-duration and sustained tool-concurrency soak lane (`pi_agent_rust_soak`, GH #213) and a 12th DSR quality check verifying `x86_64-pc-windows-gnu` compilation on Linux workers.
+- **Paginated native Anthropic and Google Gemini model discovery.**
+  `--fetch-models` now paginates native Anthropic `/v1/models` and Google Gemini `/models` catalogs with cursor-loop detection, explicit credential/header precedence, and last-complete-catalog preservation on failure.
+- **Background `eval` cell execution.**
+  Python and JavaScript `eval` cells can run as owned native background jobs with immediate job acknowledgments, incremental progress, revocable tool hosts, admission/live privacy composition, cancellation, and absolute admission-to-completion deadlines.
+- **Incremental Node/Web compression streams, mixed Web/Node pipelines, and owned `FileHandle` streams.**
+  Added native `gzip`/`deflate`/`deflate-raw` codecs for `node:zlib` and global `CompressionStream`/`DecompressionStream`, direct `ReadableStream`/`WritableStream`/`TransformStream` stages in `node:stream` `pipeline()`, owned `FileHandle` streams in `node:fs`, and bounded readable subprocess output with exit-triggered flushing.
+- **RPC aggressive and provider-free `shake` compaction.**
+  RPC `compact` accepts `mode: "summary" | "aggressive" | "shake"`, paired with typed `RpcTransportClient::compact_in_mode` and `compact_in_mode_with_events` SDK methods.
+- **Interactive OSC 7501 terminal status reporting.**
+  Classic TUI and FrankenTUI emit fixed-vocabulary OSC 7501 terminal state reports (`idle`, `working`, `blocked:kind=permission|question|auth`, `done`, `error`) without leaking prompts, paths, or credentials.
+- **Owned ACP planning model roles and launch plan mode.**
+  ACP editor sessions honor launch plan mode and exact autoapproval, apply owned planning model roles with restoration, preserve explicit user model intent during automatic role transitions, and retire role ownership on branch navigation.
 
 ### Changed
 
@@ -63,6 +75,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
   Fenced native agent reuse after abandoned tool effects, retired native subagent children with their live parent/SDK scopes, repaired subagent schema output without replaying task effects, revalidated parallel tool-batch effects (`TOOL_BATCH_EFFECTS_CHANGED`), made native job/subagent/worker/pool/model-job admission asynchronous and owned, streamed large-file `grep` context, refreshed LSP peer documents and rejected stale diagnostic reports, recovered MCP notification streams after session renewal, explicitly unlocked job `flock(2)` descriptors before close, retried transient Unix `ETXTBSY` spawns under `OPENPTY_CLOEXEC_GATE`, and accepted RCH 2.1.37 `tree=<oid>` clean-overlay receipts in `scripts/perf/orchestrate.sh` and perf gates.
 - **Extension isolation, MCP SSE recovery, and interactive fixes.**
   Isolated extension model catalogs and timer controls across activation lifetimes, preserved the first session-operation veto, supported atomic virtual directory renames, honored runtime `HOME`/`USERPROFILE` in `node:os` `homedir()`, retired expired TUI extension dialogs, kept interactive RPC session hooks responsive to control replies, and hardened MCP SSE reconnection and framing checks.
+- **SQLite history preservation, discovery validation, compaction bounds, and pipe-race fixes.**
+  Preserved original SQLite history during checkpoints and legacy media migration, recovered SQLite session listings without loading attachments, validated session identity and workspace when resuming from discovery, dispatched registered extension commands consistently across classic TUI and RPC, bounded directory fingerprinting for `ls`/`find`/`grep`, rejected incomplete compaction summaries and bounded compaction stream drainage, fenced session reuse after interrupted plan checkpoints, preserved encoded bytes across writable pipelines, and closed the persistent-process `SIGKILL`-vs-`EPIPE` pipe-teardown race.
 
 ## [v0.9.0] — 2026-11-21 — Release
 
