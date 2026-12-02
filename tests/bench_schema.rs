@@ -1275,6 +1275,7 @@ elif [[ -n "$bench_name" ]]; then
     pijs_workload)
       expected_args=(
         bench --bench pijs_workload --profile perf
+        -j "${CARGO_BUILD_JOBS:?}"
         --no-default-features
         --features clipboard,image,image-resize,sqlite-sessions,wasm-host
         -- --regression-gate-pair
