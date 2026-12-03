@@ -63,6 +63,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Extension stream cancellation owns queued work and adapter cleanup.**
+  `Readable`, `Writable`, `Duplex`, `Transform`, and `PassThrough` now honor constructor `AbortSignal` options, refuse work after cancellation, and retain asynchronous iterator/Web-stream cleanup until it finishes. Completion retires signal listeners, and failed Web adapter acquisition cannot cancel another reader or writer.
 - **Encoded extension stream producers preserve binary data.**
   `Readable.push(chunk, encoding)` now decodes producer hex/base64/other string encodings before buffering, accounts for the decoded byte length, honors `defaultEncoding`, and feeds split characters through the consumer's stateful decoder. Invalid string encodings fail before changing queued data; object-mode values remain intact.
 - **Shared TypeScript Pi settings warnings (`#287`).**

@@ -17701,9 +17701,40 @@ function __normalizeChunk(chunk, encoding) {
   return encoding ? String(chunk) : chunk;
 }
 
+const __streamAbortStates = new WeakMap();
+
+function __streamDetachSignal(stream) {
+  const state = __streamAbortStates.get(stream);
+  if (!state) return;
+  __streamAbortStates.delete(stream);
+  state.active = false;
+  try { state.signal.removeEventListener("abort", state.onAbort); } catch (_) {}
+}
+
+function __streamAttachSignal(stream, signal) {
+  if (signal === undefined || signal === null || stream.destroyed) return;
+  const state = { signal, active: true, initializing: true, onAbort: null };
+  state.onAbort = () => {
+    if (state.active && signal.aborted && !stream.destroyed) stream.destroy(__streamAbortError(signal));
+  };
+  __streamAbortStates.set(stream, state);
+  try {
+    // A synthetic abort event is not an aborted signal and must not consume
+    // the real cancellation listener. The accepted abort removes it below.
+    if (!signal.aborted) signal.addEventListener("abort", state.onAbort);
+    if (signal.aborted) state.onAbort();
+  } catch (error) {
+    __streamDetachSignal(stream);
+    throw error;
+  } finally {
+    state.initializing = false;
+  }
+}
+
 class Stream extends EventEmitter {
   constructor(opts = {}) {
     super();
+    __streamValidateSignal(opts.signal ?? undefined);
     this.destroyed = false;
     this.closed = false;
     this.errored = null;
@@ -17717,8 +17748,10 @@ class Stream extends EventEmitter {
 
   destroy(err) {
     if (this.destroyed) return this;
+    const deferred = __streamAbortStates.get(this)?.initializing === true;
     this.destroyed = true;
     this.errored = err ? __streamToError(err) : this.errored;
+    __streamDetachSignal(this);
     __abortWrites(this, this.errored || __streamError("ERR_STREAM_DESTROYED", "stream destroyed"));
     let completed = false;
     const done = (error) => {
@@ -17729,8 +17762,15 @@ class Stream extends EventEmitter {
       this.closed = true;
       this.emit("close");
     };
-    try { this._destroy(this.errored, done); }
-    catch (error) { done(error); }
+    const destroy = () => {
+      try { this._destroy(this.errored, done); }
+      catch (error) { done(error); }
+    };
+    // Already-aborted construction fences reads and writes immediately, but
+    // subclasses and adapters must finish installing their cleanup owners
+    // before _destroy runs. Callers also need time to attach error observers.
+    if (deferred) __streamQueueMicrotask(destroy);
+    else destroy();
     return this;
   }
 }
@@ -17763,6 +17803,9 @@ class Readable extends Stream {
     this._pipeBlocked = new Set();
     this._autoDestroy = opts.autoDestroy !== false;
     if (opts.encoding) this.setEncoding(opts.encoding);
+    // Duplex owns initialization of both queues before cancellation can
+    // retire them; its constructor attaches the shared signal exactly once.
+    if (!(this instanceof Duplex)) __streamAttachSignal(this, opts.signal);
   }
 
   get readableEnded() { return this._readableState.endEmitted; }
@@ -17919,6 +17962,7 @@ class Readable extends Stream {
       if (this.destroyed || this._queue.length > 0 || this._readableState.endEmitted) return;
       this._readableState.endEmitted = true;
       this.readable = false;
+      __streamRetireCompletedSignal(this);
       this.emit("end");
       __maybeDestroyStream(this);
     });
@@ -18331,6 +18375,8 @@ class Readable extends Stream {
   }
 
   static from(iterable, opts = {}) {
+    const signal = opts.signal;
+    __streamValidateSignal(signal ?? undefined);
     // Node treats a Buffer or string as a single payload. Iterating a Buffer
     // would deliver numbers to object-mode consumers and fail byte-mode pipes.
     const source = typeof iterable === "string" || Buffer.isBuffer(iterable) ? [iterable] : iterable;
@@ -18338,7 +18384,7 @@ class Readable extends Stream {
     if (!iterator || typeof iterator.next !== "function") {
       throw new TypeError("Readable.from expects an iterable");
     }
-    const readable = new Readable({ objectMode: true, ...opts });
+    const readable = new Readable({ objectMode: true, ...opts, signal: undefined });
     let complete = false;
     let closing = null;
     let sourceFailure = null;
@@ -18400,6 +18446,7 @@ class Readable extends Stream {
         finishReading();
       }
     })();
+    __streamAttachSignal(readable, signal);
     return readable;
   }
 
@@ -18407,7 +18454,11 @@ class Readable extends Stream {
     if (!webReadable || typeof webReadable.getReader !== "function") {
       throw new Error("Readable.fromWeb expects a Web ReadableStream");
     }
-    const readable = new Readable(opts);
+    const signal = opts.signal;
+    __streamValidateSignal(signal ?? undefined);
+    // A rejected getReader() must not leave an abort listener retaining an
+    // unreachable adapter. Bind only after reader ownership is established.
+    const readable = new Readable({ ...opts, signal: undefined });
     const reader = webReadable.getReader();
     let complete = false;
     let released = false;
@@ -18490,6 +18541,7 @@ class Readable extends Stream {
         finishReading();
       }
     })();
+    __streamAttachSignal(readable, signal);
     return readable;
   }
 
@@ -18636,10 +18688,15 @@ function __streamError(code, message) {
   return error;
 }
 
+function __streamRetireCompletedSignal(stream) {
+  const complete = (!stream._readableState || stream._readableState.endEmitted) &&
+    (!stream._writableState || stream._writableState.finished);
+  if (complete) __streamDetachSignal(stream);
+  return complete;
+}
+
 function __maybeDestroyStream(stream) {
-  if (stream._autoDestroy && !stream.destroyed &&
-      (!stream._readableState || stream._readableState.endEmitted) &&
-      (!stream._writableState || stream._writableState.finished)) stream.destroy();
+  if (__streamRetireCompletedSignal(stream) && stream._autoDestroy && !stream.destroyed) stream.destroy();
 }
 
 function __streamEncoding(encoding) {
@@ -18715,6 +18772,7 @@ function __finishWritable(stream) {
       state.finished = true;
       stream.writable = false;
       for (const callback of state.endCallbacks.splice(0)) __writeCallback(callback, null);
+      __streamRetireCompletedSignal(stream);
       stream.emit("finish");
       __maybeDestroyStream(stream);
     });
@@ -18790,6 +18848,7 @@ class Writable extends Stream {
   constructor(opts = {}) {
     super(opts);
     __initWritable(this, opts);
+    __streamAttachSignal(this, opts.signal);
   }
 
   get writableEnded() { return this._writableState.ended; }
@@ -18888,6 +18947,8 @@ class Writable extends Stream {
       throw new Error("Writable.fromWeb expects a Web WritableStream");
     }
     let writer;
+    const signal = opts.signal;
+    __streamValidateSignal(signal ?? undefined);
     let released = false;
     let closing = false;
     const release = () => {
@@ -18897,6 +18958,7 @@ class Writable extends Stream {
     };
     const writable = new Writable({
       ...opts,
+      signal: undefined,
       write(chunk, _encoding, callback) {
         Promise.resolve().then(() => writer.write(chunk))
           .then(() => callback(null))
@@ -18927,6 +18989,7 @@ class Writable extends Stream {
     }, error => {
       if (!released && !writable.destroyed) writable.destroy(__streamToError(error));
     });
+    __streamAttachSignal(writable, signal);
     return writable;
   }
 
@@ -19117,6 +19180,7 @@ class Duplex extends Readable {
   constructor(opts = {}) {
     super(opts);
     __initWritable(this, opts);
+    __streamAttachSignal(this, opts.signal);
   }
 
   get writableEnded() { return this._writableState.ended; }
@@ -34318,10 +34382,12 @@ mod tests {
         // cancellation teardown add 3_119 reviewed bytes (53d08a36e).
         // Producer string encodings normalize before byte accounting and
         // stateful consumer decoding; object-mode payloads retain identity.
+        // Constructor signals fence work immediately, retain adapter cleanup,
+        // and retire listeners only after all owned stream sides complete.
         (
             "node:stream",
-            74_541,
-            "78010d2c91b4cd122c5bdf401b3cc3eb09b75d95c8df5eea727e7bfa3083353d",
+            77_291,
+            "cf7c226fe388ee0739811616a0635df26dd30927bd8a1b628be86d42f7f110e8",
         ),
         // First receipt for node:zlib: its 3,065-byte whole-buffer subset
         // grows to 10,729 bytes with native incremental Transform factories,
@@ -50944,6 +51010,234 @@ check(objects.read() === token && objects.read() === '00ff', 'object mode preser
 return checks;
 ",
             7,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_constructor_signals_fence_aborted_work_and_own_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, Duplex, Transform, PassThrough } = await import('node:stream');
+for (const Constructor of [Readable, Writable, Duplex, Transform, PassThrough]) {
+    const controller = new AbortController();
+    const reason = new Error('cancel before ' + Constructor.name);
+    controller.abort(reason);
+    let reads = 0, writes = 0, destroys = 0, release;
+    const callbacks = [], errors = [];
+    const stream = new Constructor({ signal: controller.signal,
+        read() { reads++; this.push('unwanted'); },
+        write(chunk, encoding, callback) { writes++; callback(); },
+        transform(chunk, encoding, callback) { writes++; callback(null, chunk); },
+        destroy(error, callback) { destroys++; release = callback; },
+    });
+    stream.on('error', error => errors.push(error));
+    const closed = new Promise(resolve => stream.once('close', resolve));
+    check(stream.destroyed && stream.errored?.code === 'ABORT_ERR' && stream.errored.cause === reason,
+        'already-aborted constructor refuses work immediately: ' + Constructor.name);
+    stream.resume?.();
+    if (typeof stream.write === 'function') stream.write('unwanted', error => callbacks.push(error));
+    if (typeof stream.push === 'function') check(!stream.push('late'), 'cancelled readable refuses queued bytes: ' + Constructor.name);
+    await tick();
+    check(reads === 0 && writes === 0 && destroys === 1 && !stream.closed,
+        'no producer runs and asynchronous cleanup remains owned: ' + Constructor.name);
+    stream.destroy(new Error('duplicate cancellation'));
+    release(null); release(new Error('duplicate cleanup'));
+    await success(closed, 'already-aborted stream cleanup');
+    check(stream.closed && errors.length === 1 && errors[0] === stream.errored && destroys === 1,
+        'cancelled construction emits one terminal error and close: ' + Constructor.name);
+    check(callbacks.every(error => error === stream.errored) &&
+        (typeof stream.write !== 'function' || callbacks.length === 1),
+        'refused writes retain the cancellation reason: ' + Constructor.name);
+}
+return checks;
+",
+            24,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_signals_cancel_live_queues_and_release_listeners() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, Duplex, Transform } = await import('node:stream');
+const tracked = () => {
+    const controller = new AbortController();
+    const listeners = new Set();
+    const signal = controller.signal;
+    const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = (event, listener, options) => {
+        if (event === 'abort') listeners.add(listener);
+        return add(event, listener, options);
+    };
+    signal.removeEventListener = (event, listener, options) => {
+        if (event === 'abort') listeners.delete(listener);
+        return remove(event, listener, options);
+    };
+    return { controller, signal, listeners };
+};
+const live = tracked();
+let writes = 0, destroys = 0, releaseWrite, releaseDestroy;
+const callbacks = [], errors = [];
+const sink = new Writable({ signal: live.signal, highWaterMark: 1,
+    write(chunk, encoding, callback) { writes++; releaseWrite = callback; },
+    destroy(error, callback) { destroys++; releaseDestroy = callback; },
+});
+sink.on('error', error => errors.push(error));
+const closed = new Promise(resolve => sink.once('close', resolve));
+check(live.listeners.size === 1, 'one signal listener owns the stream');
+sink.write('first', error => callbacks.push(error));
+sink.write('queued', error => callbacks.push(error));
+sink.end(error => callbacks.push(error));
+live.signal.dispatchEvent(new Event('abort'));
+check(!sink.destroyed && live.listeners.size === 1, 'synthetic events cannot cancel or disarm real cancellation');
+const reason = new Error('stop queued writes');
+live.controller.abort(reason);
+check(sink.destroyed && writes === 1 && destroys === 1 && sink.writableLength === 0 && live.listeners.size === 0,
+    'real abort cancels active and queued writes and releases its listener');
+check(callbacks.length === 3 && callbacks.every(error => error?.code === 'ABORT_ERR' && error.cause === reason),
+    'write and end callbacks share the accepted abort failure');
+releaseWrite(null); releaseWrite(new Error('late producer failure'));
+releaseDestroy(null);
+await success(closed, 'live aborted writer cleanup');
+check(errors.length === 1 && callbacks.length === 3 && destroys === 1, 'late completion cannot revive or double-settle cancelled writes');
+
+const half = tracked();
+const duplex = new Duplex({ signal: half.signal, autoDestroy: false,
+    read() { this.push(null); }, write(chunk, encoding, callback) { callback(); },
+});
+check(half.listeners.size === 1, 'Duplex does not register separate readable and writable listeners');
+duplex.resume();
+await tick();
+check(duplex.readableEnded && !duplex.writableFinished && half.listeners.size === 1,
+    'read EOF retains cancellation of an unfinished writable side');
+duplex.end(); await tick();
+check(duplex.writableFinished && !duplex.destroyed && half.listeners.size === 0,
+    'normal completion releases listeners even when autoDestroy is false');
+half.controller.abort(new Error('too late'));
+check(!duplex.destroyed && !duplex.errored, 'late cancellation cannot poison a completed stream');
+
+for (const readable of [false, true]) {
+    const completion = tracked();
+    const stream = readable ? new Readable({ signal: completion.signal, autoDestroy: false, read() { this.push(null); } })
+        : new Writable({ signal: completion.signal, autoDestroy: false });
+    stream.on(readable ? 'end' : 'finish', () => completion.controller.abort());
+    if (readable) stream.resume(); else stream.end();
+    await tick();
+    check(!stream.destroyed && !stream.errored && completion.listeners.size === 0,
+        'completion event may retire its cancellation scope without changing success: ' + readable);
+}
+const halfAbort = tracked();
+const unfinished = new Duplex({ signal: halfAbort.signal, autoDestroy: false, read() { this.push(null); } });
+unfinished.on('error', () => {});
+unfinished.on('end', () => halfAbort.controller.abort()); unfinished.resume(); await tick();
+check(unfinished.errored?.code === 'ABORT_ERR', 'read completion still permits cancellation of an unfinished Duplex write side');
+const callbackAbort = tracked();
+const inCallback = new Writable({ signal: callbackAbort.signal, autoDestroy: false });
+inCallback.on('error', () => {}); inCallback.end(() => callbackAbort.controller.abort()); await tick();
+check(inCallback.errored?.code === 'ABORT_ERR', 'end callbacks still own cancellation before finish notification');
+
+const failed = tracked();
+const origin = new Error('producer failed first');
+const source = new Readable({ signal: failed.signal, read() { throw origin; } });
+source.on('error', () => {}); source.resume(); await tick();
+failed.controller.abort(new Error('later abort'));
+check(source.errored === origin && failed.listeners.size === 0, 'source failures retain precedence and release cancellation ownership');
+
+for (const Constructor of [Readable, Writable, Duplex, Transform]) {
+    const invalid = tracked();
+    let error;
+    try { new Constructor({ signal: invalid.signal, highWaterMark: -1 }); } catch (caught) { error = caught; }
+    check(error instanceof RangeError && invalid.listeners.size === 0, 'invalid queue options acquire no signal listener: ' + Constructor.name);
+    let invalidSignal;
+    try { new Constructor({ signal: {} }); } catch (caught) { invalidSignal = caught; }
+    check(invalidSignal instanceof TypeError, 'invalid cancellation options fail at construction: ' + Constructor.name);
+    const optional = new Constructor({ signal: null });
+    check(!optional.destroyed, 'null means no optional cancellation signal: ' + Constructor.name);
+    optional.destroy();
+}
+return checks;
+",
+            26,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_constructor_abort_reaches_iterable_and_web_cleanup_owners() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable } = await import('node:stream');
+const controller = new AbortController();
+const reason = new Error('cancel adapter construction');
+controller.abort(reason);
+let next = 0, returned = 0;
+const iteratorRelease = defer();
+const iterable = Readable.from({
+    [Symbol.asyncIterator]() { return this; },
+    next() { next++; return Promise.resolve(next === 1 ? { done: false, value: 'unwanted' } : { done: true }); },
+    return() { returned++; return iteratorRelease.promise; },
+}, { signal: controller.signal });
+iterable.on('error', () => {});
+const iterableClosed = new Promise(resolve => iterable.once('close', resolve));
+iterable.resume(); await tick();
+check(next === 0 && returned === 1 && iterable.destroyed && !iterable.closed,
+    'constructor cancellation reaches the installed iterator cleanup without pulling values');
+iteratorRelease.resolve({ done: true });
+await success(iterableClosed, 'cancelled iterator cleanup');
+check(iterable.errored?.cause === reason && returned === 1, 'iterator cleanup settles under the original cancellation');
+
+for (const writable of [false, true]) {
+    let reads = 0, writes = 0, cancels = 0;
+    const cleanup = defer();
+    const web = writable ? new WritableStream({
+        write() { writes++; }, abort() { cancels++; return cleanup.promise; },
+    }) : new ReadableStream({
+        pull() { reads++; }, cancel() { cancels++; return cleanup.promise; },
+    }, { highWaterMark: 0 });
+    const stream = writable ? Writable.fromWeb(web, { signal: controller.signal })
+        : Readable.fromWeb(web, { signal: controller.signal });
+    stream.on('error', () => {});
+    const closed = new Promise(resolve => stream.once('close', resolve));
+    stream.resume?.(); await tick();
+    check(reads === 0 && writes === 0 && cancels === 1 && !stream.closed && web.locked,
+        'cancelled Web adapter retains its cleanup and lock: ' + writable);
+    cleanup.resolve();
+    await success(closed, 'cancelled Web adapter cleanup');
+    check(!web.locked && stream.errored?.cause === reason && cancels === 1,
+        'Web adapter releases its lock exactly once after cancellation: ' + writable);
+}
+for (const writable of [false, true]) for (const aborted of [false, true]) {
+    const denied = new AbortController();
+    if (aborted) denied.abort(reason);
+    const listeners = new Set();
+    const add = denied.signal.addEventListener.bind(denied.signal);
+    const remove = denied.signal.removeEventListener.bind(denied.signal);
+    denied.signal.addEventListener = (type, listener, options) => {
+        if (type === 'abort') listeners.add(listener);
+        return add(type, listener, options);
+    };
+    denied.signal.removeEventListener = (type, listener, options) => {
+        if (type === 'abort') listeners.delete(listener);
+        return remove(type, listener, options);
+    };
+    let cancellations = 0;
+    const locked = writable ? new WritableStream({ abort() { cancellations++; } })
+        : new ReadableStream({ cancel() { cancellations++; } }, { highWaterMark: 0 });
+    const owner = writable ? locked.getWriter() : locked.getReader();
+    let error;
+    try { (writable ? Writable : Readable).fromWeb(locked, { signal: denied.signal }); }
+    catch (caught) { error = caught; }
+    check(error?.name === 'TypeError' && listeners.size === 0, 'failed adapter acquisition owns no signal listener');
+    denied.abort(reason); await tick();
+    check(locked.locked && cancellations === 0 && listeners.size === 0, 'failed adapter cannot cancel the existing Web owner later');
+    owner.releaseLock();
+}
+let acquired = 0, invalid;
+try { Readable.from({ [Symbol.iterator]() { acquired++; return { next() { return { done: true }; } }; } }, { signal: {} }); }
+catch (error) { invalid = error; }
+check(invalid instanceof TypeError && acquired === 0, 'invalid cancellation options never acquire an iterable resource');
+return checks;
+",
+            15,
         );
     }
 
