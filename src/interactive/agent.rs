@@ -1124,6 +1124,7 @@ impl PiApp {
     ) {
         let is_replacement = self.displayed_session_id.as_deref() != Some(session_id.as_str());
         if is_replacement {
+            self.program_resume.clear_session();
             self.park_fork_draft();
             self.active_fork_submission = None;
             // A draft captured before an old-session card belongs to
@@ -1399,6 +1400,7 @@ impl PiApp {
             // the terminal title from render_header every frame.
             PiMsg::UiShutdown
             | PiMsg::TerminalTitle(_)
+            | PiMsg::TerminalResume { .. }
             | PiMsg::AutocompleteCatalog(_)
             | PiMsg::ModelCatalog(_)
             | PiMsg::ResourcesReloadedWithCatalog { .. }
@@ -9395,6 +9397,81 @@ mod stream_delta_batcher_tests {
             .block_on(ask_execution)
             .expect_err("replacement reset must dismiss the old Ask waiter");
         assert!(ask_error.to_string().contains("dismissed"), "{ask_error}");
+    }
+
+    #[test]
+    fn confirmed_replacement_retires_resume_even_when_session_refresh_is_contended() {
+        let (mut app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
+        let dir = tempfile::tempdir().expect("resume fixture");
+        app.cwd = dir.path().to_path_buf();
+        let old_id = {
+            let mut session = app.session.try_lock().expect("session");
+            session.session_dir = Some(dir.path().to_path_buf());
+            runtime().block_on(session.save()).expect("accepted save");
+            session.header.id.clone()
+        };
+        app.refresh_program_resume();
+        assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+        // Rejected ownership and deferred ownership must keep the current
+        // command; only the confirmed identity commit retires it.
+        let _ = app.handle_pi_message(PiMsg::ConversationReset {
+            session_id: String::from("stale-session"),
+            messages: Vec::new(),
+            usage: Usage::default(),
+            status: None,
+        });
+        assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+        let store = Arc::clone(&app.session);
+        let mut guard = store.try_lock().expect("hold session lock");
+        let retry = app.handle_pi_message(PiMsg::ConversationReset {
+            session_id: old_id.clone(),
+            messages: Vec::new(),
+            usage: Usage::default(),
+            status: None,
+        });
+        assert!(retry.is_some(), "busy ownership must defer the event");
+        assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+        app.apply_confirmed_conversation_reset(
+            old_id.clone(),
+            Vec::new(),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            app.program_resume.target_session(),
+            Some(old_id.as_str()),
+            "a same-session compaction is not a replacement"
+        );
+
+        *guard = Session::in_memory();
+        let replacement_id = guard.header.id.clone();
+        drop(guard);
+        assert!(matches!(
+            app.session_event_ownership(&replacement_id),
+            SessionEventOwnership::Current
+        ));
+        // Reproduce another owner taking the lock after the successful
+        // ownership check but before the UI commits the replacement.
+        let guard = store.try_lock().expect("reacquire before UI commit");
+        app.apply_confirmed_conversation_reset(
+            replacement_id.clone(),
+            Vec::new(),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            app.displayed_session_id.as_deref(),
+            Some(replacement_id.as_str())
+        );
+        assert!(
+            app.program_resume.target_session().is_none(),
+            "identity commit must retire the departed command immediately"
+        );
+        app.refresh_program_resume();
+        assert!(app.program_resume.target_session().is_none());
+        drop(guard);
     }
 
     #[test]

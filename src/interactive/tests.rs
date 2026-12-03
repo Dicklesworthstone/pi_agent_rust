@@ -906,6 +906,150 @@ fn program_status_tracks_classic_approval_and_turn_outcome() {
 }
 
 #[test]
+fn classic_resume_follows_accepted_saves_and_retires_replaced_sessions() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.save_enabled = true;
+    let session_id = {
+        let mut session = app.session.try_lock().expect("session");
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.reserve_persistence_path().expect("reserved path");
+        session.header.id.clone()
+    };
+    let _ = app.update(Message::new(PiMsg::System(String::from("unsaved"))));
+    assert!(app.program_resume.target_session().is_none());
+    {
+        let mut session = app.session.try_lock().expect("session");
+        runtime.block_on(session.save()).expect("accepted save");
+    }
+    let _ = app.update(Message::new(PiMsg::System(String::from("saved"))));
+    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    app.save_enabled = false;
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+    app.save_enabled = true;
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+
+    let replacement_id = {
+        let mut session = app.session.try_lock().expect("session");
+        *session = Session::in_memory();
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.header.id.clone()
+    };
+    let _ = app.update(Message::new(PiMsg::System(String::from("replacement"))));
+    assert!(app.program_resume.target_session().is_none());
+    {
+        let mut session = app.session.try_lock().expect("session");
+        runtime.block_on(session.save()).expect("replacement save");
+    }
+    app.refresh_program_resume();
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(replacement_id.as_str())
+    );
+    let _ = app.quit_cmd();
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+}
+
+#[test]
+fn classic_resume_approval_tracks_live_restrictions_before_journal_or_frame_refresh() {
+    use crate::approval::ApprovalMode;
+
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut stored = Session::in_memory();
+    stored.session_dir = Some(dir.path().to_path_buf());
+    runtime.block_on(stored.save()).expect("accepted save");
+    let session_id = stored.header.id.clone();
+    let (mut app, _receiver, events) =
+        classic_plan_fixture(dir.path().to_path_buf(), &runtime, stored, true);
+    let state = app
+        .agent
+        .try_lock()
+        .expect("agent")
+        .approval_state()
+        .expect("configured approval");
+    state.set_mode(ApprovalMode::Yolo);
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.approval_mode(), Some(ApprovalMode::Yolo));
+    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+
+    // Live policy changes even if the optional journal append cannot acquire
+    // its lock. Reporting must not wait for another frame or successful save.
+    let store = Arc::clone(&app.session);
+    let guard = store.try_lock().expect("hold session journal");
+    let _ = app.submit_message("/approval always-ask");
+    assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+    assert_eq!(
+        app.program_resume.approval_mode(),
+        Some(ApprovalMode::AlwaysAsk)
+    );
+    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    drop(guard);
+
+    // A running turn owns the agent lock. It must retain the known current
+    // restriction while session receipt refreshes continue independently.
+    let owner = Arc::clone(&app.agent);
+    let guard = owner.try_lock().expect("hold live agent");
+    app.refresh_program_resume();
+    let _ = app.submit_message("/approval yolo");
+    assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+    assert_eq!(
+        app.program_resume.approval_mode(),
+        Some(ApprovalMode::AlwaysAsk)
+    );
+    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+    drop(guard);
+}
+
+#[test]
+fn classic_new_retires_resume_at_commit_without_a_following_ui_update() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.save_enabled = true;
+    let old_id = {
+        let mut session = app.session.try_lock().expect("session");
+        session.session_dir = Some(dir.path().to_path_buf());
+        runtime.block_on(session.save()).expect("accepted save");
+        session.header.id.clone()
+    };
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+    let store = Arc::clone(&app.session);
+    let guard = store.try_lock().expect("hold session lock");
+    let _ = app.submit_message("/new");
+    assert_eq!(app.displayed_session_id.as_deref(), Some(old_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(old_id.as_str()),
+        "a refused /new must keep the current saved session"
+    );
+    drop(guard);
+
+    // Invoke the synchronous command directly, without update()'s later
+    // session refresh hiding a missing clear at the identity boundary.
+    let _ = app.submit_message("/new");
+    let guard = store.try_lock().expect("replacement session");
+    assert_ne!(guard.header.id, old_id);
+    assert_eq!(
+        app.displayed_session_id.as_deref(),
+        Some(guard.header.id.as_str())
+    );
+    assert!(
+        app.program_resume.target_session().is_none(),
+        "/new must retire the old command before returning"
+    );
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+}
+
+#[test]
 fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());

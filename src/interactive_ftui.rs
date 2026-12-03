@@ -57,7 +57,7 @@ use crate::ask::{AskAnswer, AskResponse, AskUiRequest, QuestionReply};
 use crate::autocomplete::{AutocompleteCatalog, AutocompleteItem, AutocompleteItemKind};
 use crate::compaction::ManualCompactionMode;
 use crate::extensions::{ExtensionInteraction, ExtensionUiRequest, ExtensionUiResponse};
-use crate::interactive::program_status::{ProgramStatus, TerminalStatus};
+use crate::interactive::program_status::{ProgramResume, ProgramStatus, TerminalStatus};
 use crate::interactive::{AutocompleteState, PiMsg, extension_commands_for_catalog};
 use crate::interactive::{format_extension_ui_prompt, parse_extension_ui_response};
 use crate::interactive::{plan_commands, resolve_model_selector};
@@ -723,11 +723,13 @@ fn run_external_editor(editor: &str, draft: &str) -> std::io::Result<String> {
     let path = file.path().to_path_buf();
     #[cfg(unix)]
     let status = std::process::Command::new("sh")
+        .env_remove("OSC7577_TOKEN")
         .args(["-c", &format!("{editor} \"$1\""), "--"])
         .arg(&path)
         .status()?;
     #[cfg(not(unix))]
     let status = std::process::Command::new("cmd")
+        .env_remove("OSC7577_TOKEN")
         .args(["/c", &format!("{editor} \"{}\"", path.display())])
         .status()?;
     if !status.success() {
@@ -1034,6 +1036,7 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let mut command = std::process::Command::new("xdg-open");
     command
+        .env_remove("OSC7577_TOKEN")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2321,6 +2324,7 @@ pub struct PiFtuiModel {
     /// What the agent is doing right now (drives header + input routing).
     state: AgentUiState,
     program_status: ProgramStatus,
+    program_resume: ProgramResume,
     /// Sanitized transcript lines (completed messages / system notes).
     transcript: Vec<TranscriptEntry>,
     /// Session identity represented by the transcript. Owner-tagged async
@@ -2933,6 +2937,7 @@ impl PiFtuiModel {
         Self {
             state: AgentUiState::Ready,
             program_status: ProgramStatus::default(),
+            program_resume: ProgramResume::default(),
             transcript: Vec::new(),
             displayed_session_id: None,
             active_tool_scope: None,
@@ -4330,6 +4335,7 @@ impl PiFtuiModel {
                     | PiMsg::ModelCatalog(_)
                     | PiMsg::ResourcesReloadedWithCatalog { .. }
                     | PiMsg::LoginPending { .. }
+                    | PiMsg::TerminalResume { .. }
                     | PiMsg::SystemNote(_)
                     | PiMsg::PlanCommandFinished { .. }
                     | PiMsg::ToolStart { .. }
@@ -4606,6 +4612,7 @@ impl PiFtuiModel {
                 ..
             } => {
                 if self.displayed_session_id.as_deref() != Some(session_id.as_str()) {
+                    self.program_resume.clear_session();
                     self.finish_login_input(true);
                 }
                 self.dismiss_pending_interactions();
@@ -4624,6 +4631,7 @@ impl PiFtuiModel {
                 ..
             } => {
                 if self.displayed_session_id.as_deref() != Some(session_id.as_str()) {
+                    self.program_resume.clear_session();
                     self.finish_login_input(true);
                 }
                 self.dismiss_pending_interactions();
@@ -4764,6 +4772,18 @@ impl PiFtuiModel {
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(sequence.as_bytes());
                 let _ = out.flush();
+            }
+            PiMsg::TerminalResume {
+                session_id,
+                path,
+                cwd,
+                approval_mode,
+            } => {
+                if self.displayed_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.program_resume.set_approval_mode(approval_mode);
+                    self.program_resume
+                        .refresh(&session_id, path.as_deref(), &cwd);
+                }
             }
             PiMsg::LoginPending {
                 provider,
@@ -6015,6 +6035,7 @@ impl PiFtuiModel {
             return true;
         }
         if canon == "/exit" || canon == "/quit" || canon == "/q" {
+            self.program_resume.user_quit();
             self.pending_quit = true;
             return true;
         }
@@ -7815,6 +7836,7 @@ impl PiFtuiModel {
                     // Issue #205: cancel the in-flight turn before quitting;
                     // otherwise teardown blocks on the driver joining a full
                     // provider stream plus remaining tool calls.
+                    self.program_resume.user_quit();
                     self.abort_before_quit();
                     return Cmd::quit();
                 }
@@ -8038,6 +8060,7 @@ impl PiFtuiModel {
                         return self.consume_scroll(|m| m.scroll_down(page));
                     }
                     Some(AppAction::Exit) if self.input.is_empty() => {
+                        self.program_resume.user_quit();
                         self.abort_handoff();
                         return Cmd::quit();
                     }
@@ -9549,6 +9572,7 @@ impl Model for PiFtuiModel {
             } => {
                 // The external editor has returned terminal ownership.
                 self.suspending = false;
+                self.program_resume.regained_terminal();
                 let cmd = self.handle_term(&Event::Resize { width, height });
                 match text {
                     Ok(text) => {
@@ -9592,11 +9616,13 @@ impl Model for PiFtuiModel {
             PiFtuiMsg::Resumed => {
                 self.input.reset_mouse_interaction();
                 self.suspending = false;
+                self.program_resume.regained_terminal();
                 Cmd::none()
             }
             PiFtuiMsg::SuspendFinished(result) => {
                 self.input.reset_mouse_interaction();
                 self.suspending = false;
+                self.program_resume.regained_terminal();
                 match result {
                     Ok((width, height)) => self.handle_term(&Event::Resize { width, height }),
                     Err(error) => {
@@ -12856,6 +12882,7 @@ async fn new_session_command(
                 )));
                 return Err(issues);
             }
+            install_terminal_resume_forwarder(handle, &driver_bash_cwd(template), agent_tx);
             *current_ask
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = handle.ask_tool();
@@ -13414,6 +13441,50 @@ pub(crate) async fn run_set_thinking_command(
     selected
 }
 
+/// Publish the first accepted save before a potentially long provider turn.
+/// The subscriber belongs to this handle; capturing only its store avoids a
+/// handle/listener ownership cycle. A busy store falls back to the next status
+/// snapshot instead of blocking the synchronous event callback.
+fn install_terminal_resume_forwarder(
+    handle: &crate::sdk::AgentSessionHandle,
+    cwd: &std::path::Path,
+    agent_tx: &Sender<PiMsg>,
+) {
+    let store = handle.session_store();
+    let save_enabled = handle.session().save_enabled();
+    let approval_state = handle.session().agent.approval_state();
+    let cwd = cwd.to_path_buf();
+    let tx = agent_tx.clone();
+    let _ = handle.subscribe(move |event| {
+        let crate::agent::AgentEvent::AgentStart { session_id } = event else {
+            return;
+        };
+        let Ok(session) = store.try_lock() else {
+            return;
+        };
+        if session.header.id.as_str() != session_id.as_ref() {
+            return;
+        }
+        let path = if save_enabled {
+            session
+                .persisted_resume_path()
+                .map(std::path::Path::to_path_buf)
+        } else {
+            None
+        };
+        let message = PiMsg::TerminalResume {
+            session_id: session.header.id.clone(),
+            path,
+            cwd: cwd.clone(),
+            approval_mode: approval_state
+                .as_ref()
+                .map(crate::approval::ApprovalState::mode),
+        };
+        drop(session);
+        let _ = tx.send(message);
+    });
+}
+
 /// Capture what the status line shows from the live session and send it to
 /// the UI. The model is labelled the OMP way (display name, else id); the
 /// context figure is the last prompt's size against the model's window.
@@ -13432,6 +13503,7 @@ async fn send_status_snapshot(
         crate::plan::PlanMode::Off => String::from("act"),
         other => other.as_str().to_string(),
     };
+    let save_enabled = handle.session().save_enabled();
     let totals = handle
         .with_session(|session| {
             let (_, usage) = crate::interactive::conversation_from_session(session);
@@ -13448,10 +13520,22 @@ async fn send_status_snapshot(
                     _ => None,
                 })
                 .unwrap_or(0);
-            (usage, last_prompt, session.get_name().unwrap_or_default())
+            (
+                usage,
+                last_prompt,
+                session.get_name().unwrap_or_default(),
+                session.header.id.clone(),
+                if save_enabled {
+                    session
+                        .persisted_resume_path()
+                        .map(std::path::Path::to_path_buf)
+                } else {
+                    None
+                },
+            )
         })
         .await;
-    let Ok((usage, last_prompt, session_name)) = totals else {
+    let Ok((usage, last_prompt, session_name, session_id, path)) = totals else {
         return;
     };
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
@@ -13467,6 +13551,16 @@ async fn send_status_snapshot(
             session_name,
         },
     ));
+    let _ = agent_tx.send(PiMsg::TerminalResume {
+        session_id,
+        path,
+        cwd: cwd.to_path_buf(),
+        approval_mode: handle
+            .session()
+            .agent
+            .approval_state()
+            .map(|state| state.mode()),
+    });
 }
 
 /// The powerline for the FTUI status row, fitted to `width` cells; segments
@@ -14241,6 +14335,7 @@ async fn resume_prepared_session(
     agent_tx: &Sender<PiMsg>,
     runtime_handle: &asupersync::runtime::RuntimeHandle,
 ) -> std::result::Result<bool, String> {
+    let resume_cwd = driver_bash_cwd(&options);
     match crate::sdk::create_agent_session_deferred_mcp(options).await {
         Ok(mut new_handle) => {
             if let Err(error) = prepared.retire_cost_for(&mut new_handle).await {
@@ -14268,6 +14363,7 @@ async fn resume_prepared_session(
                 )));
                 return Err(issues);
             }
+            install_terminal_resume_forwarder(handle, &resume_cwd, agent_tx);
             *current_ask
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = handle.ask_tool();
@@ -15126,6 +15222,7 @@ pub fn run(
                         &driver_command_registry,
                     ))
                     .await?;
+                install_terminal_resume_forwarder(&handle, &bash_cwd, &agent_tx);
                 if let Some(bridge) = &driver_web_bridge {
                     update_web_privacy(bridge, &handle);
                     driver_web_privacy_ready.store(true, std::sync::atomic::Ordering::Release);
@@ -16091,6 +16188,7 @@ pub fn run(
     }
     let terminal_failure = Arc::clone(&model.terminal_failure);
     model.program_status.start();
+    model.program_resume.start(false, inline, disable_mouse_capture);
     // Inline mode preserves shell scrollback (bead acceptance #2): the UI
     // anchors at the bottom, auto-sized to content within bounds; alt-screen
     // remains the default.
@@ -22814,6 +22912,414 @@ mod tests {
             sim.model().program_status.reported(),
             Some(TerminalStatus::Idle)
         );
+    }
+
+    #[test]
+    fn terminal_resume_first_save_is_published_before_provider_output() {
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("first-turn.jsonl");
+            let mut stored = crate::session::Session::in_memory();
+            stored.path = Some(path.clone());
+            stored.session_dir = Some(directory.path().to_path_buf());
+            let owner = stored.header.id.clone();
+            assert!(stored.persisted_resume_path().is_none());
+            let provider = Arc::new(NativePromptProbe {
+                pause_after_record: true,
+                ..Default::default()
+            });
+            let mut handle = terminal_resume_test_handle(stored, true, Arc::clone(&provider));
+            let store = handle.session_store();
+            let (tx, rx) = mpsc::channel();
+            install_terminal_resume_forwarder(&handle, directory.path(), &tx);
+            let controls: TurnControlSlot = Arc::default();
+            let mut turn = Box::pin(run_prompt_turn(
+                &mut handle,
+                "keep this first saved turn".into(),
+                Vec::new(),
+                &tx,
+                &controls,
+            ));
+            let entered = futures::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(turn.as_mut(), cx).is_pending());
+                if provider.calls.lock().unwrap().len() == 1 {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                entered,
+            )
+            .await
+            .expect("first turn must reach its paused provider");
+
+            let mut reports = 0;
+            for message in rx.try_iter() {
+                assert!(
+                    !matches!(&message, PiMsg::AgentDone { .. } | PiMsg::TextDelta(_)),
+                    "restoration must be available before any provider output"
+                );
+                if let PiMsg::TerminalResume {
+                    session_id,
+                    path: reported,
+                    cwd,
+                    ..
+                } = message
+                {
+                    assert_eq!(session_id, owner);
+                    assert_eq!(reported.as_deref(), Some(path.as_path()));
+                    assert_eq!(cwd, directory.path());
+                    reports += 1;
+                }
+            }
+            assert_eq!(
+                reports, 1,
+                "the first save must not wait for turn completion"
+            );
+            assert_eq!(
+                store.try_lock().unwrap().persisted_resume_path(),
+                Some(path.as_path())
+            );
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("keep this first saved turn")
+            );
+            assert!(controls.lock().unwrap().current.as_ref().unwrap().abort());
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                turn,
+            )
+            .await
+            .expect("paused turn must drain after cancellation");
+        });
+    }
+
+    #[test]
+    fn terminal_resume_forwarder_refuses_unsaved_ephemeral_and_foreign_sessions() {
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (persisted, save_enabled) in [(false, true), (true, false), (true, true)] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut stored = crate::session::Session::create_with_dir(Some(
+                    directory.path().join("sessions"),
+                ));
+                stored.header.cwd = directory.path().display().to_string();
+                stored.reserve_persistence_path().unwrap();
+                let path = stored.session_file().unwrap().to_path_buf();
+                assert!(stored.persisted_resume_path().is_none());
+                if persisted {
+                    stored.append_message(crate::session::SessionMessage::User {
+                        content: crate::model::UserContent::Text(String::from("saved input")),
+                        timestamp: Some(0),
+                    });
+                    stored.save().await.unwrap();
+                }
+                let owner = stored.header.id.clone();
+                let handle = terminal_resume_test_handle(
+                    stored,
+                    save_enabled,
+                    Arc::new(NativePromptProbe::default()),
+                );
+                let store = handle.session_store();
+                let (tx, rx) = mpsc::channel();
+                install_terminal_resume_forwarder(&handle, directory.path(), &tx);
+                handle
+                    .listeners()
+                    .notify(&crate::agent::AgentEvent::AgentStart {
+                        session_id: Arc::from("foreign session"),
+                    });
+                assert!(
+                    rx.try_recv().is_err(),
+                    "foreign event cannot publish this store"
+                );
+                let start = crate::agent::AgentEvent::AgentStart {
+                    session_id: Arc::from(owner.as_str()),
+                };
+                let guard = store.try_lock().unwrap();
+                handle.listeners().notify(&start);
+                assert!(
+                    rx.try_recv().is_err(),
+                    "busy store must never block event delivery"
+                );
+                drop(guard);
+                // The ordinary completion snapshot is the fallback when the
+                // first-save callback observes a contended store.
+                send_status_snapshot(&handle, directory.path(), &tx).await;
+                assert!(matches!(rx.try_recv().unwrap(), PiMsg::StatusSnapshot(_)));
+                for callback in [false, true] {
+                    if callback {
+                        handle.listeners().notify(&start);
+                    }
+                    let PiMsg::TerminalResume {
+                        session_id,
+                        path: reported,
+                        cwd,
+                        ..
+                    } = rx.try_recv().unwrap()
+                    else {
+                        panic!("current session must publish explicit resume eligibility");
+                    };
+                    assert_eq!(session_id, owner);
+                    assert_eq!(cwd, directory.path());
+                    assert_eq!(
+                        reported.as_deref(),
+                        (persisted && save_enabled).then_some(path.as_path()),
+                        "reserved names and ephemeral sessions are not resumable"
+                    );
+                }
+                assert!(rx.try_recv().is_err());
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn terminal_resume_refreshes_live_approval_even_when_journaling_fails() {
+        use crate::approval::ApprovalMode;
+
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for quarantine in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut stored = crate::session::Session::in_memory();
+                stored.path = Some(directory.path().join("approval.jsonl"));
+                stored.session_dir = Some(directory.path().to_path_buf());
+                stored.append_message(crate::session::SessionMessage::User {
+                    content: crate::model::UserContent::Text(String::from("saved input")),
+                    timestamp: Some(0),
+                });
+                stored.save().await.unwrap();
+                let owner = stored.header.id.clone();
+                let mut handle = terminal_resume_test_handle(
+                    stored,
+                    true,
+                    Arc::new(NativePromptProbe::default()),
+                );
+                let state = handle.session().agent.approval_state().unwrap();
+                state.set_mode(ApprovalMode::Yolo);
+                let (tx, rx) = mpsc::channel();
+                install_terminal_resume_forwarder(&handle, directory.path(), &tx);
+                let (_unused, mut model) = new_model();
+                model.displayed_session_id = Some(owner.clone());
+                send_status_snapshot(&handle, directory.path(), &tx).await;
+                for message in rx.try_iter() {
+                    let _ = model.handle_agent(message);
+                }
+                assert_eq!(
+                    model.program_resume.approval_mode(),
+                    Some(ApprovalMode::Yolo)
+                );
+                assert_eq!(model.program_resume.target_session(), Some(owner.as_str()));
+
+                if quarantine {
+                    handle
+                        .session()
+                        .provider_admission_gate()
+                        .block(String::from("fixture approval journal unavailable"));
+                }
+                workspace_commands::run(
+                    workspace_commands::WorkspaceCommand::Approval,
+                    "always-ask",
+                    &mut handle,
+                    directory.path(),
+                    None,
+                    None,
+                    &tx,
+                )
+                .await;
+                assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+                let result = rx.try_recv().unwrap();
+                assert_eq!(matches!(result, PiMsg::AgentError(_)), quarantine);
+                // The driver reaches this snapshot for both success and an
+                // approval journal error. The effective policy is already live.
+                send_status_snapshot(&handle, directory.path(), &tx).await;
+                for message in rx.try_iter() {
+                    let _ = model.handle_agent(message);
+                }
+                assert_eq!(
+                    model.program_resume.approval_mode(),
+                    Some(ApprovalMode::AlwaysAsk)
+                );
+                assert_eq!(model.program_resume.target_session(), Some(owner.as_str()));
+
+                handle
+                    .listeners()
+                    .notify(&crate::agent::AgentEvent::AgentStart {
+                        session_id: Arc::from(owner.as_str()),
+                    });
+                assert!(
+                    matches!(
+                        rx.try_recv().unwrap(),
+                        PiMsg::TerminalResume {
+                            approval_mode: Some(ApprovalMode::AlwaysAsk),
+                            ..
+                        }
+                    ),
+                    "the first-save subscriber must read live state, not its initial mode"
+                );
+                let _ = model.handle_agent(PiMsg::TerminalResume {
+                    session_id: String::from("previous session"),
+                    path: Some(directory.path().join("stale.jsonl")),
+                    cwd: directory.path().to_path_buf(),
+                    approval_mode: Some(ApprovalMode::Yolo),
+                });
+                assert_eq!(
+                    model.program_resume.approval_mode(),
+                    Some(ApprovalMode::AlwaysAsk),
+                    "stale session metadata cannot relax the current resume command"
+                );
+            }
+        });
+    }
+
+    fn terminal_resume_test_handle(
+        stored: crate::session::Session,
+        save_enabled: bool,
+        provider: Arc<NativePromptProbe>,
+    ) -> crate::sdk::AgentSessionHandle {
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::from_tools(Vec::new()),
+            crate::agent::AgentConfig {
+                approval_state: Some(crate::approval::ApprovalState::default()),
+                ..Default::default()
+            },
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(stored)),
+            save_enabled,
+            crate::compaction::ResolvedCompactionSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        )
+    }
+
+    #[test]
+    fn terminal_resume_tracks_only_the_displayed_saved_session() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let cwd = std::env::temp_dir();
+        let report = |id: &str, saved: bool| PiFtuiMsg::Agent(PiMsg::TerminalResume {
+            session_id: id.to_string(),
+            path: saved.then(|| cwd.join(format!("{id}.jsonl"))),
+            cwd: cwd.clone(),
+            approval_mode: Some(crate::approval::ApprovalMode::AlwaysAsk),
+        });
+        let reset = |id: &str| PiFtuiMsg::Agent(PiMsg::ConversationReset {
+            session_id: id.to_string(),
+            messages: Vec::new(),
+            usage: crate::model::Usage::default(),
+            status: None,
+        });
+        sim.send(reset("first"));
+        sim.send(report("first", false));
+        assert!(sim.model().program_resume.target_session().is_none());
+        sim.send(report("first", true));
+        assert_eq!(sim.model().program_resume.target_session(), Some("first"));
+        sim.send(report("foreign", true));
+        assert_eq!(sim.model().program_resume.target_session(), Some("first"));
+        sim.send(reset("replacement"));
+        assert!(sim.model().program_resume.target_session().is_none());
+        sim.send(report("first", true));
+        assert!(sim.model().program_resume.target_session().is_none());
+        sim.send(report("replacement", true));
+        assert_eq!(
+            sim.model().program_resume.target_session(),
+            Some("replacement")
+        );
+        sim.send(report("replacement", false));
+        assert!(sim.model().program_resume.target_session().is_none());
+    }
+
+    #[test]
+    fn terminal_resume_retains_terminal_loss_and_clears_only_user_exit() {
+        for exit in [
+            "terminal-failed",
+            "bridge-closed",
+            "restart",
+            "quit",
+            "ctrl-c",
+            "ctrl-d",
+        ] {
+            let (_tx, mut model) = new_model();
+            let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            model.restart_request = Some(Arc::clone(&restart));
+            model.displayed_session_id = Some(String::from("saved"));
+            let cwd = std::env::temp_dir();
+            model
+                .program_resume
+                .refresh("saved", Some(&cwd.join("saved.jsonl")), &cwd);
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            match exit {
+                "terminal-failed" => {
+                    sim.send(PiFtuiMsg::TerminalFailed(String::from("terminal unavailable")));
+                }
+                "bridge-closed" => {
+                    sim.send(PiFtuiMsg::Agent(PiMsg::UiShutdown));
+                }
+                "restart" | "quit" => {
+                    sim.model_mut().input.set_text(&format!("/{exit}"));
+                    sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+                }
+                "ctrl-c" => {
+                    sim.inject_event(key(KeyCode::Char('c'), Modifiers::CTRL));
+                    sim.inject_event(key(KeyCode::Char('c'), Modifiers::CTRL));
+                }
+                "ctrl-d" => {
+                    sim.inject_event(key(KeyCode::Char('d'), Modifiers::CTRL));
+                }
+                _ => unreachable!(),
+            }
+            if matches!(exit, "terminal-failed" | "bridge-closed" | "restart") {
+                assert_eq!(
+                    sim.model().program_resume.target_session(),
+                    Some("saved"),
+                    "{exit}"
+                );
+            } else {
+                assert!(sim.model().program_resume.target_session().is_none(), "{exit}");
+                sim.send(PiFtuiMsg::Agent(PiMsg::TerminalResume {
+                    session_id: String::from("saved"),
+                    path: Some(cwd.join("late-save.jsonl")),
+                    cwd: cwd.clone(),
+                    approval_mode: Some(crate::approval::ApprovalMode::AlwaysAsk),
+                }));
+                assert!(
+                    sim.model().program_resume.target_session().is_none(),
+                    "a late save cannot rearm an explicit {exit}"
+                );
+            }
+            assert_eq!(
+                restart.load(std::sync::atomic::Ordering::SeqCst),
+                exit == "restart"
+            );
+        }
     }
 
     #[test]

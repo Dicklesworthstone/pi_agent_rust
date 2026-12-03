@@ -369,6 +369,7 @@ impl PiApp {
         // The shell properly handles quoting, arguments, and PATH lookup
         #[cfg(unix)]
         let status = std::process::Command::new("sh")
+            .env_remove("OSC7577_TOKEN")
             .args(["-c", &format!("{editor} \"$1\"")])
             .arg("--") // separator for positional args
             .arg(&temp_path)
@@ -376,6 +377,7 @@ impl PiApp {
 
         #[cfg(not(unix))]
         let status = std::process::Command::new("cmd")
+            .env_remove("OSC7577_TOKEN")
             .args(["/c", &format!("{} \"{}\"", editor, temp_path.display())])
             .status();
 
@@ -617,6 +619,7 @@ impl PiApp {
     }
 
     pub(super) fn quit_cmd(&mut self) -> Cmd {
+        self.program_resume.user_quit();
         self.retire_login();
         self.abort_agent();
         if let Some(handle) = self.abort_handle.take() {
@@ -765,7 +768,11 @@ impl PiApp {
                     // Send SIGTSTP to our process. When resumed via `fg`, status() returns
                     // and we show the resumed message.
                     let pid = std::process::id().to_string();
-                    let _ = Command::new("kill").args(["-TSTP", &pid]).status();
+                    let _ = Command::new("kill")
+                        .env_remove("OSC7577_TOKEN")
+                        .args(["-TSTP", &pid])
+                        .status();
+                    self.program_resume.regained_terminal();
                     self.status_message = Some("Resumed from background".to_string());
                 }
                 #[cfg(not(unix))]
@@ -790,6 +797,7 @@ impl PiApp {
                         self.status_message = Some(format!("Editor error: {e}"));
                     }
                 }
+                self.program_resume.regained_terminal();
                 None
             }
             AppAction::Help => self.handle_slash_command(SlashCommand::Help, ""),
@@ -1201,6 +1209,7 @@ fn windows_powershell() -> Option<std::process::Command> {
         PathBuf::from("powershell.exe")
     };
     let mut command = std::process::Command::new(executable);
+    command.env_remove("OSC7577_TOKEN");
     command.args([
         "-NoLogo",
         "-NoProfile",

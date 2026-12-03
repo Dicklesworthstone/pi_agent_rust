@@ -113,11 +113,20 @@ use self::commands::{
 // Session→conversation snapshot; re-exported for the ftui migration stack
 // (bd-cv653.9.1) to rebuild its transcript after /resume.
 pub use self::conversation::conversation_from_session;
-use self::program_status::{ProgramStatus, TerminalStatus};
+use self::program_status::{ProgramResume, ProgramStatus, TerminalStatus};
 pub(crate) use self::tree::{
     branch_candidates, fork_candidates, format_branch_candidates, format_fork_candidates,
     select_branch_candidate, select_fork_candidate,
 };
+
+/// Authorize terminal restoration for the actual Pi CLI launch.
+///
+/// Call once with the original Pi argument vector, before opening an
+/// interactive interface. Library-only hosts remain opted out because their
+/// executable and caller-supplied session policy may not follow Pi's CLI.
+pub fn configure_terminal_resume_for_cli(raw_args: &[String]) {
+    program_status::configure_cli_resume(raw_args);
+}
 
 /// Where `/export` writes when it is given no argument.
 ///
@@ -219,6 +228,7 @@ impl TmuxWheelGuard {
 
         // Get the current pane ID.
         let pane = std::process::Command::new("tmux")
+            .env_remove("OSC7577_TOKEN")
             .args(["display-message", "-p", "#{pane_id}"])
             .output()
             .ok()
@@ -254,6 +264,7 @@ impl TmuxWheelGuard {
     /// Query the current tmux binding for a key in the root table.
     fn get_binding(key: &str) -> Option<String> {
         let output = std::process::Command::new("tmux")
+            .env_remove("OSC7577_TOKEN")
             .args(["list-keys", "-T", "root"])
             .output()
             .ok()?;
@@ -364,7 +375,10 @@ impl TmuxWheelGuard {
             .and_then(|line| Self::binding_command(line, key_name))
             .unwrap_or_default();
         let args = Self::pane_scoped_binding_args(pane, key_name, fallback);
-        let _ = std::process::Command::new("tmux").args(&args).status();
+        let _ = std::process::Command::new("tmux")
+            .env_remove("OSC7577_TOKEN")
+            .args(&args)
+            .status();
     }
 
     fn pane_scoped_binding_args(pane: &str, key_name: &str, fallback: String) -> Vec<String> {
@@ -391,6 +405,7 @@ impl TmuxWheelGuard {
         } else {
             // No previous binding — unbind to revert to tmux default behavior.
             let _ = std::process::Command::new("tmux")
+                .env_remove("OSC7577_TOKEN")
                 .args(["unbind-key", "-T", "root", key_name])
                 .stdin(std::process::Stdio::null())
                 .status();
@@ -401,7 +416,8 @@ impl TmuxWheelGuard {
         use std::io::Write as _;
 
         let mut cmd = std::process::Command::new("tmux");
-        cmd.args(["source-file", "-"])
+        cmd.env_remove("OSC7577_TOKEN")
+            .args(["source-file", "-"])
             .stdin(std::process::Stdio::piped());
         let Ok(mut child) = crate::tools::guard_process_spawn(|| cmd.spawn()) else {
             return;
@@ -2166,6 +2182,8 @@ pub async fn run_interactive(
             app.set_btw_factory(factory);
         }
         app.program_status.start();
+        app.program_resume.start(true, false, disable_mouse_capture);
+        app.refresh_program_resume();
         let mut program = Program::new(app)
             .with_alt_screen()
             .with_input_receiver(ui_rx);
@@ -2346,6 +2364,14 @@ pub enum PiMsg {
     /// charmed stack ignores it because its header re-emits the title every
     /// frame.
     TerminalTitle(String),
+    /// Exact accepted persistence metadata for the foreground terminal.
+    /// The classic UI reads its shared session directly.
+    TerminalResume {
+        session_id: String,
+        path: Option<PathBuf>,
+        cwd: PathBuf,
+        approval_mode: Option<crate::approval::ApprovalMode>,
+    },
     /// FTUI `/login` state (the charmed stack keeps its own pending login and
     /// ignores this). `Some(provider)` routes the next submitted line to the
     /// login as a code or key, never echoed into the transcript; `None` ends
@@ -2700,6 +2726,7 @@ fn read_jj_change(cwd: &Path) -> Option<String> {
     }
 
     let output = std::process::Command::new("jj")
+        .env_remove("OSC7577_TOKEN")
         .args([
             "log",
             "-r",
@@ -3328,6 +3355,7 @@ pub struct PiApp {
     spinner: SpinnerModel,
     agent_state: AgentState,
     program_status: ProgramStatus,
+    program_resume: ProgramResume,
 
     // Terminal dimensions
     term_width: usize,
@@ -3909,6 +3937,7 @@ impl PiApp {
             spinner,
             agent_state: AgentState::Idle,
             program_status: ProgramStatus::default(),
+            program_resume: ProgramResume::default(),
             term_width,
             term_height,
             editor_padding_x,
@@ -4174,6 +4203,26 @@ impl PiApp {
         }
     }
 
+    fn refresh_program_resume(&mut self) {
+        let approval_mode = self
+            .agent
+            .try_lock()
+            .ok()
+            .map(|agent| agent.approval_state().map(|state| state.mode()));
+        if let Some(mode) = approval_mode {
+            self.program_resume.set_approval_mode(mode);
+        }
+        if let Ok(session) = self.session.try_lock() {
+            let path = if self.save_enabled {
+                session.persisted_resume_path()
+            } else {
+                None
+            };
+            self.program_resume
+                .refresh(&session.header.id, path, &self.cwd);
+        }
+    }
+
     /// Handle messages (keyboard input, async events, etc.).
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, msg: Message) -> Option<Cmd> {
@@ -4210,6 +4259,7 @@ impl PiApp {
             })
         };
         self.program_status.refresh(foreground);
+        self.refresh_program_resume();
         let became_busy = !was_busy && !matches!(self.agent_state, AgentState::Idle);
         let spinner_became_visible = !was_spinner_visible && self.spinner_visible();
         let result = if became_busy || spinner_became_visible {

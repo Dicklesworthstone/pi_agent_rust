@@ -4714,6 +4714,18 @@ impl Session {
         })
     }
 
+    /// An exact saved file accepted by this session, suitable for a terminal
+    /// resume command. Reserved filenames and failed/replaced sources are not
+    /// persistence receipts. This lookup performs no filesystem I/O.
+    pub(crate) fn persisted_resume_path(&self) -> Option<&Path> {
+        let path = self.persisted_path.as_deref()?;
+        let header = self.persisted_header.as_ref()?;
+        (self.path.as_deref() == Some(path)
+            && header.id == self.header.id
+            && !self.source_integrity_failed)
+            .then_some(path)
+    }
+
     /// Reserve the exact filename the first save will use, without disk writes.
     ///
     /// Call after configuring the session's working directory and storage
@@ -19629,6 +19641,33 @@ mod tests {
         session.source_integrity_failed = false;
         session.persisted_entry_count.store(3, Ordering::SeqCst);
         assert!(!session.entry_is_persisted(0));
+    }
+
+    #[test]
+    fn resume_path_requires_an_accepted_receipt_for_the_current_session() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let mut session = Session::in_memory();
+        session.session_dir = Some(temp_dir.path().to_path_buf());
+        session.reserve_persistence_path().expect("reserve path");
+        assert!(session.session_file().is_some());
+        assert!(session.persisted_resume_path().is_none());
+        session.append_message(make_test_message("saved"));
+        run_async(session.save()).expect("save receipt");
+        let saved = session.path.clone().expect("saved path");
+        assert_eq!(session.persisted_resume_path(), Some(saved.as_path()));
+
+        let reopened = run_async(Session::open(saved.to_string_lossy().as_ref()))
+            .expect("reopen saved session");
+        assert_eq!(reopened.persisted_resume_path(), Some(saved.as_path()));
+        session.path = Some(temp_dir.path().join("not-yet-saved.jsonl"));
+        assert!(session.persisted_resume_path().is_none());
+        session.path = Some(saved);
+        let id = session.header.id.clone();
+        session.header.id = String::from("different-session");
+        assert!(session.persisted_resume_path().is_none());
+        session.header.id = id;
+        session.source_integrity_failed = true;
+        assert!(session.persisted_resume_path().is_none());
     }
 
     #[test]

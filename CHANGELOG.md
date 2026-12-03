@@ -16,6 +16,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **Authenticated terminal session restoration (OSC 7577).**
+  Classic TUI and FrankenTUI advertise the exact saved session and working directory after an accepted save, including during the first active turn. Resume commands preserve reviewed launch restrictions and the current approval mode, omit prompts and credentials, and decline unsupported launch authority. Explicit quit and committed session replacement retire old records; terminal loss retains them, and foreground reacquisition issues a fresh authenticated report.
 - **Morse inference provider and public model discovery (`#291`).**
   Added the `morse` OpenAI-compatible provider preset (`MORSE_API_KEY`, `https://inference.trymorse.ai/v1`), restricted `/v1/models` discovery for Morse to executable `chat` models, parsed Morse top-level `reasoning_efforts`, and forwarded plain `reasoning_effort` on Chat Completions requests for reasoning-capable models.
 - **Complete JSON provider endpoints, OpenRouter tool-turn reasoning, and Copilot routing.**

@@ -814,6 +814,7 @@ fn main_impl() -> Result<()> {
     let Some((mut cli, extension_flags, raw_args)) = parse_cli_from_env()? else {
         return Ok(());
     };
+    pi::interactive::configure_terminal_resume_for_cli(&raw_args);
 
     validate_fetch_models_is_standalone(&cli, &extension_flags, &raw_args)?;
     if cli.version {

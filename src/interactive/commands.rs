@@ -1127,6 +1127,7 @@ fn copy_via_clip_exe(text: &str) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut command = Command::new("clip.exe");
     command
+        .env_remove("OSC7577_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2849,6 +2850,7 @@ impl PiApp {
                     self.title_cancellation = None;
                     self.title_requested = false;
                     self.role_model_overrides.clear();
+                    self.program_resume.clear_session();
                     self.displayed_session_id = Some(new_session_id.clone());
                     self.session_picker = None;
                     self.tree_ui = None;
@@ -4101,6 +4103,7 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
 
         let (report, changed) = super::workspace_reports::approval(&state, args);
         if let Some(mode) = changed {
+            self.program_resume.set_approval_mode(Some(mode));
             Self::log_approval_transition(&self.session, mode);
         }
         self.show_workspace_report(report);

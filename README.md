@@ -845,6 +845,21 @@ Sessions support:
 - Model/thinking level change tracking
 - Automatic compaction for long conversations
 
+**Terminal restoration.** In terminals supporting [OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume),
+both interactive interfaces advertise an authenticated command for the current
+session after Pi accepts a successful save. The command reopens that exact
+session in its working directory and preserves reviewed launch restrictions,
+including tool selection and disabled extensions/MCP. It carries the current
+approval policy, including changes made through `/approval` during the session.
+Explicit quit clears the record; unexpected terminal loss retains it for the
+terminal's restore decision. Ephemeral sessions are never advertised.
+
+Initial prompts and credentials are not copied into the command. Launches with
+unsupported resource/configuration overrides, extension flags, or unrecorded
+application environment overrides decline restoration, so a terminal restart
+cannot silently discard those restrictions. The terminal decides whether to
+accept and restore a report; support does not guarantee restoration.
+
 ### Extended Thinking
 
 Enable deep reasoning for complex problems:
