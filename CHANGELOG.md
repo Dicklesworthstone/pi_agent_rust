@@ -65,6 +65,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Recovered plan ownership follows classic TUI and RPC navigation.**
+  Startup, session replacement, branch navigation, and forks restore checkpoint-only planning restrictions and bind durable submission to the accepted session. Copied fork checkpoints receive the new session identity before saving; invalid targets preserve current approval and files. Recovered proposals require fresh review, disabled built-ins stay off, and goal/ACP replay keeps unreadable histories read-only.
 - **File stream cancellation prevents unintended transfers.**
   `fs.createReadStream`, `fs.createWriteStream`, and `FileHandle` streams honor constructor `AbortSignal` options. Already cancelled pathname streams cannot create or truncate files; active cancellation settles queued writes and stops reads while preserving descriptor ownership and cleanup policy.
 - **Recovered planning sessions can submit durable proposals.**

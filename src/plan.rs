@@ -22,33 +22,13 @@ pub(crate) use session::{
     startup_plan_mode,
 };
 
-/// Replay the saved plan-mode transitions on the active Session branch.
-/// The caller resets the live PlanState, which keeps approved/pending plans
-/// read-only when their memory-only proposal cannot be reconstructed.
+/// Read saved plan restrictions on the active Session branch, including
+/// checkpoints written without a legacy mode journal. Consumers that cannot
+/// return a validation error must keep an unreadable branch read-only.
+/// Transactional session installers use `startup_plan_mode` before committing
+/// the candidate so an invalid checkpoint preserves the departing session.
 pub(crate) fn replayed_plan_mode(session: &crate::session::Session) -> PlanMode {
-    session
-        .entries_for_current_path()
-        .iter()
-        .filter_map(|entry| {
-            let crate::session::SessionEntry::Custom(custom) = entry else {
-                return None;
-            };
-            if custom.custom_type != "plan_mode" {
-                return None;
-            }
-            custom
-                .data
-                .as_ref()
-                .and_then(|data| data.get("mode"))
-                .and_then(serde_json::Value::as_str)
-        })
-        .fold(PlanMode::Off, |current, mode| match mode {
-            "off" => PlanMode::Off,
-            "planning" | "rejected" => PlanMode::Planning,
-            "pending_approval" => PlanMode::PendingApproval,
-            "approved" => PlanMode::Approved,
-            _ => current,
-        })
+    startup_plan_mode(session).unwrap_or(PlanMode::Planning)
 }
 
 /// Maximum UTF-8 bytes retained for one submitted plan. The tool checks this
@@ -541,6 +521,63 @@ impl PlanState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_restrictions_include_checkpoints_only_on_the_selected_branch() {
+        let mut session = crate::session::Session::in_memory();
+        let root = session.append_custom_entry("root".to_string(), None);
+        let checkpoint = session.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(serde_json::json!({
+                "schema": "pi.plan.checkpoint.v1",
+                "sessionId": session.header.id,
+                "mode": "approved",
+                "plan": "Saved proposal still requires a fresh review",
+            })),
+        );
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Approved);
+        session.append_custom_entry(
+            "plan_mode".to_string(),
+            Some(serde_json::json!({"mode": "off"})),
+        );
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Off);
+        assert!(session.navigate_to(&root));
+        session.append_custom_entry("sibling".to_string(), None);
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Off);
+        assert!(session.navigate_to(&checkpoint));
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Approved);
+    }
+
+    #[test]
+    fn unreadable_saved_plan_restrictions_fail_closed_for_infallible_consumers() {
+        for data in [
+            None,
+            Some(serde_json::json!({
+                "schema": "pi.plan.checkpoint.v1",
+                "sessionId": "another-session",
+                "mode": "off",
+                "plan": null,
+            })),
+        ] {
+            let mut session = crate::session::Session::in_memory();
+            session.append_custom_entry(
+                "plan_mode".to_string(),
+                Some(serde_json::json!({"mode": "off"})),
+            );
+            session.append_custom_entry("plan_checkpoint".to_string(), data);
+            assert!(startup_plan_mode(&session).is_err());
+            assert_eq!(replayed_plan_mode(&session), PlanMode::Planning);
+        }
+        for cycle in [false, true] {
+            let mut session = crate::session::Session::in_memory();
+            let leaf = session.append_custom_entry("ordinary".to_string(), None);
+            let crate::session::SessionEntry::Custom(custom) = &mut session.entries[0] else {
+                panic!("custom fixture");
+            };
+            custom.base.parent_id = Some(if cycle { leaf } else { "missing".to_string() });
+            assert_eq!(replayed_plan_mode(&session), PlanMode::Planning);
+        }
+    }
 
     fn review_fixture() -> (PlanState, PlanReview) {
         let state = PlanState::new();

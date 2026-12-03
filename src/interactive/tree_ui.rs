@@ -126,14 +126,17 @@ fn install_memory_tree_navigation(
     } else {
         candidate.reset_leaf();
     }
-    let prompt = if candidate.leaf_id() == live.leaf_id() {
+    let branch_plan = if candidate.leaf_id() == live.leaf_id() {
         None
     } else {
-        Some(crate::plan::replacement_system_prompt(
-            agent,
-            &agent.handle.session_store(),
-            live,
-        )?)
+        let mode = if agent.shared_tools().snapshot().builtins_disabled() {
+            crate::plan::PlanMode::Off
+        } else {
+            crate::plan::startup_plan_mode(&candidate)?
+        };
+        let prompt =
+            crate::plan::replacement_system_prompt(agent, &agent.handle.session_store(), live)?;
+        Some((prompt, mode))
     };
     let (messages_for_ui, usage) = conversation_from_session(&candidate);
     let agent_messages = candidate.to_messages_for_current_path();
@@ -144,11 +147,10 @@ fn install_memory_tree_navigation(
         .session_mut()
         .invalidate_background_compaction();
     agent.replace_messages(agent_messages);
-    if let Some(prompt) = prompt {
-        agent
-            .plan_state()
-            .reset_for_session(crate::plan::replayed_plan_mode(live));
+    if let Some((prompt, mode)) = branch_plan {
+        agent.plan_state().reset_for_session(mode);
         agent.set_system_prompt(prompt);
+        crate::plan::bind_recovered_plan_submission(agent.handle.session_mut(), live);
         agent.plans.clear_review();
         agent.plans.forget_model_restore();
     }
@@ -833,6 +835,228 @@ mod tests {
         (session, current_leaf_id, target_leaf_id)
     }
 
+    fn append_saved_plan(session: &mut Session, valid: bool) -> String {
+        session.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(json!({
+                "schema": if valid { "pi.plan.checkpoint.v1" } else { "invalid" },
+                "sessionId": session.header.id,
+                "mode": "approved",
+                "plan": "Historical proposal needs a fresh review",
+            })),
+        )
+    }
+
+    #[test]
+    fn session_replacement_rebinds_recovered_submission_to_the_new_owner() {
+        let temp = TempDir::new().unwrap();
+        let source = Session::create_with_dir(Some(temp.path().join("sessions")));
+        let session = Arc::new(Mutex::new(source));
+        let mut agent = test_agent(Arc::clone(&session), true);
+        let old_review = approve_plan(&mut agent);
+        let old_tools = agent.shared_tools().snapshot();
+        let source_path = session.try_lock().unwrap().path.clone().unwrap();
+        let source_bytes = std::fs::read(&source_path).unwrap();
+        let actions = agent.handle.session().session_action_admission_gate();
+        let agent = Arc::new(Mutex::new(agent));
+        let mut target = Session::create_with_dir(Some(temp.path().join("sessions")));
+        let target_id = target.header.id.clone();
+        append_saved_plan(&mut target, true);
+        runtime().block_on(target.save()).unwrap();
+        let target_path = target.path.clone().unwrap();
+        let target_bytes = std::fs::read(&target_path).unwrap();
+        let messages = target.to_messages_for_current_path();
+
+        runtime()
+            .block_on(PiApp::try_install_session(
+                &session, &agent, &actions, target, messages, None, false,
+            ))
+            .unwrap();
+        assert_eq!(session.try_lock().unwrap().header.id, target_id);
+        let state = agent.try_lock().unwrap().plan_state();
+        assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+        assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+        assert_eq!(
+            agent.try_lock().unwrap().system_prompt(),
+            Some("Independent instructions")
+        );
+        assert!(
+            agent
+                .try_lock()
+                .unwrap()
+                .handle
+                .pending_plan_review()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&target_path).unwrap(), target_bytes);
+        let stale = runtime()
+            .block_on(old_tools.get("submit_plan").unwrap().execute(
+                "old-session",
+                json!({"plan": "Must not reach the replacement"}),
+                None,
+            ))
+            .unwrap_err();
+        assert!(stale.to_string().contains("PLAN_SESSION_CHANGED"));
+        let tools = agent.try_lock().unwrap().shared_tools().snapshot();
+        let output = runtime()
+            .block_on(tools.get("submit_plan").unwrap().execute(
+                "replacement-session",
+                json!({"plan": "Fresh replacement proposal"}),
+                None,
+            ))
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+        assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+        let mut owner = agent.try_lock().unwrap();
+        let review = owner.handle.pending_plan_review().unwrap().unwrap();
+        assert_eq!(review.text(), "Fresh replacement proposal");
+        assert!(!review.same_submission(&old_review));
+        let cx = crate::agent_cx::AgentCx::for_request();
+        assert!(
+            runtime()
+                .block_on(owner.handle.approve_plan_review(&cx, &old_review))
+                .is_err()
+        );
+        let approved = runtime()
+            .block_on(owner.handle.approve_plan_review(&cx, &review))
+            .unwrap();
+        assert!(matches!(
+            approved.persistence,
+            crate::plan::PlanPersistence::Saved
+        ));
+        assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+        assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
+        let reopened = runtime()
+            .block_on(Session::open(target_path.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(reopened.header.id, target_id);
+        assert_eq!(
+            crate::plan::startup_plan_mode(&reopened).unwrap(),
+            crate::plan::PlanMode::Approved
+        );
+    }
+
+    #[test]
+    fn malformed_replacement_checkpoint_preserves_current_plan_and_disk() {
+        let temp = TempDir::new().unwrap();
+        let source = Session::create_with_dir(Some(temp.path().join("sessions")));
+        let session = Arc::new(Mutex::new(source));
+        let mut agent = test_agent(Arc::clone(&session), true);
+        let _ = approve_plan(&mut agent);
+        let prompt = agent.system_prompt().map(str::to_string);
+        let actions = agent.handle.session().session_action_admission_gate();
+        let agent = Arc::new(Mutex::new(agent));
+        let (source_id, leaf, entries, source_path) = {
+            let live = session.try_lock().unwrap();
+            (
+                live.header.id.clone(),
+                live.leaf_id().map(str::to_string),
+                serde_json::to_value(&live.entries).unwrap(),
+                live.path.clone().unwrap(),
+            )
+        };
+        let source_bytes = std::fs::read(&source_path).unwrap();
+        let mut target = Session::create_with_dir(Some(temp.path().join("sessions")));
+        append_saved_plan(&mut target, false);
+        runtime().block_on(target.save()).unwrap();
+        let target_path = target.path.clone().unwrap();
+        let target_bytes = std::fs::read(&target_path).unwrap();
+        let result = runtime().block_on(PiApp::try_install_session(
+            &session,
+            &agent,
+            &actions,
+            target,
+            Vec::new(),
+            None,
+            false,
+        ));
+        assert_eq!(
+            result.unwrap_err(),
+            "Invalid saved plan checkpoint; session change was not applied"
+        );
+        let owner = agent.try_lock().unwrap();
+        assert_eq!(owner.plan_state().mode(), crate::plan::PlanMode::Approved);
+        assert_eq!(owner.system_prompt(), prompt.as_deref());
+        assert!(
+            owner
+                .handle
+                .session()
+                .ensure_provider_reentry_allowed()
+                .is_ok()
+        );
+        let live = session.try_lock().unwrap();
+        assert_eq!(live.header.id, source_id);
+        assert_eq!(live.leaf_id(), leaf.as_deref());
+        assert_eq!(serde_json::to_value(&live.entries).unwrap(), entries);
+        assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
+        assert_eq!(std::fs::read(target_path).unwrap(), target_bytes);
+    }
+
+    #[test]
+    fn failed_replacement_save_preserves_current_plan_and_submission_owner() {
+        let temp = TempDir::new().unwrap();
+        let source = Session::create_with_dir(Some(temp.path().join("sessions")));
+        let session = Arc::new(Mutex::new(source));
+        let mut agent = test_agent(Arc::clone(&session), true);
+        let _ = approve_plan(&mut agent);
+        let state = agent.plan_state();
+        let prompt = agent.system_prompt().map(str::to_string);
+        let budget = crate::cost::CostBudget::new(None, Some(2.0), 0.25).unwrap();
+        agent.set_cost_budget(Some(budget.clone()));
+        let source_id = session.try_lock().unwrap().header.id.clone();
+        let actions = agent.handle.session().session_action_admission_gate();
+        let agent = Arc::new(Mutex::new(agent));
+        let blocked = temp.path().join("not-a-session-directory");
+        std::fs::write(&blocked, "keep this unrelated file").unwrap();
+        let mut target = Session::create_with_dir(Some(blocked.clone()));
+        append_saved_plan(&mut target, true);
+        let result = runtime().block_on(PiApp::try_install_session(
+            &session,
+            &agent,
+            &actions,
+            target,
+            Vec::new(),
+            None,
+            false,
+        ));
+        assert_eq!(
+            result.unwrap_err(),
+            "Failed to initialize model spend; session change was not applied"
+        );
+        assert_eq!(session.try_lock().unwrap().header.id, source_id);
+        assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+        let mut owner = agent.try_lock().unwrap();
+        assert_eq!(owner.system_prompt(), prompt.as_deref());
+        assert!(owner.cost_budget().unwrap().same_tree(&budget));
+        assert!(
+            owner
+                .handle
+                .session()
+                .ensure_provider_reentry_allowed()
+                .is_ok()
+        );
+        let cx = crate::agent_cx::AgentCx::for_request();
+        let tools = owner.shared_tools().snapshot();
+        runtime().block_on(owner.handle.enter_plan_mode(&cx)).unwrap();
+        drop(owner);
+        let output = runtime()
+            .block_on(tools.get("submit_plan").unwrap().execute(
+                "retained-source",
+                json!({"plan": "The original session remains usable"}),
+                None,
+            ))
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+        assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+        assert_eq!(
+            std::fs::read_to_string(blocked).unwrap(),
+            "keep this unrelated file"
+        );
+    }
+
     #[test]
     fn staged_tree_navigation_save_failure_leaves_live_session_exact() {
         let temp = TempDir::new().expect("tempdir");
@@ -1255,6 +1479,73 @@ mod tests {
                 runtime()
                     .block_on(agent.handle.approve_plan_review(&owner, &review))
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn memory_tree_checkpoint_selection_validates_before_retiring_live_approval() {
+        for valid in [false, true] {
+            let (mut raw, current, target) = branched_session(None);
+            assert!(raw.navigate_to(&target));
+            let checkpoint = append_saved_plan(&mut raw, valid);
+            assert!(raw.navigate_to(&current));
+            let session = Arc::new(Mutex::new(raw));
+            let mut agent = test_agent(Arc::clone(&session), false);
+            let old_review = approve_plan(&mut agent);
+            let prompt = agent.system_prompt().map(str::to_string);
+            let state = agent.plan_state();
+            let mut live = session.try_lock().unwrap();
+            let id = live.header.id.clone();
+            let leaf = live.leaf_id().map(str::to_string);
+            let entries = serde_json::to_value(&live.entries).unwrap();
+            let result = install_memory_tree_navigation(
+                &mut agent,
+                &mut live,
+                &id,
+                leaf.as_deref(),
+                Some(&checkpoint),
+            );
+            if !valid {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("PLAN_CHECKPOINT_INVALID")
+                );
+                assert_eq!(live.leaf_id(), leaf.as_deref());
+                assert_eq!(serde_json::to_value(&live.entries).unwrap(), entries);
+                assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+                assert_eq!(agent.system_prompt(), prompt.as_deref());
+                continue;
+            }
+            assert!(matches!(
+                result.unwrap().persistence,
+                TreeNavigationPersistenceOutcome::Disabled
+            ));
+            assert_eq!(live.leaf_id(), Some(checkpoint.as_str()));
+            drop(live);
+            assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+            assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+            assert_eq!(agent.system_prompt(), Some("Independent instructions"));
+            assert!(agent.handle.pending_plan_review().unwrap().is_none());
+            let tools = agent.shared_tools().snapshot();
+            let output = runtime()
+                .block_on(tools.get("submit_plan").unwrap().execute(
+                    "memory-checkpoint",
+                    json!({"plan": "Fresh selected-branch proposal"}),
+                    None,
+                ))
+                .unwrap();
+            assert!(!output.is_error);
+            assert_eq!(output.details.unwrap()["checkpointPersistence"], "memory_only");
+            assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+            let review = agent.handle.pending_plan_review().unwrap().unwrap();
+            assert!(!review.same_submission(&old_review));
+            assert_eq!(review.text(), "Fresh selected-branch proposal");
+            assert_eq!(
+                crate::plan::startup_plan_mode(&session.try_lock().unwrap()).unwrap(),
+                crate::plan::PlanMode::PendingApproval
             );
         }
     }

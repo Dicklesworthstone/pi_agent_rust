@@ -741,6 +741,12 @@ impl PiApp {
         let Ok(mut session_guard) = OwnedMutexGuard::try_lock(Arc::clone(session)) else {
             return Err("Session busy; session change was not applied");
         };
+        let target_plan_mode = if agent_guard.shared_tools().snapshot().builtins_disabled() {
+            crate::plan::PlanMode::Off
+        } else {
+            crate::plan::startup_plan_mode(&new_session)
+                .map_err(|_| "Invalid saved plan checkpoint; session change was not applied")?
+        };
         let replacement_prompt =
             crate::plan::replacement_system_prompt(&agent_guard, session, &session_guard)
                 .map_err(|_| "Plan context cleanup failed; session change was not applied")?;
@@ -847,8 +853,12 @@ impl PiApp {
         if let Some(level) = thinking_level {
             agent_guard.stream_options_mut().thinking_level = Some(level);
         }
-        agent_guard.session_was_replaced(crate::plan::replayed_plan_mode(&session_guard));
+        agent_guard.session_was_replaced(target_plan_mode);
         agent_guard.set_system_prompt(replacement_prompt);
+        crate::plan::bind_recovered_plan_submission(
+            agent_guard.handle.session_mut(),
+            &session_guard,
+        );
         admission.advance_generation();
         // Commit both views before fencing the departing service owner. A
         // failed candidate must retain its live services; cleanup after this

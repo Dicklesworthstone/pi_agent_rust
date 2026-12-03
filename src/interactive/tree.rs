@@ -490,7 +490,7 @@ impl PiApp {
                 }
             }
 
-            let (fork_plan, session_dir) = {
+            let (fork_plan, session_dir, source_id) = {
                 let guard = match OwnedMutexGuard::lock(Arc::clone(&session), &cx).await {
                     Ok(guard) => guard,
                     Err(err) => {
@@ -516,8 +516,9 @@ impl PiApp {
                     }
                 };
                 let session_dir = guard.session_dir.clone();
+                let source_id = guard.header.id.clone();
                 drop(guard);
-                (fork_plan, session_dir)
+                (fork_plan, session_dir, source_id)
             };
 
             let selected_text = fork_plan.selected_text.clone();
@@ -528,6 +529,15 @@ impl PiApp {
             new_session.header.model_id = Some(model_id);
             new_session.header.thinking_level = thinking_level;
             new_session.init_from_fork_plan(fork_plan);
+            if let Err(err) = crate::plan::inherit_fork_checkpoint(&mut new_session, &source_id) {
+                let _ = crate::interactive::enqueue_pi_event(
+                    &event_tx,
+                    &cx,
+                    PiMsg::AgentError(format!("Failed to inherit fork plan: {err}")),
+                )
+                .await;
+                return;
+            }
             if let Err(err) =
                 crate::session_workdir::check_session_workdir(&new_session, &runtime_cwd)
             {
@@ -543,18 +553,28 @@ impl PiApp {
 
             // A fork retains all prior spend, including sibling and side
             // requests absent from the selected transcript branch.
-            let (fork_budget, agent_busy) = agent
+            let prepared = agent
                 .try_lock()
-                .map_or((None, true), |agent| (agent.cost_budget().cloned(), false));
-            if agent_busy {
-                let _ = crate::interactive::enqueue_pi_event(
-                    &event_tx,
-                    &cx,
-                    PiMsg::AgentError("Agent busy; fork was not saved".to_string()),
-                )
-                .await;
-                return;
-            }
+                .map_err(|_| "Agent busy; fork was not saved".to_string())
+                .and_then(|agent| {
+                    if !agent.shared_tools().snapshot().builtins_disabled() {
+                        crate::plan::startup_plan_mode(&new_session)
+                            .map_err(|err| format!("Failed to inherit fork plan: {err}"))?;
+                    }
+                    Ok(agent.cost_budget().cloned())
+                });
+            let fork_budget = match prepared {
+                Ok(budget) => budget,
+                Err(error) => {
+                    let _ = crate::interactive::enqueue_pi_event(
+                        &event_tx,
+                        &cx,
+                        PiMsg::AgentError(error),
+                    )
+                    .await;
+                    return;
+                }
+            };
             if let Some(budget) = &fork_budget
                 && let Err(error) = budget.checkpoint(&mut new_session)
             {

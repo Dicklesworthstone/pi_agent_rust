@@ -2084,6 +2084,117 @@ fn classic_review_id(report: &str) -> String {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn classic_fork_rebinds_selected_checkpoints_before_saving_and_requires_fresh_review() {
+    for saved_state in ["invalid_checkpoint", "invalid_mode", "valid"] {
+        let dir = tempdir();
+        let sessions = dir.path().join("sessions");
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let mut source = Session::create_with_dir(Some(sessions.clone()));
+        source.header.cwd = dir.path().display().to_string();
+        let source_id = source.header.id.clone();
+        let checkpoint = source.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(json!({
+                "schema": if saved_state == "invalid_checkpoint" {
+                    "invalid"
+                } else {
+                    "pi.plan.checkpoint.v1"
+                },
+                "sessionId": source_id,
+                "mode": "approved",
+                "plan": "The copied plan must be reviewed again",
+            })),
+        );
+        if saved_state == "invalid_mode" {
+            source.append_custom_entry(
+                "plan_mode".to_string(),
+                Some(json!({"mode": "invalid"})),
+            );
+        }
+        let selection = source.append_message(SessionMessage::User {
+            content: UserContent::Text("Continue from the saved proposal".to_string()),
+            timestamp: Some(0),
+        });
+        runtime.block_on(source.save()).unwrap();
+        let source_path = source.path.clone().unwrap();
+        let source_bytes = std::fs::read(&source_path).unwrap();
+        let file_count = std::fs::read_dir(&sessions).unwrap().count();
+        let (mut app, mut receiver, events) =
+            classic_plan_fixture(dir.path().to_path_buf(), &runtime, source, true);
+        runtime.block_on(async {
+            assert!(app.handle_slash_fork(&selection).is_none());
+            assert_eq!(app.agent_state, AgentState::Processing);
+            let terminal = classic_plan_event(&mut receiver).await;
+            if saved_state != "valid" {
+                let PiMsg::AgentError(error) = terminal else {
+                    panic!("invalid inherited checkpoint must reject the fork");
+                };
+                assert!(error.contains("PLAN_CHECKPOINT_INVALID"));
+                assert_eq!(app.session.try_lock().unwrap().header.id, source_id);
+                assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), file_count);
+                assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+                return;
+            }
+            assert!(matches!(terminal, PiMsg::ConversationReset { .. }));
+            assert!(app.handle_pi_message(terminal).is_none());
+            let restore = classic_plan_event(&mut receiver).await;
+            assert!(matches!(restore, PiMsg::SetEditorText { .. }));
+            assert!(app.handle_pi_message(restore).is_none());
+            let (fork_id, fork_path) = {
+                let fork = app.session.try_lock().unwrap();
+                assert_ne!(fork.header.id, source_id);
+                let SessionEntry::Custom(inherited) = fork.get_entry(&checkpoint).unwrap() else {
+                    panic!("selected checkpoint retained");
+                };
+                let data = inherited.data.as_ref().unwrap();
+                assert_eq!(data["sessionId"], fork.header.id);
+                assert_eq!(data["mode"], "pending_approval");
+                (
+                    fork.header.id.clone(),
+                    fork.path.clone().expect("fork saved before installation"),
+                )
+            };
+            let state = app.agent.try_lock().unwrap().plan_state();
+            assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+            assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+            assert_eq!(
+                app.agent.try_lock().unwrap().system_prompt(),
+                Some(CLASSIC_PLAN_INSTRUCTIONS)
+            );
+            assert!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .pending_plan_review()
+                    .unwrap()
+                    .is_none()
+            );
+            let output = classic_submit_plan(&app, "Fresh proposal for this fork").await;
+            assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+            let report = classic_plan_command(&mut app, &mut receiver, "review").await;
+            let review = classic_review_id(&report);
+            let approved =
+                classic_plan_command(&mut app, &mut receiver, &format!("approve {review}")).await;
+            assert!(approved.contains("Saved to the session"));
+            assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+            let reopened = Session::open(fork_path.to_str().unwrap()).await.unwrap();
+            assert_eq!(reopened.header.id, fork_id);
+            assert_eq!(
+                crate::plan::startup_plan_mode(&reopened).unwrap(),
+                crate::plan::PlanMode::Approved
+            );
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+            assert_eq!(events.load(Ordering::SeqCst), 0);
+        });
+    }
+}
+
+#[test]
 fn classic_plan_commands_review_exact_submission_and_remove_only_owned_context() {
     let dir = tempdir();
     let runtime = RuntimeBuilder::current_thread()

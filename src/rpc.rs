@@ -36,6 +36,7 @@ use crate::model::{
     UserMessage,
 };
 use crate::models::{ModelEntry, model_requires_configured_credential};
+#[cfg(test)]
 use crate::plan::replayed_plan_mode;
 use crate::provider::InputType;
 #[cfg(test)]
@@ -3840,30 +3841,33 @@ async fn run_with_input(
         let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
             .await
             .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
-        let (initial_plan_mode, unpinned_prompt) = {
+        // `--prewalk-into` armed this same session before the server started.
+        // The reset clears it with the other session-scoped state, so re-arm it.
+        let armed_prewalk = guard.agent.prewalk_target().cloned();
+        {
             let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                 .await
                 .map_err(|err| Error::session(format!("shared state lock failed: {err}")))?;
-            let inner = guard
-                .session
-                .lock(&cx)
+            let store = Arc::clone(&guard.session);
+            let inner = OwnedMutexGuard::lock(store, &cx)
                 .await
                 .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+            let initial_plan_mode = if guard.agent.shared_tools().snapshot().builtins_disabled() {
+                crate::plan::PlanMode::Off
+            } else {
+                crate::plan::startup_plan_mode(&inner)?
+            };
+            let unpinned_prompt =
+                crate::plan::replacement_system_prompt(&guard.agent, &guard.session, &inner)?;
             state.reconstruct_failover_from_session(
                 &inner,
                 options.config.failover_cooldown_secs(),
                 chrono::Utc::now(),
             );
-            (
-                replayed_plan_mode(&inner),
-                crate::plan::replacement_system_prompt(&guard.agent, &guard.session, &inner)?,
-            )
-        };
-        // `--prewalk-into` armed this same session before the server started.
-        // The reset clears it with the other session-scoped state, so re-arm it.
-        let armed_prewalk = guard.agent.prewalk_target().cloned();
-        guard.agent.set_system_prompt(unpinned_prompt);
-        guard.agent.reset_session_scoped_state(initial_plan_mode);
+            guard.agent.set_system_prompt(unpinned_prompt);
+            guard.agent.reset_session_scoped_state(initial_plan_mode);
+            crate::plan::bind_recovered_plan_submission(&mut guard, &inner);
+        }
         if let Some(target) = armed_prewalk {
             guard.arm_prewalk(target).await?;
         }
@@ -6834,6 +6838,12 @@ async fn run_with_input(
                             state.bind_provider_admission(guard.provider_admission_gate());
                             state.ensure_session_advancement_allowed()?;
 
+                            let target_plan_mode =
+                                if guard.agent.shared_tools().snapshot().builtins_disabled() {
+                                    crate::plan::PlanMode::Off
+                                } else {
+                                    crate::plan::startup_plan_mode(&new_session)?
+                                };
                             let requested_model = new_session
                                 .effective_model_for_current_path()
                                 .unwrap_or_else(|| {
@@ -6943,7 +6953,6 @@ async fn run_with_input(
                                     )));
                                 }
 
-                            let target_plan_mode = replayed_plan_mode(&new_session);
                             let messages = new_session.to_messages_for_current_path();
                             let session_id = new_session.header.id.clone();
 
@@ -6968,7 +6977,6 @@ async fn run_with_input(
                             state.output.clear_session();
                             service_shutdown =
                                 service_owner.as_ref().map(crate::hub::begin_session_shutdown);
-                            drop(inner_session);
                             guard.agent.set_system_prompt(unpinned_prompt);
                             guard.agent.set_cost_budget(cost_budget);
                             guard.agent.replace_messages(messages);
@@ -6977,6 +6985,8 @@ async fn run_with_input(
                                 &session_id,
                             );
                             guard.agent.reset_session_scoped_state(target_plan_mode);
+                            crate::plan::bind_recovered_plan_submission(&mut guard, &inner_session);
+                            drop(inner_session);
 
                             guard.agent.set_provider(provider_impl);
                             guard.agent.set_keyword_model(&entry);
@@ -7158,7 +7168,7 @@ async fn run_with_input(
                         let selected_content = fork_plan.selected_content.clone();
                         let previous_session_file = parent_path;
                         let origin_session_id = header_snapshot.id.clone();
-                        let (mut new_session, target_plan_mode, messages) =
+                        let (mut new_session, messages) =
                             asupersync::runtime::spawn_blocking(move || -> Result<_> {
                                 let mut new_session = if save_enabled {
                                     crate::session::Session::create_with_dir(session_dir)
@@ -7186,9 +7196,8 @@ async fn run_with_input(
                                     &new_session,
                                     &runtime_cwd_for_fork,
                                 )?;
-                                let target_plan_mode = replayed_plan_mode(&new_session);
                                 let messages = new_session.to_messages_for_current_path();
-                                Ok((new_session, target_plan_mode, messages))
+                                Ok((new_session, messages))
                             })
                             .await?;
 
@@ -7219,6 +7228,12 @@ async fn run_with_input(
                             state.bind_provider_admission(guard.provider_admission_gate());
                             state.ensure_session_advancement_allowed()?;
 
+                            let target_plan_mode =
+                                if guard.agent.shared_tools().snapshot().builtins_disabled() {
+                                    crate::plan::PlanMode::Off
+                                } else {
+                                    crate::plan::startup_plan_mode(&new_session)?
+                                };
                             let requested_model = new_session
                                 .effective_model_for_current_path()
                                 .unwrap_or_else(|| {
@@ -7336,7 +7351,6 @@ async fn run_with_input(
                             state.output.clear_session();
                             service_shutdown =
                                 Some(crate::hub::begin_session_shutdown(&service_owner));
-                            drop(inner);
                             guard.agent.set_system_prompt(unpinned_prompt);
                             guard.agent.set_cost_budget(cost_budget);
                             guard.agent.replace_messages(messages);
@@ -7345,6 +7359,8 @@ async fn run_with_input(
                                 &session_id,
                             );
                             guard.agent.reset_session_scoped_state(target_plan_mode);
+                            crate::plan::bind_recovered_plan_submission(&mut guard, &inner);
+                            drop(inner);
                             guard.agent.set_provider(provider_impl);
                             guard.agent.set_keyword_model(&entry);
                             guard
@@ -22849,6 +22865,435 @@ mod tests {
             runtime_handle: handle.clone(),
             ask_tool: None,
         }
+    }
+
+    fn append_rpc_plan_checkpoint(session: &mut Session, plan: &str) {
+        session.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(json!({
+                "schema": "pi.plan.checkpoint.v1",
+                "sessionId": session.header.id,
+                "mode": "approved",
+                "plan": plan,
+            })),
+        );
+    }
+
+    #[test]
+    fn rpc_startup_switch_and_fork_bind_recovered_plans_to_the_current_session() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for navigation in ["startup", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path().canonicalize().unwrap();
+                let mut source = Session::create_with_dir(Some(workspace.join("sessions")));
+                source.header.cwd = workspace.display().to_string();
+                source.header.provider = Some("anthropic".to_string());
+                source.header.model_id = Some("test-model".to_string());
+                source.header.thinking_level = Some("off".to_string());
+                if navigation != "switch_session" {
+                    append_rpc_plan_checkpoint(&mut source, "Saved proposal needs fresh review");
+                }
+                let entry_id = source.append_message(SessionMessage::User {
+                    content: UserContent::Text("selected prompt".to_string()),
+                    timestamp: Some(0),
+                });
+                source.save().await.unwrap();
+                let source_id = source.header.id.clone();
+                let request = match navigation {
+                    "startup" => None,
+                    "fork" => {
+                        Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id}))
+                    }
+                    _ => {
+                        let mut target = Session::create_with_dir(Some(workspace.join("sessions")));
+                        target.header.cwd.clone_from(&source.header.cwd);
+                        target.header.provider.clone_from(&source.header.provider);
+                        target.header.model_id.clone_from(&source.header.model_id);
+                        target
+                            .header
+                            .thinking_level
+                            .clone_from(&source.header.thinking_level);
+                        append_rpc_plan_checkpoint(&mut target, "Replacement proposal needs review");
+                        target.save().await.unwrap();
+                        Some(json!({
+                            "id":"navigate", "type":"switch_session", "sessionPath":target.path,
+                        }))
+                    }
+                };
+                let agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    ToolRegistry::new(&[], &workspace, None),
+                    AgentConfig::default(),
+                );
+                let state = agent.plan_state();
+                let tools = agent.shared_tools();
+                let store = Arc::new(asupersync::sync::Mutex::new(source));
+                let session = AgentSession::new(
+                    agent,
+                    Arc::clone(&store),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                let mut options =
+                    rpc_fork_test_options(&runtime_handle, workspace.join("auth.json"));
+                options.working_directory = Some(workspace.clone());
+                let (in_tx, in_rx) = mpsc::channel(8);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+                let out_rx = Arc::new(Mutex::new(out_rx));
+                let client = async {
+                    if let Some(request) = request {
+                        let entered = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            r#"{"id":"enter","type":"set_plan_mode","mode":"on"}"#,
+                            "enter source planning",
+                        )
+                        .await;
+                        assert_ok(&entered, "set_plan_mode");
+                        let retired_tools = tools.snapshot();
+                        let submitted = retired_tools
+                            .get("submit_plan")
+                            .unwrap()
+                            .execute(
+                                "source-plan",
+                                json!({"plan":"Source-only proposal"}),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        assert!(!submitted.is_error);
+                        let old_review = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            r#"{"id":"old","type":"get_plan"}"#,
+                            "review source proposal",
+                        )
+                        .await;
+                        assert_ok(&old_review, "get_plan");
+                        let approved = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            &json!({
+                                "id":"approve-old", "type":"approve_plan",
+                                "reviewId":old_review["data"]["reviewId"],
+                            })
+                            .to_string(),
+                            "approve source proposal",
+                        )
+                        .await;
+                        assert_ok(&approved, "approve_plan");
+                        let switched = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            &request.to_string(),
+                            "select recovered session",
+                        )
+                        .await;
+                        assert_ok(&switched, navigation);
+                        let stale = retired_tools
+                            .get("submit_plan")
+                            .unwrap()
+                            .execute(
+                                "stale-plan",
+                                json!({"plan":"Retired tool must not submit"}),
+                                None,
+                            )
+                            .await
+                            .unwrap_err();
+                        assert!(stale.to_string().contains("PLAN_SESSION_CHANGED"));
+                    }
+                    let recovered = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        r#"{"id":"recovered","type":"get_plan"}"#,
+                        "inspect recovered planning",
+                    )
+                    .await;
+                    assert_ok(&recovered, "get_plan");
+                    assert_eq!(recovered["data"]["planMode"], "planning", "{navigation}");
+                    assert!(recovered["data"]["plan"].is_null());
+                    assert!(recovered["data"]["reviewId"].is_null());
+                    assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+                    let current_tools = tools.snapshot();
+                    let submitted = current_tools
+                        .get("submit_plan")
+                        .unwrap()
+                        .execute(
+                            "fresh-plan",
+                            json!({"plan":"Fresh proposal for the current session"}),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(!submitted.is_error);
+                    assert_eq!(submitted.details.unwrap()["checkpointPersistence"], "saved");
+                    drop(current_tools);
+                    let review = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        r#"{"id":"review","type":"get_plan"}"#,
+                        "review fresh proposal",
+                    )
+                    .await;
+                    assert_ok(&review, "get_plan");
+                    assert_eq!(review["data"]["planMode"], "pending_approval");
+                    let approved = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        &json!({
+                            "id":"approve", "type":"approve_plan",
+                            "reviewId":review["data"]["reviewId"],
+                        })
+                        .to_string(),
+                        "approve current proposal",
+                    )
+                    .await;
+                    assert_ok(&approved, "approve_plan");
+                    assert_eq!(approved["data"]["persistence"]["status"], "saved");
+                    assert!(state.allows_effects(crate::tools::ToolEffects::write()));
+                    let (path, current_id) = {
+                        let current = store.try_lock().unwrap();
+                        (current.path.clone().unwrap(), current.header.id.clone())
+                    };
+                    assert_eq!(current_id == source_id, navigation == "startup");
+                    let saved = Session::open(path.to_str().unwrap()).await.unwrap();
+                    assert!(saved.entries_for_current_path().iter().any(|entry| {
+                        matches!(entry, SessionEntry::Custom(custom)
+                            if custom.custom_type == "plan_checkpoint"
+                                && custom.data.as_ref().is_some_and(|data|
+                                    data["sessionId"] == current_id
+                                    && data["mode"] == "approved"
+                                    && data["plan"] == "Fresh proposal for the current session"))
+                    }));
+                    drop(in_tx);
+                };
+                let (result, ()) =
+                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+                result.unwrap();
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_recovered_sessions_keep_disabled_builtins_off_without_a_submission_tool() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for navigation in ["startup", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path().canonicalize().unwrap();
+                let mut source = Session::create_with_dir(Some(workspace.join("sessions")));
+                source.header.cwd = workspace.display().to_string();
+                source.header.provider = Some("anthropic".to_string());
+                source.header.model_id = Some("test-model".to_string());
+                source.header.thinking_level = Some("off".to_string());
+                if navigation == "fork" {
+                    append_rpc_plan_checkpoint(&mut source, "Fork still rebinds saved ownership");
+                } else {
+                    source.append_custom_entry("plan_checkpoint".to_string(), None);
+                }
+                let entry_id = source.append_message(SessionMessage::User {
+                    content: UserContent::Text("selected prompt".to_string()),
+                    timestamp: Some(0),
+                });
+                source.save().await.unwrap();
+                let request = match navigation {
+                    "startup" => None,
+                    "fork" => {
+                        Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id}))
+                    }
+                    _ => Some(json!({
+                        "id":"navigate", "type":"switch_session", "sessionPath":source.path,
+                    })),
+                };
+                let agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    ToolRegistry::without_builtins(None),
+                    AgentConfig::default(),
+                );
+                let state = agent.plan_state();
+                let tools = agent.shared_tools();
+                let session = AgentSession::new(
+                    agent,
+                    Arc::new(asupersync::sync::Mutex::new(source)),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                let mut options =
+                    rpc_fork_test_options(&runtime_handle, workspace.join("auth.json"));
+                options.working_directory = Some(workspace);
+                let (in_tx, in_rx) = mpsc::channel(8);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+                let out_rx = Arc::new(Mutex::new(out_rx));
+                let client = async {
+                    if let Some(request) = request {
+                        let switched = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            &request.to_string(),
+                            "restore with disabled builtins",
+                        )
+                        .await;
+                        assert_ok(&switched, navigation);
+                    }
+                    let view = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        r#"{"id":"view","type":"get_plan"}"#,
+                        "inspect disabled planning",
+                    )
+                    .await;
+                    assert_ok(&view, "get_plan");
+                    assert_eq!(view["data"]["planMode"], "off", "{navigation}");
+                    assert_eq!(state.mode(), crate::plan::PlanMode::Off);
+                    assert!(tools.snapshot().builtins_disabled());
+                    assert!(tools.snapshot().get("submit_plan").is_none());
+                    drop(in_tx);
+                };
+                let (result, ()) =
+                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+                result.unwrap();
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_invalid_replacement_checkpoint_preserves_the_current_review_and_saved_files() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().canonicalize().unwrap();
+            let mut source = Session::create_with_dir(Some(workspace.join("sessions")));
+            source.header.cwd = workspace.display().to_string();
+            source.save().await.unwrap();
+            let source_path = source.path.clone().unwrap();
+            let mut target = Session::create_with_dir(Some(workspace.join("sessions")));
+            target.header.cwd.clone_from(&source.header.cwd);
+            target.header.provider = Some("ANTHROPIC".to_string());
+            target.header.model_id = Some("TEST-MODEL".to_string());
+            target.header.thinking_level = Some("high".to_string());
+            target.append_custom_entry(
+                "plan_checkpoint".to_string(),
+                Some(json!({
+                    "schema":"pi.plan.checkpoint.v1", "sessionId":"foreign-session",
+                    "mode":"approved", "plan":"Invalid target must not be normalized or installed",
+                })),
+            );
+            target.save().await.unwrap();
+            let target_path = target.path.clone().unwrap();
+            let target_bytes = std::fs::read(&target_path).unwrap();
+            let agent = Agent::new(
+                Arc::new(NoopProvider),
+                ToolRegistry::new(&[], &workspace, None),
+                AgentConfig::default(),
+            );
+            let state = agent.plan_state();
+            let tools = agent.shared_tools();
+            let store = Arc::new(asupersync::sync::Mutex::new(source));
+            let session = AgentSession::new(
+                agent,
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings::default(),
+            );
+            let mut options = rpc_fork_test_options(&runtime_handle, workspace.join("auth.json"));
+            options.working_directory = Some(workspace);
+            let (in_tx, in_rx) = mpsc::channel(8);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+            let out_rx = Arc::new(Mutex::new(out_rx));
+            let client = async {
+                let entered = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"enter","type":"set_plan_mode","mode":"on"}"#,
+                    "enter current planning",
+                )
+                .await;
+                assert_ok(&entered, "set_plan_mode");
+                let registry = tools.snapshot();
+                let submitted = registry
+                    .get("submit_plan")
+                    .unwrap()
+                    .execute(
+                        "current-plan",
+                        json!({"plan":"Preserve this exact current review"}),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!submitted.is_error);
+                drop(registry);
+                let review = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"review","type":"get_plan"}"#,
+                    "review current proposal",
+                )
+                .await;
+                let before = SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap();
+                let source_bytes = std::fs::read(&source_path).unwrap();
+                let rejected = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id":"switch", "type":"switch_session", "sessionPath":target_path,
+                    })
+                    .to_string(),
+                    "reject invalid target checkpoint",
+                )
+                .await;
+                assert_err(&rejected, "switch_session");
+                assert!(
+                    rejected["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("PLAN_CHECKPOINT_INVALID")
+                );
+                assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before
+                );
+                assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+                assert_eq!(std::fs::read(&target_path).unwrap(), target_bytes);
+                let current = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"current","type":"get_plan"}"#,
+                    "confirm retained review",
+                )
+                .await;
+                assert_eq!(current["data"], review["data"]);
+                let approved = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id":"approve", "type":"approve_plan",
+                        "reviewId":review["data"]["reviewId"],
+                    })
+                    .to_string(),
+                    "approve retained review",
+                )
+                .await;
+                assert_ok(&approved, "approve_plan");
+                drop(in_tx);
+            };
+            let (result, ()) =
+                futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+            result.unwrap();
+        }));
     }
 
     #[test]
