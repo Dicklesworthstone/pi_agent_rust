@@ -3126,13 +3126,15 @@ async fn run(
         secrets: config.secrets.clone(),
     };
 
+    // The same registry the pre-warmed extension runtime resolves
+    // `pi.tool` hostcalls through (bd-4t6oz).
+    let mut agent = Agent::with_shared_tools(provider, shared_tools.clone(), agent_config);
+    agent.restore_session_plan_restrictions(&session)?;
     let session_arc = Arc::new(Mutex::new(session));
     let compaction_settings =
         config.resolved_compaction_settings(selection.model_entry.model.context_window);
     let mut agent_session = AgentSession::new(
-        // The same registry the pre-warmed extension runtime resolves
-        // `pi.tool` hostcalls through (bd-4t6oz).
-        Agent::with_shared_tools(provider, shared_tools.clone(), agent_config),
+        agent,
         session_arc,
         !cli.no_session,
         compaction_settings,

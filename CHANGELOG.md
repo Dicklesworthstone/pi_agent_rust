@@ -63,6 +63,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Saved planning restrictions survive session startup.**
+  CLI and SDK session startup restore the selected branch's saved planning restrictions, including checkpoint-only records. Previous approvals reopen in read-only planning and require a fresh review; malformed current checkpoints stop startup. Restoration preserves explicit disabled-tool policy and does not replay old prompts, model-role ownership, or provider turns.
 - **Private terminal restore credentials stay out of tools and extensions.**
   Strip `OSC7577_TOKEN` at standard and PTY process admission, including explicit environment overrides, and from package, credential, Git/SSH, and other helper processes. Extension environment snapshots and secret-broker overrides cannot disclose it or broaden a caller-supplied snapshot after filtering.
 - **Extension stream cancellation owns queued work and adapter cleanup.**

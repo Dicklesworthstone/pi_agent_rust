@@ -2624,6 +2624,30 @@ impl Agent {
         self.plan_state.clone()
     }
 
+    /// Restore the selected saved branch's restrictions on a freshly built agent.
+    ///
+    /// Startup must not turn a persisted planning session into an unrestricted
+    /// one. Approval, proposal identity, prompt pins and model-role ownership
+    /// are memory-only: saved Approved/PendingApproval modes require fresh
+    /// review and therefore reopen as read-only Planning. This never mounts
+    /// tools and honors a launch that explicitly disabled built-ins.
+    /// Call before startup hooks, while the new Session is still exclusively
+    /// owned, rather than relying on a best-effort lock after publication.
+    ///
+    /// # Errors
+    /// Returns an error when the selected branch's current plan checkpoint is
+    /// malformed, foreign, or has invalid ancestry. Startup must not continue
+    /// with unrestricted tools after a failed restoration.
+    pub fn restore_session_plan_restrictions(&mut self, session: &Session) -> Result<()> {
+        let mode = if self.tools.snapshot().builtins_disabled() {
+            crate::plan::PlanMode::Off
+        } else {
+            crate::plan::startup_plan_mode(session)?
+        };
+        self.plan_state.reset_for_session(mode);
+        Ok(())
+    }
+
     /// Reset memory-only state that belongs to the active Session identity.
     ///
     /// Secret placeholders are intentionally predictable within one Session,

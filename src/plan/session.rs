@@ -694,6 +694,50 @@ fn latest_plan_checkpoint(session: &Session) -> Result<Option<PlanCheckpoint>> {
     latest_plan_checkpoint_for(session, &session.header.id)
 }
 
+/// Startup restores restrictions without installing a proposal or approval.
+/// Raw PlanState clients may have saved only a checkpoint; a newer legacy
+/// mode record still supersedes it. Invalid current checkpoints fail closed.
+pub(crate) fn startup_plan_mode(session: &Session) -> Result<PlanMode> {
+    let mut cursor = session.leaf_id();
+    // Ordinary large conversations need not satisfy the explicit checkpoint
+    // recovery budget. A valid loaded path cannot contain more nodes than
+    // the loaded journal; the extra iteration recognizes its terminal None.
+    for _ in 0..=session.entries.len() {
+        let Some(id) = cursor else {
+            return Ok(PlanMode::Off);
+        };
+        let entry = session
+            .get_entry(id)
+            .ok_or_else(|| checkpoint_error("current branch has a missing ancestor"))?;
+        if let crate::session::SessionEntry::Custom(custom) = entry {
+            if custom.custom_type == PLAN_CHECKPOINT_TYPE {
+                let data = custom
+                    .data
+                    .as_ref()
+                    .ok_or_else(|| checkpoint_error("checkpoint has no data"))?;
+                return decode_plan_checkpoint(data, &session.header.id)
+                    .map(|checkpoint| checkpoint.mode);
+            }
+            if custom.custom_type == "plan_mode" {
+                return match custom
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("mode"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("off") => Ok(PlanMode::Off),
+                    Some("planning" | "rejected") => Ok(PlanMode::Planning),
+                    Some("pending_approval") => Ok(PlanMode::PendingApproval),
+                    Some("approved") => Ok(PlanMode::Approved),
+                    _ => Err(checkpoint_error("unknown or missing saved plan mode")),
+                };
+            }
+        }
+        cursor = entry.base().parent_id.as_deref();
+    }
+    Err(checkpoint_error("current branch contains a cycle"))
+}
+
 fn latest_plan_checkpoint_for(
     session: &Session,
     expected_session_id: &str,
@@ -1324,6 +1368,39 @@ mod checkpoint_tests {
                 resumed.session().agent.system_prompt(),
                 Some("fresh session instructions")
             );
+        }
+    }
+
+    #[test]
+    fn startup_plan_replay_accepts_large_ordinary_sessions_without_relaxing_recovery_budget() {
+        let mut session = Session::in_memory();
+        for _ in 0..=MAX_CHECKPOINT_ANCESTORS {
+            session.append_custom_entry("ordinary".to_string(), None);
+        }
+        assert_eq!(startup_plan_mode(&session).unwrap(), PlanMode::Off);
+        assert!(latest_plan_checkpoint(&session).is_err());
+        checkpoint(&mut session, "approved", Some(TEXT));
+        assert_eq!(startup_plan_mode(&session).unwrap(), PlanMode::Approved);
+        session.append_custom_entry("plan_mode".to_string(), Some(json!({"mode":"off"})));
+        assert_eq!(startup_plan_mode(&session).unwrap(), PlanMode::Off);
+        checkpoint(&mut session, "planning", None);
+        assert_eq!(startup_plan_mode(&session).unwrap(), PlanMode::Planning);
+    }
+
+    #[test]
+    fn startup_plan_replay_refuses_missing_prefixes_and_cycles() {
+        for cycle in [false, true] {
+            let mut session = Session::in_memory();
+            let leaf = session.append_custom_entry("ordinary".to_string(), None);
+            let SessionEntry::Custom(custom) = &mut session.entries[0] else {
+                panic!("custom fixture");
+            };
+            custom.base.parent_id = Some(if cycle {
+                leaf
+            } else {
+                "missing-prefix".to_string()
+            });
+            assert!(startup_plan_mode(&session).is_err());
         }
     }
 
