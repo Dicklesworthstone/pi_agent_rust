@@ -68,14 +68,17 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
-## Git Branch: ONLY Use `main`, NEVER `master`
+## Git Branch: ONLY Use `main`, NEVER `master` — AND NEVER Use Git Worktrees
 
 **The default branch is `main`. The `master` branch exists only for legacy URL compatibility.**
 
-- **All work happens on `main`** — commits, PRs, feature branches all merge to `main`
+- **All work happens directly on `main`** — never create or work on side/feature branches; commit and push directly on `main`
+- **NEVER create or use `git worktree` for any reason** — do not run `git worktree add`, do not spawn subagents/tools into linked worktrees, and do not leave auxiliary worktree checkouts inside or alongside the repository. All development, testing, review, and release work happens in the single canonical `main` checkout.
 - **Never reference `master` in code or docs** — if you see `master` anywhere, it's a bug that needs fixing
-- **The `master` branch must stay synchronized with `main`** — after pushing to `main`, also push to `master`:
+- **The `master` branch must stay synchronized with `main`** — keep local `master` fast-forwarded to `main` and, after pushing to `main`, also push to `master`:
   ```bash
+  git fetch . main:master
+  git push origin main
   git push origin main:master
   ```
 
