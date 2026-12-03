@@ -35453,10 +35453,10 @@ mod tests {
                     .await
                     .expect("compaction cancellation must not wait for its blocked source");
                     drop(held);
-                    assert!(
+                    assert_eq!(
                         crate::agent::SessionEditSnapshot::capture(&store.try_lock().unwrap())
-                            .unwrap()
-                            == before
+                            .unwrap(),
+                        before
                     );
                     assert!(aborts.lock().unwrap().is_none());
                     assert_eq!(
@@ -35556,10 +35556,10 @@ mod tests {
                     }));
                 } else {
                     assert!(provider.calls.lock().unwrap().is_empty());
-                    assert!(
+                    assert_eq!(
                         crate::agent::SessionEditSnapshot::capture(&store.try_lock().unwrap())
-                            .unwrap()
-                            == before
+                            .unwrap(),
+                        before
                     );
                     if phase == "replaced" {
                         assert!(matches!(

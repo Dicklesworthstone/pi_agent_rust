@@ -32415,7 +32415,10 @@ export default function init(pi) {
             );
             assert!(!compacting.load(Ordering::SeqCst));
             let stored = inner.lock(&cx).await.unwrap();
-            assert!(SessionEditSnapshot::capture(&stored).unwrap() == changed_source);
+            assert_eq!(
+                SessionEditSnapshot::capture(&stored).unwrap(),
+                changed_source
+            );
         }));
     }
 

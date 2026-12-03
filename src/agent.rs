@@ -15622,7 +15622,10 @@ mod extensions_integration_tests {
                         .load(Ordering::SeqCst)
                 );
                 let stored = session.lock(cx.cx()).await.expect("stored session");
-                assert!(source == SessionEditSnapshot::capture(&stored).expect("final snapshot"));
+                assert_eq!(
+                    source,
+                    SessionEditSnapshot::capture(&stored).expect("final snapshot")
+                );
                 assert_eq!(
                     stored.autosave_metrics().coalesced_mutations,
                     metrics_before.coalesced_mutations,
@@ -20509,7 +20512,10 @@ mod abort_tests {
                 .ensure_provider_reentry_allowed()
                 .expect("cancelled preparation must not quarantine the session");
             let current = store.lock(cx.cx()).await.expect("current session");
-            assert!(SessionEditSnapshot::capture(&current).expect("current snapshot") == source);
+            assert_eq!(
+                SessionEditSnapshot::capture(&current).expect("current snapshot"),
+                source
+            );
             drop(current);
             assert_eq!(
                 std::fs::read(&path).expect("unchanged durable source"),

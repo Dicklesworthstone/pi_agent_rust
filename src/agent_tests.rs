@@ -7566,10 +7566,10 @@ mod tests {
                     gate.ensure_allowed()
                         .is_err_and(|error| error.is_session_persistence())
                 );
-                assert!(
+                assert_eq!(
                     SessionEditSnapshot::capture(&store.try_lock().expect("session"))
-                        .expect("live snapshot")
-                        == before
+                        .expect("live snapshot"),
+                    before
                 );
                 assert_eq!(session.agent.provider().name(), provider.name());
                 assert!(
@@ -7840,10 +7840,10 @@ mod tests {
                     drop(selection);
                     drop(blocker);
                     gate.ensure_allowed().expect("cancelled before persistence");
-                    assert!(
+                    assert_eq!(
                         SessionEditSnapshot::capture(&store.try_lock().expect("store"))
-                            .expect("unchanged snapshot")
-                            == before
+                            .expect("unchanged snapshot"),
+                        before
                     );
                     assert_eq!(session.agent.provider().name(), provider.name());
                     assert_eq!(session.agent.provider().model_id(), provider.model_id());
@@ -10429,7 +10429,10 @@ mod tests {
             );
             assert!(agent_session.ensure_provider_reentry_allowed().is_ok());
             let live = session.lock(cx.cx()).await.expect("unchanged branch");
-            assert!(SessionEditSnapshot::capture(&live).expect("live snapshot") == selected);
+            assert_eq!(
+                SessionEditSnapshot::capture(&live).expect("live snapshot"),
+                selected
+            );
         });
     }
 
@@ -10501,7 +10504,10 @@ mod tests {
                 assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
                 assert!(session.ensure_provider_reentry_allowed().is_ok());
                 let live = store.lock(cx.cx()).await.expect("unchanged source");
-                assert!(SessionEditSnapshot::capture(&live).expect("live snapshot") == source);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&live).expect("live snapshot"),
+                    source
+                );
                 drop(live);
                 assert!(matches!(
                     events.lock().expect("completed progress").as_slice(),
@@ -10611,8 +10617,9 @@ mod tests {
                 .await
                 .expect("cancellation must release both installation admission waits");
                 assert!(matches!(result, Err(Error::Aborted)));
-                assert!(
-                    SessionEditSnapshot::capture(&live).expect("unchanged live source") == source
+                assert_eq!(
+                    SessionEditSnapshot::capture(&live).expect("unchanged live source"),
+                    source
                 );
                 drop(live);
                 drop(action);

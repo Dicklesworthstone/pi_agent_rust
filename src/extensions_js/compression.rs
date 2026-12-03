@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn decompression_limit_rejects_expansion_without_collecting_the_whole_output() {
-        let block = [0; MAX_CHUNK_BYTES];
+        let block = vec![0; MAX_CHUNK_BYTES].into_boxed_slice();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::fast());
         for _ in 0..=(PIJS_ZLIB_MAX_OUTPUT_BYTES / block.len()) {
             encoder.write_all(&block).unwrap();

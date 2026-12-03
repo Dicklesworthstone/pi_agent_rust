@@ -6759,9 +6759,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
                     panic!("a waiting root change must not hold Session-action authority");
                 };
                 assert_eq!(workspace.additional_roots(), before_roots);
-                assert!(
-                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap()
-                        == before_session
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before_session
                 );
                 drop(change);
                 drop(action_permit);
@@ -7662,7 +7662,10 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
             );
             {
                 let mut guard = store.try_lock().expect("live session");
-                assert!(SessionEditSnapshot::capture(&guard).unwrap() == before_session);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&guard).unwrap(),
+                    before_session
+                );
                 guard.path = Some(original_path.clone());
             }
             let calls_before = requests.lock().unwrap().len();
@@ -7840,8 +7843,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
             serde_json::to_value(handle.session.agent.messages()).unwrap(),
             before_agent
         );
-        assert!(
-            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before_session
+        assert_eq!(
+            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+            before_session
         );
         assert_eq!(std::fs::read(&path).unwrap(), before_file);
         assert!(handle.session.ensure_provider_reentry_allowed().is_ok());
@@ -8185,8 +8189,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
                 checkpoint_context_value(handle.session.agent.messages()),
                 before_agent
             );
-            assert!(
-                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before_session
+            assert_eq!(
+                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                before_session
             );
             assert!(handle.session.ensure_provider_reentry_allowed().is_ok());
         }
@@ -8294,8 +8299,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
             serde_json::to_value(handle.session.agent.messages()).unwrap(),
             before_agent
         );
-        assert!(
-            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before_session
+        assert_eq!(
+            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+            before_session
         );
         assert_eq!(std::fs::read(&path).unwrap(), before_file);
         handle
@@ -11583,8 +11589,9 @@ printf sdk-owned-command-key
                     calls.load(Ordering::SeqCst),
                     usize::from(phase == "summary")
                 );
-                assert!(
-                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before
                 );
                 assert_eq!(
                     serde_json::to_value(handle.session.agent.messages()).unwrap(),
@@ -11639,7 +11646,7 @@ printf sdk-owned-command-key
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 let live = SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap();
-                assert!(after_callback.lock().unwrap().as_ref() == Some(&live));
+                assert_eq!(after_callback.lock().unwrap().as_ref(), Some(&live));
                 assert_eq!(
                     serde_json::to_value(handle.session.agent.messages()).unwrap(),
                     before_agent
@@ -11661,7 +11668,10 @@ printf sdk-owned-command-key
                 handle.shake_with_abort(signal, |_| {}).await,
                 Err(Error::Aborted)
             ));
-            assert!(SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before);
+            assert_eq!(
+                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                before
+            );
             let (_, signal) = AbortHandle::new();
             assert!(
                 handle

@@ -21,7 +21,8 @@ struct Gate {
 impl Gate {
     fn release(&self) {
         self.open.store(true, Ordering::Release);
-        if let Some(waiter) = self.waiter.lock().expect("gate waiter").take() {
+        let waiter = self.waiter.lock().expect("gate waiter").take();
+        if let Some(waiter) = waiter {
             waiter.wake();
         }
     }
