@@ -11072,7 +11072,7 @@ fn retry_delay_ms(config: &Config, attempt: u32) -> u32 {
 mod retry_tests {
     use super::tests::{
         assert_err, assert_ok, build_test_rpc_options, dummy_entry, parse_response,
-        recv_ask_request, recv_line, recv_ui_request,
+        recv_ask_request, recv_line, recv_ui_request, rpc_fork_test_options,
     };
     use super::*;
     use crate::agent::{Agent, AgentConfig, AgentSession};
@@ -11125,17 +11125,6 @@ mod retry_tests {
             .cloned()
             .expect("fork source entry id");
         (session, entry_id)
-    }
-
-    fn rpc_fork_test_options(
-        runtime_handle: &asupersync::runtime::RuntimeHandle,
-        auth_path: PathBuf,
-    ) -> RpcOptions {
-        let mut options = build_test_rpc_options(runtime_handle, auth_path);
-        let mut model = dummy_entry("test-model", false);
-        model.api_key = Some("test-key".to_string());
-        options.available_models.push(model);
-        options
     }
 
     #[async_trait]
@@ -22865,6 +22854,17 @@ mod tests {
             runtime_handle: handle.clone(),
             ask_tool: None,
         }
+    }
+
+    pub(super) fn rpc_fork_test_options(
+        runtime_handle: &asupersync::runtime::RuntimeHandle,
+        auth_path: PathBuf,
+    ) -> RpcOptions {
+        let mut options = build_test_rpc_options(runtime_handle, auth_path);
+        let mut model = dummy_entry("test-model", false);
+        model.api_key = Some("test-key".to_string());
+        options.available_models.push(model);
+        options
     }
 
     fn append_rpc_plan_checkpoint(session: &mut Session, plan: &str) {
