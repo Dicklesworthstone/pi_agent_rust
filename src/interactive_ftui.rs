@@ -13559,7 +13559,8 @@ async fn send_status_snapshot(
             .session()
             .agent
             .approval_state()
-            .map(|state| state.mode()),
+            .as_ref()
+            .map(crate::approval::ApprovalState::mode),
     });
 }
 
@@ -16188,7 +16189,9 @@ pub fn run(
     }
     let terminal_failure = Arc::clone(&model.terminal_failure);
     model.program_status.start();
-    model.program_resume.start(false, inline, disable_mouse_capture);
+    model
+        .program_resume
+        .start(false, inline, disable_mouse_capture);
     // Inline mode preserves shell scrollback (bead acceptance #2): the UI
     // anchors at the bottom, auto-sized to content within bounds; alt-screen
     // remains the default.
@@ -22994,13 +22997,9 @@ mod tests {
                     .contains("keep this first saved turn")
             );
             assert!(controls.lock().unwrap().current.as_ref().unwrap().abort());
-            asupersync::time::timeout(
-                asupersync::time::wall_now(),
-                Duration::from_secs(5),
-                turn,
-            )
-            .await
-            .expect("paused turn must drain after cancellation");
+            asupersync::time::timeout(asupersync::time::wall_now(), Duration::from_secs(5), turn)
+                .await
+                .expect("paused turn must drain after cancellation");
         });
     }
 
@@ -23224,18 +23223,22 @@ mod tests {
         let mut sim = ProgramSimulator::new(model);
         sim.init();
         let cwd = std::env::temp_dir();
-        let report = |id: &str, saved: bool| PiFtuiMsg::Agent(PiMsg::TerminalResume {
-            session_id: id.to_string(),
-            path: saved.then(|| cwd.join(format!("{id}.jsonl"))),
-            cwd: cwd.clone(),
-            approval_mode: Some(crate::approval::ApprovalMode::AlwaysAsk),
-        });
-        let reset = |id: &str| PiFtuiMsg::Agent(PiMsg::ConversationReset {
-            session_id: id.to_string(),
-            messages: Vec::new(),
-            usage: crate::model::Usage::default(),
-            status: None,
-        });
+        let report = |id: &str, saved: bool| {
+            PiFtuiMsg::Agent(PiMsg::TerminalResume {
+                session_id: id.to_string(),
+                path: saved.then(|| cwd.join(format!("{id}.jsonl"))),
+                cwd: cwd.clone(),
+                approval_mode: Some(crate::approval::ApprovalMode::AlwaysAsk),
+            })
+        };
+        let reset = |id: &str| {
+            PiFtuiMsg::Agent(PiMsg::ConversationReset {
+                session_id: id.to_string(),
+                messages: Vec::new(),
+                usage: crate::model::Usage::default(),
+                status: None,
+            })
+        };
         sim.send(reset("first"));
         sim.send(report("first", false));
         assert!(sim.model().program_resume.target_session().is_none());
@@ -23278,7 +23281,9 @@ mod tests {
             sim.init();
             match exit {
                 "terminal-failed" => {
-                    sim.send(PiFtuiMsg::TerminalFailed(String::from("terminal unavailable")));
+                    sim.send(PiFtuiMsg::TerminalFailed(String::from(
+                        "terminal unavailable",
+                    )));
                 }
                 "bridge-closed" => {
                     sim.send(PiFtuiMsg::Agent(PiMsg::UiShutdown));
@@ -23303,7 +23308,10 @@ mod tests {
                     "{exit}"
                 );
             } else {
-                assert!(sim.model().program_resume.target_session().is_none(), "{exit}");
+                assert!(
+                    sim.model().program_resume.target_session().is_none(),
+                    "{exit}"
+                );
                 sim.send(PiFtuiMsg::Agent(PiMsg::TerminalResume {
                     session_id: String::from("saved"),
                     path: Some(cwd.join("late-save.jsonl")),

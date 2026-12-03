@@ -9433,12 +9433,7 @@ mod stream_delta_batcher_tests {
         assert!(retry.is_some(), "busy ownership must defer the event");
         assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
 
-        app.apply_confirmed_conversation_reset(
-            old_id.clone(),
-            Vec::new(),
-            Usage::default(),
-            None,
-        );
+        app.apply_confirmed_conversation_reset(old_id.clone(), Vec::new(), Usage::default(), None);
         assert_eq!(
             app.program_resume.target_session(),
             Some(old_id.as_str()),

@@ -924,13 +924,19 @@ fn classic_resume_follows_accepted_saves_and_retires_replaced_sessions() {
         runtime.block_on(session.save()).expect("accepted save");
     }
     let _ = app.update(Message::new(PiMsg::System(String::from("saved"))));
-    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
     app.save_enabled = false;
     app.refresh_program_resume();
     assert!(app.program_resume.target_session().is_none());
     app.save_enabled = true;
     app.refresh_program_resume();
-    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
 
     let replacement_id = {
         let mut session = app.session.try_lock().expect("session");
@@ -975,7 +981,10 @@ fn classic_resume_approval_tracks_live_restrictions_before_journal_or_frame_refr
     state.set_mode(ApprovalMode::Yolo);
     app.refresh_program_resume();
     assert_eq!(app.program_resume.approval_mode(), Some(ApprovalMode::Yolo));
-    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
 
     // Live policy changes even if the optional journal append cannot acquire
     // its lock. Reporting must not wait for another frame or successful save.
@@ -987,7 +996,10 @@ fn classic_resume_approval_tracks_live_restrictions_before_journal_or_frame_refr
         app.program_resume.approval_mode(),
         Some(ApprovalMode::AlwaysAsk)
     );
-    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
     drop(guard);
 
     // A running turn owns the agent lock. It must retain the known current
@@ -1001,7 +1013,10 @@ fn classic_resume_approval_tracks_live_restrictions_before_journal_or_frame_refr
         app.program_resume.approval_mode(),
         Some(ApprovalMode::AlwaysAsk)
     );
-    assert_eq!(app.program_resume.target_session(), Some(session_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
     assert_eq!(events.load(Ordering::SeqCst), 0);
     drop(guard);
 }

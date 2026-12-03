@@ -14722,7 +14722,13 @@ export default function init(pi) {
     #[test]
     fn reopened_sessions_restore_selected_branch_plan_restrictions_without_approval() {
         run_async(async {
-            for saved_mode in ["planning", "pending_approval", "approved", "rejected", "off"] {
+            for saved_mode in [
+                "planning",
+                "pending_approval",
+                "approved",
+                "rejected",
+                "off",
+            ] {
                 let tmp = tempdir().expect("session workspace");
                 let mut stored = Session::create_with_dir(Some(tmp.path().join("sessions")));
                 stored.header.cwd = tmp.path().display().to_string();
@@ -14797,7 +14803,12 @@ export default function init(pi) {
                     restored_modes, 2,
                     "startup must not author a new plan transition"
                 );
-                assert!(reopened.shutdown_owned_resources().await.completed_cleanly());
+                assert!(
+                    reopened
+                        .shutdown_owned_resources()
+                        .await
+                        .completed_cleanly()
+                );
             }
         });
     }
@@ -14842,7 +14853,12 @@ export default function init(pi) {
                     })
                     .await
                     .expect("read saved path");
-                assert!(original.shutdown_owned_resources().await.completed_cleanly());
+                assert!(
+                    original
+                        .shutdown_owned_resources()
+                        .await
+                        .completed_cleanly()
+                );
                 let mut options = hermetic_session_options(tmp.path());
                 options.no_session = false;
                 options.session_path = Some(path);
@@ -14856,7 +14872,12 @@ export default function init(pi) {
                 assert!(restored.pending_review().is_none());
                 assert!(restored.plan().is_none());
                 assert!(restored.take_previous_model().is_none());
-                assert!(reopened.shutdown_owned_resources().await.completed_cleanly());
+                assert!(
+                    reopened
+                        .shutdown_owned_resources()
+                        .await
+                        .completed_cleanly()
+                );
             }
         });
     }

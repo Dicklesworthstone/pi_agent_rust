@@ -4204,11 +4204,12 @@ impl PiApp {
     }
 
     fn refresh_program_resume(&mut self) {
-        let approval_mode = self
-            .agent
-            .try_lock()
-            .ok()
-            .map(|agent| agent.approval_state().map(|state| state.mode()));
+        let approval_mode = self.agent.try_lock().ok().map(|agent| {
+            agent
+                .approval_state()
+                .as_ref()
+                .map(crate::approval::ApprovalState::mode)
+        });
         if let Some(mode) = approval_mode {
             self.program_resume.set_approval_mode(mode);
         }

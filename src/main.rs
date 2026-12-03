@@ -3134,13 +3134,9 @@ async fn run(
     let session_arc = Arc::new(Mutex::new(session));
     let compaction_settings =
         config.resolved_compaction_settings(selection.model_entry.model.context_window);
-    let mut agent_session = AgentSession::new(
-        agent,
-        session_arc,
-        !cli.no_session,
-        compaction_settings,
-    )
-    .with_runtime_handle(runtime_handle.clone());
+    let mut agent_session =
+        AgentSession::new(agent, session_arc, !cli.no_session, compaction_settings)
+            .with_runtime_handle(runtime_handle.clone());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
     agent_session.set_api_key_override(cli.api_key.clone());
     agent_session.set_memory_settings(config.memory.as_ref());

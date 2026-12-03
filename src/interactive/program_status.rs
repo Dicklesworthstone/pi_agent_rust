@@ -218,7 +218,11 @@ impl ProgramResume {
     }
 
     fn write_to(&mut self, output: &mut impl Write, pid: u32, time: u64) -> io::Result<()> {
-        let Some(token) = self.token.as_deref().filter(|token| valid_resume_token(token)) else {
+        let Some(token) = self
+            .token
+            .as_deref()
+            .filter(|token| valid_resume_token(token))
+        else {
             return Ok(());
         };
         if self.stopped || pid == 0 || time == 0 {
@@ -265,7 +269,9 @@ impl ProgramResume {
 
     #[cfg(test)]
     pub fn target_session(&self) -> Option<&str> {
-        self.target.as_ref().map(|target| target.session_id.as_str())
+        self.target
+            .as_ref()
+            .map(|target| target.session_id.as_str())
     }
 
     #[cfg(test)]
@@ -356,14 +362,20 @@ fn resume_launch_args(raw_args: Vec<String>) -> Option<Vec<String>> {
     }
     append_resume_policy(&mut args, &cli)?;
     for (value, flag) in [
-        (cli.request_timeout.map(|v| v.to_string()), "--request-timeout"),
         (
-            cli.max_tool_iterations.map(|v| v.to_string()),
+            cli.request_timeout.as_ref().map(ToString::to_string),
+            "--request-timeout",
+        ),
+        (
+            cli.max_tool_iterations.as_ref().map(ToString::to_string),
             "--max-tool-iterations",
         ),
-        (cli.max_time.map(|v| v.to_string()), "--max-time"),
-        (cli.warn_cost.map(|v| v.to_string()), "--warn-cost"),
-        (cli.max_cost.map(|v| v.to_string()), "--max-cost"),
+        (cli.max_time.as_ref().map(ToString::to_string), "--max-time"),
+        (
+            cli.warn_cost.as_ref().map(ToString::to_string),
+            "--warn-cost",
+        ),
+        (cli.max_cost.as_ref().map(ToString::to_string), "--max-cost"),
     ] {
         if let Some(value) = value {
             args.extend([flag.to_string(), value]);
@@ -415,15 +427,43 @@ fn supported_resume_option(id: &str) -> bool {
         id,
         // Session/provider/model selection is resolved in the saved session.
         // Positional prompts are already recorded and must never run again.
-        "args" | "provider" | "model" | "thinking" | "continue" | "resume"
-            | "session" | "session_workdir" | "classic" | "ftui" | "inline"
-            | "no_mouse_capture" | "verbose" | "no_tools" | "tools"
-            | "no_implicit_tools" | "no_extensions" | "no_mcp" | "no_skills"
-            | "no_context_files" | "no_prompt_templates" | "no_themes"
-            | "no_migrations" | "no_prewalk" | "plan_mode" | "plan_yolo"
-            | "hide_cwd_in_prompt" | "extension_policy" | "repair_policy"
-            | "approval_mode" | "yolo" | "session_durability" | "request_timeout"
-            | "max_tool_iterations" | "max_time" | "warn_cost" | "max_cost"
+        "args"
+            | "provider"
+            | "model"
+            | "thinking"
+            | "continue"
+            | "resume"
+            | "session"
+            | "session_workdir"
+            | "classic"
+            | "ftui"
+            | "inline"
+            | "no_mouse_capture"
+            | "verbose"
+            | "no_tools"
+            | "tools"
+            | "no_implicit_tools"
+            | "no_extensions"
+            | "no_mcp"
+            | "no_skills"
+            | "no_context_files"
+            | "no_prompt_templates"
+            | "no_themes"
+            | "no_migrations"
+            | "no_prewalk"
+            | "plan_mode"
+            | "plan_yolo"
+            | "hide_cwd_in_prompt"
+            | "extension_policy"
+            | "repair_policy"
+            | "approval_mode"
+            | "yolo"
+            | "session_durability"
+            | "request_timeout"
+            | "max_tool_iterations"
+            | "max_time"
+            | "warn_cost"
+            | "max_cost"
     )
 }
 
@@ -492,7 +532,11 @@ mod tests {
         let cwd = std::env::temp_dir();
         ResumeTarget {
             session_id: id.to_string(),
-            path: cwd.join(file).to_str().expect("UTF-8 temp path").to_string(),
+            path: cwd
+                .join(file)
+                .to_str()
+                .expect("UTF-8 temp path")
+                .to_string(),
             cwd: cwd.to_str().expect("UTF-8 temp path").to_string(),
         }
     }
@@ -584,7 +628,11 @@ mod tests {
         let alias = launch_args(&["pi", "--auto-approve", "--no-tools"])
             .expect("aliases preserve the parsed policy");
         assert!(alias.iter().any(|arg| arg == "--no-tools"));
-        assert!(alias.windows(2).any(|args| args == ["--approval-mode", "yolo"]));
+        assert!(
+            alias
+                .windows(2)
+                .any(|args| args == ["--approval-mode", "yolo"])
+        );
     }
 
     #[test]
@@ -619,12 +667,22 @@ mod tests {
             .expect("encoded argument vector");
         let argv: Vec<String> = encoded
             .split(',')
-            .map(|part| {
-                String::from_utf8(base64::engine::general_purpose::STANDARD.decode(part).unwrap())
-                    .unwrap()
+            .filter_map(|part| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(part)
+                    .ok()?;
+                String::from_utf8(bytes).ok() // ubs:ignore[rust.parsing.strict-utf8]
             })
             .collect();
-        assert_eq!(argv.iter().filter(|arg| *arg == "--approval-mode").count(), 1);
+        assert_eq!(
+            argv.len(),
+            encoded.split(',').count(),
+            "every argv entry must decode as valid UTF-8 base64"
+        );
+        assert_eq!(
+            argv.iter().filter(|arg| *arg == "--approval-mode").count(),
+            1
+        );
         let reparsed = crate::cli::parse_with_extension_flags(argv).unwrap().cli;
         assert_eq!(reparsed.approval_mode.as_deref(), Some("always-ask"));
         assert!(!reparsed.yolo);
@@ -738,7 +796,11 @@ mod tests {
             resume_report(
                 74877,
                 1_795_543_200,
-                &["nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim"],
+                &[
+                    "nvim",
+                    "-S",
+                    "/home/user/.local/state/nvim/sessions/8f2c1d.vim",
+                ],
                 None,
                 token,
             )
@@ -808,7 +870,10 @@ mod tests {
         resume.target = None;
         let mut output = Vec::new();
         resume.write_to(&mut output, 7, 123).unwrap();
-        assert!(output.is_empty(), "unsaved sessions do not advertise a command");
+        assert!(
+            output.is_empty(),
+            "unsaved sessions do not advertise a command"
+        );
         resume.target = Some(target("first", "first.jsonl"));
         resume.write_to(&mut output, 7, 123).unwrap();
         let first = output.len();
