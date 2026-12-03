@@ -65,6 +65,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **File stream cancellation prevents unintended transfers.**
+  `fs.createReadStream`, `fs.createWriteStream`, and `FileHandle` streams honor constructor `AbortSignal` options. Already cancelled pathname streams cannot create or truncate files; active cancellation settles queued writes and stops reads while preserving descriptor ownership and cleanup policy.
 - **Recovered planning sessions can submit durable proposals.**
   SDK startup restores the session-owned `submit_plan` tool after extension loading, so a reopened read-only session can finish planning through fresh review. Shared branch/retry installation validates checkpoint-only restrictions before saving and installs the recovered gate and tool only after persistence succeeds, preserving current approval on invalid targets or failed saves.
 - **Saved planning restrictions survive session startup.**
