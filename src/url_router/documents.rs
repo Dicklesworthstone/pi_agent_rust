@@ -408,6 +408,7 @@ pub struct ConflictRegion {
 
 fn git_output(repo: &Path, args: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -692,6 +693,7 @@ fn resolve_github(
     let output = std::process::Command::new(gh)
         .args(&arg_refs)
         .current_dir(cwd)
+        .env_remove("OSC7577_TOKEN")
         .output()
         .map_err(|e| {
             Error::tool(
@@ -770,6 +772,7 @@ fn resolve_ssh(rest: &str) -> Result<ResolvedDoc> {
     // `ssh://host/var/www` must cat `/var/www`, not `~/var/www`.
     let target = parse_ssh_reference(rest)?;
     let output = std::process::Command::new("ssh")
+        .env_remove("OSC7577_TOKEN")
         .args(ssh_command_flags())
         .arg(&target.host)
         .arg(ssh_capped_read_script(&target.path))
@@ -1102,6 +1105,7 @@ fn ssh_write_document_inner(
     let script = remote_write_script(&target.path, original);
     let mut command = std::process::Command::new("ssh");
     command
+        .env_remove("OSC7577_TOKEN")
         .args(ssh_command_flags())
         .arg(&target.host)
         .arg(&script)
@@ -1208,6 +1212,7 @@ pub fn ssh_fetch_document(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     let target = parse_ssh_target(url)?;
     let script = remote_edit_read_script(&target.path, max_bytes)?;
     let output = std::process::Command::new("ssh")
+        .env_remove("OSC7577_TOKEN")
         .args(ssh_command_flags())
         .arg(&target.host)
         .arg(script)
@@ -1326,6 +1331,7 @@ fn local_file_size(path: &Path) -> Result<u64> {
 fn remote_size(target: &SshTarget) -> Result<u64> {
     let quoted = sh_quote(&target.path);
     let output = std::process::Command::new("ssh")
+        .env_remove("OSC7577_TOKEN")
         .args(ssh_command_flags())
         .arg(&target.host)
         .arg(format!(
@@ -1396,6 +1402,7 @@ fn transfer_push(local: &Path, remote: &SshTarget) -> Result<serde_json::Value> 
         let script = format!("cat >> {}", sh_quote(&remote.path));
         let mut command = std::process::Command::new("ssh");
         command
+            .env_remove("OSC7577_TOKEN")
             .args(ssh_command_flags())
             .arg(&remote.host)
             .arg(&script)
@@ -1450,6 +1457,7 @@ fn transfer_pull(remote: &SshTarget, local: &Path) -> Result<serde_json::Value> 
         );
         let mut command = std::process::Command::new("ssh");
         command
+            .env_remove("OSC7577_TOKEN")
             .args(ssh_command_flags())
             .arg(&remote.host)
             .arg(&script)

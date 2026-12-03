@@ -3249,6 +3249,7 @@ fn repository_git_context(repository_root: &Path) -> Option<RepositoryGitContext
 fn repository_git_command(context: &RepositoryGitContext) -> Command {
     let mut command = Command::new(&context.git_executable);
     command
+        .env_remove("OSC7577_TOKEN")
         .arg("--git-dir")
         .arg(&context.git_dir)
         .arg("--work-tree")

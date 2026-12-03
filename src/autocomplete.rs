@@ -744,6 +744,7 @@ fn find_fd_binary() -> Option<&'static str> {
     *FD_BINARY_CACHE.get_or_init(|| {
         ["fd", "fdfind"].into_iter().find(|&candidate| {
             std::process::Command::new(candidate)
+                .env_remove("OSC7577_TOKEN")
                 .arg("--version")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -756,6 +757,7 @@ fn find_fd_binary() -> Option<&'static str> {
 
 fn run_fd_list_files(bin: &str, cwd: &Path) -> Option<Vec<String>> {
     let output = std::process::Command::new(bin)
+        .env_remove("OSC7577_TOKEN")
         .current_dir(cwd)
         .arg("--type")
         .arg("f")

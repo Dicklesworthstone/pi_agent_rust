@@ -6542,12 +6542,17 @@ fn handle_commit(
     // 1. If --all specified, stage untracked files
     if stage_all {
         let mut add_cmd = std::process::Command::new("git");
-        add_cmd.arg("add").arg("-A").current_dir(cwd);
+        add_cmd
+            .env_remove("OSC7577_TOKEN")
+            .arg("add")
+            .arg("-A")
+            .current_dir(cwd);
         let _ = add_cmd.status();
     }
 
     // 2. Query git status --porcelain
     let status_out = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("status")
         .arg("--porcelain")
         .current_dir(cwd)
@@ -6597,6 +6602,7 @@ fn handle_commit(
 
     // 4. Query git diff (staged + unstaged)
     let diff_out = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("diff")
         .arg("HEAD")
         .current_dir(cwd)

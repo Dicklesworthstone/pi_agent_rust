@@ -191,6 +191,7 @@ pub fn commit(cwd: &Path, args: &str) -> Report {
         .any(|arg| arg == "--include-lockfiles");
 
     let status_out = match std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .args([
             "-c",
             "core.quotePath=false",
@@ -224,6 +225,7 @@ pub fn commit(cwd: &Path, args: &str) -> Report {
     // A failed Git invocation or malformed diff is not an empty diff: falling
     // back to an empty hunk list could silently produce a misleading plan.
     let diff_out = match std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .args([
             "-c",
             "core.quotePath=false",

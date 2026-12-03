@@ -435,13 +435,19 @@ impl SecretBrokerPolicy {
     /// Returns `true` if the given env var name matches a known secret pattern.
     #[must_use]
     pub fn is_secret(&self, name: &str) -> bool {
+        // This credential authorizes replacement of the host terminal's
+        // resume command. It is private to Pi even when extension authors are
+        // permitted to read ordinary provider credentials.
+        if name.eq_ignore_ascii_case("OSC7577_TOKEN") {
+            return true;
+        }
         if !self.enabled {
             return false;
         }
 
         let upper = name.to_ascii_uppercase();
 
-        // Check disclosure allowlist first (overrides everything).
+        // The disclosure allowlist overrides configurable secret patterns.
         if self
             .disclosure_allowlist
             .iter()

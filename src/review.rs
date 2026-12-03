@@ -1180,6 +1180,7 @@ fn isolate_review_git_environment(command: &mut Command) {
 /// prevents a large repository from allocating an unbounded command output.
 fn run_review_git(command: &mut Command, allow_difference_status: bool) -> Result<String> {
     let mut child = command
+        .env_remove("OSC7577_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;

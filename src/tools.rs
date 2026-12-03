@@ -18702,6 +18702,9 @@ fn spawn_unix_command_retrying_etxtbsy(
 pub(crate) fn guarded_command_output(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
+    // The terminal resume credential belongs to Pi, never to commands it runs.
+    // Apply this after caller overrides so explicit env maps cannot forward it.
+    command.env_remove("OSC7577_TOKEN");
     #[cfg(unix)]
     let child = spawn_unix_command_retrying_etxtbsy(command)?;
     #[cfg(not(unix))]
@@ -18714,8 +18717,9 @@ pub(crate) fn guarded_command_output(
 /// each other's transiently non-`FD_CLOEXEC` slave descriptors.
 pub(crate) fn spawn_pty_command(
     slave: &dyn portable_pty::SlavePty,
-    command: portable_pty::CommandBuilder,
+    mut command: portable_pty::CommandBuilder,
 ) -> std::result::Result<Box<dyn portable_pty::Child + Send + Sync>, String> {
+    command.env_remove("OSC7577_TOKEN");
     let result = {
         #[cfg(unix)]
         let _guard = OPENPTY_CLOEXEC_GATE
@@ -18751,6 +18755,9 @@ pub(crate) fn open_pty_pair(
 pub(crate) fn spawn_command_with_job_discipline(
     command: &mut Command,
 ) -> std::io::Result<std::process::Child> {
+    // A child must not inherit the authority to replace Pi's terminal resume
+    // record. Scrub at admission, after every caller-configured env override.
+    command.env_remove("OSC7577_TOKEN");
     #[cfg(windows)]
     {
         win_job::spawn(command)
@@ -19404,6 +19411,7 @@ fn run_windows_share_job_child(spec_path: &Path) -> std::io::Result<i32> {
         .args(args)
         .current_dir(cwd)
         .env_remove(WINDOWS_SHARE_JOB_SPEC_ENV)
+        .env_remove("OSC7577_TOKEN")
         .status()?;
     Ok(status.code().unwrap_or(1))
 }
@@ -19416,6 +19424,7 @@ fn command_with_default_sigpipe_for_cwd(
     let program = resolve_executable_for_shell_trampoline(program, cwd)?;
     let mut command = Command::new("/bin/sh");
     command
+        .env_remove("OSC7577_TOKEN")
         .arg("-c")
         .arg(
             "trap - PIPE\n\
@@ -19436,7 +19445,8 @@ fn command_with_default_sigpipe_for_cwd(
     program: &OsStr,
     _cwd: Option<&Path>,
 ) -> std::io::Result<Command> {
-    let command = Command::new(program); // ubs:ignore policy-checked non-Unix command runner
+    let mut command = Command::new(program); // ubs:ignore policy-checked non-Unix command runner
+    command.env_remove("OSC7577_TOKEN");
     Ok(command)
 }
 
@@ -19547,6 +19557,7 @@ fn find_fd_binary() -> Option<&'static str> {
     *BINARY.get_or_init(|| {
         if std::process::Command::new("fd")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19556,6 +19567,7 @@ fn find_fd_binary() -> Option<&'static str> {
         }
         if std::process::Command::new("fdfind")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19572,6 +19584,7 @@ fn find_rg_binary() -> Option<&'static str> {
     *BINARY.get_or_init(|| {
         if std::process::Command::new("rg")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19581,6 +19594,7 @@ fn find_rg_binary() -> Option<&'static str> {
         }
         if std::process::Command::new("ripgrep")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -20183,6 +20197,78 @@ mod tests {
     use proptest::prelude::*;
     #[cfg(target_os = "linux")]
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_boundaries_do_not_forward_terminal_resume_token() {
+        const ROLE_ENV: &str = "PI_TEST_TERMINAL_RESUME_TOKEN_DRIVER";
+        const FIXTURE: &str =
+            "tools::tests::subprocess_boundaries_do_not_forward_terminal_resume_token";
+        const PROBE: &str =
+            "test -z \"${OSC7577_TOKEN+x}\" && test \"$PI_TEST_RESUME_PRESERVED\" = kept";
+
+        if std::env::var_os(ROLE_ENV).is_none() {
+            // Seed an isolated process instead of mutating the multithreaded
+            // test runner's environment. Only this fixture receives a token.
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", FIXTURE, "--nocapture"])
+                .env(ROLE_ENV, "1")
+                .env("OSC7577_TOKEN", "fixture-terminal-resume-token")
+                .env("PI_TEST_RESUME_PRESERVED", "kept")
+                .output()
+                .expect("isolated terminal resume fixture");
+            assert!(
+                output.status.success(),
+                "terminal resume fixture failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        assert!(std::env::var_os("OSC7577_TOKEN").is_some());
+        let probe = |mut command: Command| {
+            command
+                .args(["-c", PROBE])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+
+        for explicit_override in [false, true] {
+            let mut command = probe(Command::new("/bin/sh"));
+            if explicit_override {
+                command.env("OSC7577_TOKEN", "caller-override-token");
+            }
+            let output = guarded_command_output(&mut command).expect("guarded output probe");
+            assert!(output.status.success(), "guarded output forwarded token");
+
+            let mut command = probe(Command::new("/bin/sh"));
+            if explicit_override {
+                command.env("OSC7577_TOKEN", "caller-override-token");
+            }
+            let output = spawn_command_with_job_discipline(&mut command)
+                .expect("disciplined spawn probe")
+                .wait_with_output()
+                .expect("disciplined probe output");
+            assert!(output.status.success(), "disciplined spawn forwarded token");
+
+            let pair = open_pty_pair(portable_pty::PtySize::default()).expect("probe PTY");
+            let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+            command.args(["-c", PROBE]);
+            if explicit_override {
+                command.env("OSC7577_TOKEN", "caller-override-token");
+            }
+            let mut child = spawn_pty_command(pair.slave.as_ref(), command).expect("PTY probe");
+            assert_eq!(child.wait().expect("PTY probe exit").exit_code(), 0);
+        }
+
+        // Native grep/find use the SIGPIPE-restoring builder directly.
+        let mut command = probe(command_with_default_sigpipe("/bin/sh").expect("SIGPIPE command"));
+        assert!(command.output().expect("SIGPIPE probe").status.success());
+    }
 
     /// A Windows-shaped environment for [`find_windows_bash`] with the given
     /// `PATH`. Which files exist is up to each test. Paths are built with

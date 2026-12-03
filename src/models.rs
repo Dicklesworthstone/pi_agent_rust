@@ -4819,6 +4819,7 @@ fn resolve_shell(cmd: &str) -> Option<String> {
     let output = if cfg!(windows) {
         std::process::Command::new("cmd")
             .args(["/C", cmd])
+            .env_remove("OSC7577_TOKEN")
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?
@@ -4826,6 +4827,7 @@ fn resolve_shell(cmd: &str) -> Option<String> {
         std::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
+            .env_remove("OSC7577_TOKEN")
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?

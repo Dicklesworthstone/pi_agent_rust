@@ -515,6 +515,7 @@ impl CommitExecutor {
         let mut add_cmd = Command::new("git");
         // Stage deletions as well as modifications, and separate options from paths.
         add_cmd
+            .env_remove("OSC7577_TOKEN")
             .arg("add")
             .arg("-A")
             .arg("--")
@@ -540,6 +541,7 @@ impl CommitExecutor {
         // Path-only mode retains unrelated index entries rather than silently
         // sweeping every staged file into the first planned commit.
         commit_cmd
+            .env_remove("OSC7577_TOKEN")
             .arg("commit")
             .arg("--only")
             .arg("-m")
@@ -622,6 +624,7 @@ impl CommitExecutor {
 
     fn get_head_sha(cwd: &Path) -> Option<String> {
         let output = Command::new("git")
+            .env_remove("OSC7577_TOKEN")
             .arg("rev-parse")
             .arg("--short")
             .arg("HEAD")

@@ -293,6 +293,7 @@ impl PackageManager {
         } else if (path_str.starts_with("/usr/bin/") || path_str.starts_with("/bin/"))
             && Path::new("/var/lib/dpkg/info").is_dir()
             && std::process::Command::new("dpkg")
+                .env_remove("OSC7577_TOKEN")
                 .args(["-S", &path_str])
                 .output()
                 .is_ok_and(|out| out.status.success())
@@ -809,7 +810,10 @@ impl SelfUpdater {
         }
 
         // 4. Run smoke test
-        let smoke_check = Command::new(exe_path).arg("--version").output();
+        let smoke_check = Command::new(exe_path)
+            .env_remove("OSC7577_TOKEN")
+            .arg("--version")
+            .output();
         let smoke_ok = match smoke_check {
             Ok(output) => output.status.success(),
             Err(_) => false,

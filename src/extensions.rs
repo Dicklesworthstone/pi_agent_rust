@@ -439,7 +439,8 @@ pub struct SecretBrokerPolicy {
     pub secret_prefixes: Vec<String>,
     /// Exact env var names that are always treated as secrets (case-insensitive).
     pub secret_exact: Vec<String>,
-    /// Env vars on this list are never redacted, even if they match a pattern.
+    /// Env vars on this list bypass configurable secret patterns. Pi's private
+    /// terminal resume credential cannot be disclosed through this allowlist.
     pub disclosure_allowlist: Vec<String>,
     /// The replacement string used in place of secret values.
     pub redaction_placeholder: String,
@@ -12553,6 +12554,10 @@ impl Clone for JsExtensionRuntimeHandle {
 /// by that same filter and omits bindings unsuitable for child environments,
 /// allowing safe copies without exposing secret names or values.
 fn apply_env_capability(config: &mut PiJsRuntimeConfig, policy: &ExtensionPolicy) {
+    let has_explicit_environment = !config.env.is_empty();
+    config
+        .env
+        .retain(|key, _| !key.eq_ignore_ascii_case("OSC7577_TOKEN"));
     // Capture once when at least one realm can use the snapshot. Each runtime
     // applies evaluate_for again with its immutable owner before exposing any
     // keys, values or child environment. A global deny still defeats every
@@ -12566,12 +12571,13 @@ fn apply_env_capability(config: &mut PiJsRuntimeConfig, policy: &ExtensionPolicy
         return;
     }
     config.deny_env = false;
-    if config.env.is_empty() {
+    if !has_explicit_environment {
         // `std::env::vars()` panics on non-UTF-8 names/values; use the OS
         // variant and skip entries that cannot be represented as UTF-8
         // (they could not round-trip through the JS bridge anyway).
         config.env = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("OSC7577_TOKEN"))
             .collect();
     }
 }

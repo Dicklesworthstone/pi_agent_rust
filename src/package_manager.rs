@@ -1422,6 +1422,7 @@ impl PackageManager {
     #[allow(clippy::unused_self)]
     fn global_npm_root(&self) -> Result<PathBuf> {
         let output = program_command(NPM_PROGRAM)
+            .env_remove("OSC7577_TOKEN")
             .args(["root", "-g"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -4305,6 +4306,7 @@ where
     }
 
     let output = cmd
+        .env_remove("OSC7577_TOKEN")
         .output()
         .map_err(|e| Error::tool(program, format!("Failed to spawn {program}: {e}")))?;
 
@@ -4342,6 +4344,7 @@ where
     }
 
     let output = cmd
+        .env_remove("OSC7577_TOKEN")
         .output()
         .map_err(|e| Error::tool(program, format!("Failed to spawn {program}: {e}")))?;
 

@@ -964,6 +964,7 @@ impl HandoffGenerator {
                         md_path.display()
                     );
                     let res = Command::new("br")
+                        .env_remove("OSC7577_TOKEN")
                         .args(["comments", "add", bead_id, &comment_text])
                         .output();
 

@@ -63,6 +63,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Private terminal restore credentials stay out of tools and extensions.**
+  Strip `OSC7577_TOKEN` at standard and PTY process admission, including explicit environment overrides, and from package, credential, Git/SSH, and other helper processes. Extension environment snapshots and secret-broker overrides cannot disclose it or broaden a caller-supplied snapshot after filtering.
 - **Extension stream cancellation owns queued work and adapter cleanup.**
   `Readable`, `Writable`, `Duplex`, `Transform`, and `PassThrough` now honor constructor `AbortSignal` options, refuse work after cancellation, and retain asynchronous iterator/Web-stream cleanup until it finishes. Completion retires signal listeners, and failed Web adapter acquisition cannot cancel another reader or writer.
 - **Encoded extension stream producers preserve binary data.**

@@ -520,7 +520,8 @@ fn apply_env_capability_permitting_policy_snapshots_process_env() {
     // concurrent env mutation elsewhere in the test binary. Use the same
     // OS-variant + UTF-8 filter as the implementation.
     let (probe_key, probe_value) = std::env::vars_os()
-        .find_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .find(|(key, _)| !key.eq_ignore_ascii_case("OSC7577_TOKEN"))
         .expect("test process must have at least one UTF-8 env var");
     apply_env_capability(&mut config, &policy);
     assert!(!config.deny_env, "permitting policy must grant env access");
@@ -584,6 +585,28 @@ fn apply_env_capability_preserves_caller_supplied_snapshot() {
         config.env.get("PI_TEST_CALLER_ENV").map(String::as_str),
         Some("kept")
     );
+}
+
+#[test]
+fn apply_env_capability_scrubs_private_token_without_widening_snapshot() {
+    for allowed in [false, true] {
+        let mut config = crate::extensions_js::PiJsRuntimeConfig::default();
+        config.env.insert(
+            "OSC7577_TOKEN".to_string(),
+            "private-terminal-token".to_string(),
+        );
+        let mut policy = ExtensionPolicy::default();
+        if allowed {
+            policy.deny_caps.clear();
+            policy.mode = ExtensionPolicyMode::Permissive;
+        }
+        apply_env_capability(&mut config, &policy);
+        assert_eq!(config.deny_env, !allowed);
+        assert!(
+            config.env.is_empty(),
+            "scrubbing the only explicit key must not capture ambient env"
+        );
+    }
 }
 
 #[test]

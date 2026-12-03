@@ -496,13 +496,34 @@ fn secret_broker_disclosure_allowlist_overrides() {
 }
 
 #[test]
-fn secret_broker_disabled_detects_nothing() {
+fn secret_broker_disabled_allows_configurable_secrets() {
     let broker = SecretBrokerPolicy {
         enabled: false,
         ..Default::default()
     };
     assert!(!broker.is_secret("ANTHROPIC_API_KEY"));
     assert!(!broker.is_secret("DB_PASSWORD"));
+}
+
+#[test]
+fn terminal_resume_token_cannot_be_disclosed_by_secret_policy_overrides() {
+    for enabled in [true, false] {
+        let broker = SecretBrokerPolicy {
+            enabled,
+            secret_suffixes: Vec::new(),
+            secret_prefixes: Vec::new(),
+            secret_exact: Vec::new(),
+            disclosure_allowlist: vec!["OSC7577_TOKEN".to_string()],
+            ..Default::default()
+        };
+        for name in ["OSC7577_TOKEN", "osc7577_token", "Osc7577_Token"] {
+            assert!(broker.is_secret(name));
+            assert_eq!(
+                broker.maybe_redact(name, "private-terminal-token"),
+                "[REDACTED]"
+            );
+        }
+    }
 }
 
 #[test]

@@ -2883,6 +2883,7 @@ fn run_bounded_secret_command(
     }
     crate::tools::isolate_command_process_group(&mut cmd);
     cmd.stdin(std::process::Stdio::null())
+        .env_remove("OSC7577_TOKEN")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| {

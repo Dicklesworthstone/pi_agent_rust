@@ -818,6 +818,7 @@ async fn open_external_url(url: &str) -> io::Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let mut command = Command::new("xdg-open");
     command
+        .env_remove("OSC7577_TOKEN")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

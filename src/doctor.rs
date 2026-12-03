@@ -1214,6 +1214,7 @@ fn check_tool(
 
     let mut command = Command::new(command_target); // ubs:ignore false positive: private doctor tool probe; production callers pass fixed tool names.
     match command
+        .env_remove("OSC7577_TOKEN")
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
@@ -10971,6 +10972,7 @@ fn run_tool_with_timeout(
         command.current_dir(cwd);
     }
 
+    command.env_remove("OSC7577_TOKEN");
     let mut child = crate::tools::guard_process_spawn(|| command.spawn())?;
     let started = Instant::now();
     let mut timed_out = false;
