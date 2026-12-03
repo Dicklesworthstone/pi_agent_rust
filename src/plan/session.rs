@@ -697,7 +697,7 @@ fn latest_plan_checkpoint(session: &Session) -> Result<Option<PlanCheckpoint>> {
 /// Startup restores restrictions without installing a proposal or approval.
 /// Raw PlanState clients may have saved only a checkpoint; a newer legacy
 /// mode record still supersedes it. Invalid current checkpoints fail closed.
-pub(crate) fn startup_plan_mode(session: &Session) -> Result<PlanMode> {
+pub fn startup_plan_mode(session: &Session) -> Result<PlanMode> {
     let mut cursor = session.leaf_id();
     // Ordinary large conversations need not satisfy the explicit checkpoint
     // recovery budget. A valid loaded path cannot contain more nodes than
