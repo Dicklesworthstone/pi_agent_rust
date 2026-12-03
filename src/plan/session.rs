@@ -916,6 +916,29 @@ fn restore_checkpoint_in_memory(
     Ok(mode)
 }
 
+/// Bind submission to a recovered read-only session without authoring another
+/// transition or restoring its previous proposal. The caller owns the session
+/// store guard and has already accepted this session's identity and plan mode.
+pub fn bind_recovered_plan_submission(handle: &mut AgentSession, session: &Session) {
+    let state = handle.agent.plan_state();
+    if state.mode() != PlanMode::Planning
+        || handle.agent.shared_tools().snapshot().builtins_disabled()
+    {
+        return;
+    }
+    let store = Arc::clone(&handle.session);
+    let save_enabled = handle.save_enabled();
+    let admission = handle.provider_admission_gate();
+    install_checkpointed_submit(
+        &mut handle.agent,
+        &state,
+        &store,
+        session,
+        save_enabled,
+        admission,
+    );
+}
+
 fn install_checkpointed_submit(
     agent: &mut crate::agent::Agent,
     state: &PlanState,

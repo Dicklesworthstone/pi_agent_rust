@@ -65,6 +65,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Recovered planning sessions can submit durable proposals.**
+  SDK startup restores the session-owned `submit_plan` tool after extension loading, so a reopened read-only session can finish planning through fresh review. Shared branch/retry installation validates checkpoint-only restrictions before saving and installs the recovered gate and tool only after persistence succeeds, preserving current approval on invalid targets or failed saves.
 - **Saved planning restrictions survive session startup.**
   CLI and SDK session startup restore the selected branch's saved planning restrictions, including checkpoint-only records. Previous approvals reopen in read-only planning and require a fresh review; malformed current checkpoints stop startup. Restoration preserves explicit disabled-tool policy and does not replay old prompts, model-role ownership, or provider turns.
 - **Private terminal restore credentials stay out of tools and extensions.**

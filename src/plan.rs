@@ -17,7 +17,10 @@ use std::sync::{Arc, RwLock};
 pub(crate) mod rpc;
 mod session;
 pub use session::{PlanChange, PlanPersistence, SessionPlanReview};
-pub(crate) use session::{inherit_fork_checkpoint, replacement_system_prompt, startup_plan_mode};
+pub(crate) use session::{
+    bind_recovered_plan_submission, inherit_fork_checkpoint, replacement_system_prompt,
+    startup_plan_mode,
+};
 
 /// Replay the saved plan-mode transitions on the active Session branch.
 /// The caller resets the live PlanState, which keeps approved/pending plans
