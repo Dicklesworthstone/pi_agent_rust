@@ -23194,10 +23194,15 @@ mod tests {
         save_enabled: bool,
         provider: Arc<NativePromptProbe>,
     ) -> crate::sdk::AgentSessionHandle {
+        let session_id = stored.header.id.clone();
         let agent = crate::agent::Agent::new(
             provider,
             crate::tools::ToolRegistry::from_tools(Vec::new()),
             crate::agent::AgentConfig {
+                stream_options: crate::provider::StreamOptions {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
                 approval_state: Some(crate::approval::ApprovalState::default()),
                 ..Default::default()
             },

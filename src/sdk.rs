@@ -15099,7 +15099,19 @@ export default function init(pi) {
             let blocked = dir.path().join("not-a-session-file");
             std::fs::create_dir(&blocked).unwrap();
             let store = handle.session_store();
-            store.try_lock().unwrap().path = Some(blocked);
+            let (before_leaf, before) = {
+                let mut live = store.try_lock().unwrap();
+                let before_leaf = live.leaf_id().map(str::to_string);
+                assert_ne!(before_leaf.as_deref(), Some(planning.as_str()));
+                assert!(
+                    live.entries_for_current_path()
+                        .iter()
+                        .any(|entry| entry.base().id.as_deref() == Some(unrestricted.as_str()))
+                );
+                live.path = Some(blocked);
+                let before = SessionEditSnapshot::capture(&live).unwrap();
+                (before_leaf, before)
+            };
             assert!(
                 handle
                     .switch_to_entry(&planning)
@@ -15111,9 +15123,10 @@ export default function init(pi) {
                 crate::plan::PlanMode::Off
             );
             assert!(!handle.has_tool("submit_plan"));
+            assert_eq!(store.try_lock().unwrap().leaf_id(), before_leaf.as_deref());
             assert_eq!(
-                store.try_lock().unwrap().leaf_id(),
-                Some(unrestricted.as_str())
+                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                before
             );
             assert_eq!(std::fs::read(&path).unwrap(), disk);
             assert!(handle.session().ensure_provider_reentry_allowed().is_err());
