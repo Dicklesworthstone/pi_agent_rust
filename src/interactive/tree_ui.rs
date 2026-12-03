@@ -922,6 +922,7 @@ mod tests {
         let approved = runtime()
             .block_on(owner.handle.approve_plan_review(&cx, &review))
             .unwrap();
+        drop(owner);
         assert!(matches!(
             approved.persistence,
             crate::plan::PlanPersistence::Saved
@@ -986,10 +987,12 @@ mod tests {
                 .ensure_provider_reentry_allowed()
                 .is_ok()
         );
+        drop(owner);
         let live = session.try_lock().unwrap();
         assert_eq!(live.header.id, source_id);
         assert_eq!(live.leaf_id(), leaf.as_deref());
         assert_eq!(serde_json::to_value(&live.entries).unwrap(), entries);
+        drop(live);
         assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
         assert_eq!(std::fs::read(target_path).unwrap(), target_bytes);
     }
@@ -1039,7 +1042,7 @@ mod tests {
         );
         let cx = crate::agent_cx::AgentCx::for_request();
         let tools = owner.shared_tools().snapshot();
-        runtime()
+        let _ = runtime()
             .block_on(owner.handle.enter_plan_mode(&cx))
             .unwrap();
         drop(owner);
@@ -1517,6 +1520,7 @@ mod tests {
                 );
                 assert_eq!(live.leaf_id(), leaf.as_deref());
                 assert_eq!(serde_json::to_value(&live.entries).unwrap(), entries);
+                drop(live);
                 assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
                 assert_eq!(agent.system_prompt(), prompt.as_deref());
                 continue;

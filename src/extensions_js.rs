@@ -53856,6 +53856,7 @@ return checks;
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pijs_fs_stream_signals_own_pending_work_and_file_handle_cleanup() {
         assert_web_stream_fixture(
             r"
@@ -54065,6 +54066,7 @@ return checks;
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pijs_fs_read_stream_preserves_descriptor_cursor_and_ownership() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
