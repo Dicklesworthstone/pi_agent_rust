@@ -2110,10 +2110,7 @@ fn classic_fork_rebinds_selected_checkpoints_before_saving_and_requires_fresh_re
             })),
         );
         if saved_state == "invalid_mode" {
-            source.append_custom_entry(
-                "plan_mode".to_string(),
-                Some(json!({"mode": "invalid"})),
-            );
+            source.append_custom_entry("plan_mode".to_string(), Some(json!({"mode": "invalid"})));
         }
         let selection = source.append_message(SessionMessage::User {
             content: UserContent::Text("Continue from the saved proposal".to_string()),

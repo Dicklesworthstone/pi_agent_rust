@@ -22906,9 +22906,7 @@ mod tests {
                 let source_id = source.header.id.clone();
                 let request = match navigation {
                     "startup" => None,
-                    "fork" => {
-                        Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id}))
-                    }
+                    "fork" => Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id})),
                     _ => {
                         let mut target = Session::create_with_dir(Some(workspace.join("sessions")));
                         target.header.cwd.clone_from(&source.header.cwd);
@@ -22918,7 +22916,10 @@ mod tests {
                             .header
                             .thinking_level
                             .clone_from(&source.header.thinking_level);
-                        append_rpc_plan_checkpoint(&mut target, "Replacement proposal needs review");
+                        append_rpc_plan_checkpoint(
+                            &mut target,
+                            "Replacement proposal needs review",
+                        );
                         target.save().await.unwrap();
                         Some(json!({
                             "id":"navigate", "type":"switch_session", "sessionPath":target.path,
@@ -22959,11 +22960,7 @@ mod tests {
                         let submitted = retired_tools
                             .get("submit_plan")
                             .unwrap()
-                            .execute(
-                                "source-plan",
-                                json!({"plan":"Source-only proposal"}),
-                                None,
-                            )
+                            .execute("source-plan", json!({"plan":"Source-only proposal"}), None)
                             .await
                             .unwrap();
                         assert!(!submitted.is_error);
@@ -23073,7 +23070,8 @@ mod tests {
                     drop(in_tx);
                 };
                 let (result, ()) =
-                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client)
+                        .await;
                 result.unwrap();
             }
         }));
@@ -23107,9 +23105,7 @@ mod tests {
                 source.save().await.unwrap();
                 let request = match navigation {
                     "startup" => None,
-                    "fork" => {
-                        Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id}))
-                    }
+                    "fork" => Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id})),
                     _ => Some(json!({
                         "id":"navigate", "type":"switch_session", "sessionPath":source.path,
                     })),
@@ -23159,7 +23155,8 @@ mod tests {
                     drop(in_tx);
                 };
                 let (result, ()) =
-                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client)
+                        .await;
                 result.unwrap();
             }
         }));

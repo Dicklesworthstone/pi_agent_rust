@@ -26328,11 +26328,8 @@ impl AgentSession {
                 } else {
                     crate::plan::startup_plan_mode(&candidate)?
                 };
-                let prompt = crate::plan::replacement_system_prompt(
-                    &self.agent,
-                    &self.session,
-                    live,
-                )?;
+                let prompt =
+                    crate::plan::replacement_system_prompt(&self.agent, &self.session, live)?;
                 Some((prompt, mode))
             } else {
                 None

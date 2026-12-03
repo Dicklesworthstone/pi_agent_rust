@@ -1039,7 +1039,9 @@ mod tests {
         );
         let cx = crate::agent_cx::AgentCx::for_request();
         let tools = owner.shared_tools().snapshot();
-        runtime().block_on(owner.handle.enter_plan_mode(&cx)).unwrap();
+        runtime()
+            .block_on(owner.handle.enter_plan_mode(&cx))
+            .unwrap();
         drop(owner);
         let output = runtime()
             .block_on(tools.get("submit_plan").unwrap().execute(
@@ -1538,7 +1540,10 @@ mod tests {
                 ))
                 .unwrap();
             assert!(!output.is_error);
-            assert_eq!(output.details.unwrap()["checkpointPersistence"], "memory_only");
+            assert_eq!(
+                output.details.unwrap()["checkpointPersistence"],
+                "memory_only"
+            );
             assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
             let review = agent.handle.pending_plan_review().unwrap().unwrap();
             assert!(!review.same_submission(&old_review));
