@@ -8350,7 +8350,7 @@ impl Drop for AtomicBoolGuard {
 /// Bind a generated context edit to its exact source and persistence target.
 /// Provider and extension callbacks may inspect or change the store while a
 /// summary runs. These bytes remain local and are checked under the store lock.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SessionEditSnapshot {
     path: Option<PathBuf>,
     session_dir: Option<PathBuf>,

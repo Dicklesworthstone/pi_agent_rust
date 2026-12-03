@@ -604,7 +604,7 @@ fn retained_host_preserves_extension_hooks_and_is_revoked_when_they_are_disabled
     let extension = root.path().join("background-policy.mjs");
     std::fs::write(
         &extension,
-        r#"export default function init(pi) {
+        r"export default function init(pi) {
   pi.on('tool_call', async (event) => {
     if (event.toolName === 'read' && event.input.path === 'blocked.txt') {
       return { block: true, reason: 'background hook veto' };
@@ -617,7 +617,7 @@ fn retained_host_preserves_extension_hooks_and_is_revoked_when_they_are_disabled
     }
   });
 }
-"#,
+",
     )?;
     let agent = Agent::new(
         Arc::new(NoopProvider),
