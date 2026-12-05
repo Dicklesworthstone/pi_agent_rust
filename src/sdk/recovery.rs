@@ -1064,6 +1064,7 @@ impl SessionTransport {
                     .await?;
                 Ok(SessionPromptResult::RpcEvents(events))
             }
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 
@@ -1100,6 +1101,7 @@ impl SessionTransport {
                     .await?;
                 Ok(SessionPromptResult::RpcEvents(events))
             }
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 }

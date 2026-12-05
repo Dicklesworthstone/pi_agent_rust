@@ -796,10 +796,25 @@ fn main() -> pi::sdk::Result<()> {
 
     let _result = block_on(transport.prompt("Status?", |_event| {}))?;
     let _state = block_on(transport.state())?;
-    transport.shutdown()?;
+    block_on(transport.shutdown())?;
     Ok(())
 }
 ```
+
+`SessionTransport::shutdown()` is asynchronous for both backends. Await it to
+flush pending in-process session writes and stop that session's background jobs,
+hub services, extensions, and MCP transports. Subprocess transports stop and reap
+their owned process and join its pipe workers. Cleanup continues across independent
+resource families after a persistence or resource error, and the final result
+reports those failures.
+
+Once shutdown starts, the adapter becomes `SessionTransport::Closed`; prompt,
+state, and model methods reject further use, and `as_in_process_mut()` /
+`as_rpc_mut()` return `None`. Calling shutdown again returns the retained result
+without repeating cleanup. Keep polling the first shutdown future: dropping it
+leaves the adapter closed and records that completion is unconfirmed, so a later
+shutdown cannot silently turn an interrupted cleanup into success. Direct
+`RpcTransportClient::shutdown()` remains synchronous.
 
 ## Native Project Memory Synchronization
 

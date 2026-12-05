@@ -1016,7 +1016,10 @@ printf '{"type":"agent_end","sessionId":"vision-rpc","messages":[]}\n'
     assert_eq!(frame["message"], "compare \"one\"\nwith two");
     assert_eq!(frame["images"], serde_json::to_value(images()).unwrap());
     assert_eq!(returned.last().unwrap()["type"], "agent_end");
-    transport.shutdown().expect("shutdown transport");
+    run_async(transport.shutdown()).expect("shutdown transport");
+    assert!(transport.as_rpc_mut().is_none());
+    assert!(run_async(transport.state()).is_err());
+    run_async(transport.shutdown()).expect("repeated subprocess shutdown");
 }
 
 #[cfg(unix)]
@@ -1088,7 +1091,7 @@ printf '{"type":"agent_end","sessionId":"native-rpc","messages":[],"control":%s}
             returned[2]["control"],
             json!({"type":"abort", "id":"rpc-2"})
         );
-        transport.shutdown().expect("shutdown transport");
+        run_async(transport.shutdown()).expect("shutdown transport");
     }
 
     #[test]
@@ -1366,7 +1369,7 @@ printf '{"type":"response","command":"prompt","id":"rpc-1","success":false,"erro
         ));
         assert!(result.is_err());
         assert!(!invoked.load(Ordering::SeqCst));
-        transport.shutdown().expect("shutdown fixture");
+        run_async(transport.shutdown()).expect("shutdown fixture");
     }
 }
 
@@ -1431,7 +1434,7 @@ printf '{"type":"response","command":"get_state","id":"%s","success":true,"data"
         let state = run_async(transport.as_rpc_mut().unwrap().get_state())
             .expect("control acknowledgements must not corrupt the next request");
         assert_eq!(state.session_id, "host-ui-after-prompt");
-        transport.shutdown().expect("shutdown protocol fixture");
+        run_async(transport.shutdown()).expect("shutdown protocol fixture");
     }
 
     #[test]
@@ -1691,7 +1694,7 @@ printf '{"type":"response","command":"prompt","id":"rpc-1","success":false,"erro
         );
         assert!(result.is_err());
         assert!(!invoked.load(Ordering::SeqCst));
-        transport.shutdown().expect("shutdown fixture");
+        run_async(transport.shutdown()).expect("shutdown fixture");
     }
 
     #[test]

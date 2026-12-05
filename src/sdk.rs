@@ -1622,6 +1622,9 @@ fn rpc_native_content_payload(content: Vec<ContentBlock>) -> Result<Map<String, 
 pub enum SessionTransport {
     InProcess(Box<AgentSessionHandle>),
     RpcSubprocess(RpcTransportClient),
+    /// Shutdown has started and the live handle is no longer accessible.
+    /// A failure is retained when cleanup failed or its future was abandoned.
+    Closed { failure: Option<String> },
 }
 
 impl SessionTransport {
@@ -1640,14 +1643,14 @@ impl SessionTransport {
     pub fn as_in_process_mut(&mut self) -> Option<&mut AgentSessionHandle> {
         match self {
             Self::InProcess(handle) => Some(handle.as_mut()),
-            Self::RpcSubprocess(_) => None,
+            Self::RpcSubprocess(_) | Self::Closed { .. } => None,
         }
     }
 
     #[allow(clippy::missing_const_for_fn)]
     pub fn as_rpc_mut(&mut self) -> Option<&mut RpcTransportClient> {
         match self {
-            Self::InProcess(_) => None,
+            Self::InProcess(_) | Self::Closed { .. } => None,
             Self::RpcSubprocess(client) => Some(client),
         }
     }
@@ -1682,6 +1685,7 @@ impl SessionTransport {
                     .await?;
                 Ok(SessionPromptResult::RpcEvents(events))
             }
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 
@@ -1694,6 +1698,7 @@ impl SessionTransport {
                 .await
                 .map(Box::new)
                 .map(SessionTransportState::Rpc),
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 
@@ -1705,15 +1710,52 @@ impl SessionTransport {
                 let _ = client.set_model(provider, model_id).await?;
                 Ok(())
             }
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 
-    /// Shut down transport resources (best effort for in-process, explicit for RPC).
-    pub fn shutdown(&mut self) -> Result<()> {
-        match self {
-            Self::InProcess(_) => Ok(()),
-            Self::RpcSubprocess(client) => client.shutdown(),
-        }
+    /// Flush pending session state and stop the active transport's resources.
+    ///
+    /// In-process sessions await [`AgentSessionHandle::shutdown_owned_resources`],
+    /// including owned jobs, hub services, extensions, and MCP transports. RPC
+    /// sessions stop their owned subprocess and pipe workers. Cleanup errors
+    /// are returned after the independent resource families have been attempted.
+    ///
+    /// The transport becomes closed before the first cleanup await, even if
+    /// cleanup fails or the future is dropped. It cannot accept more prompts or
+    /// expose its former handle. Keep polling this future to confirm completion.
+    /// Repeated shutdown does not repeat side effects: it returns the retained
+    /// success or failure, including an unconfirmed result after interruption.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        let active = std::mem::replace(
+            self,
+            Self::Closed {
+                failure: Some(
+                    "Session transport shutdown was interrupted; cleanup completion is unconfirmed"
+                        .to_string(),
+                ),
+            },
+        );
+        let failure = match active {
+            Self::InProcess(handle) => {
+                let report = handle.shutdown_owned_resources().await;
+                (!report.completed_cleanly()).then(|| {
+                    format!(
+                        "Session transport shutdown failed: {}",
+                        report.failures().collect::<Vec<_>>().join("; ")
+                    )
+                })
+            }
+            Self::RpcSubprocess(mut client) => client
+                .shutdown()
+                .err()
+                .map(|error| format!("RPC subprocess shutdown failed: {error}")),
+            Self::Closed { failure } => failure,
+        };
+        *self = Self::Closed {
+            failure: failure.clone(),
+        };
+        failure.map_or(Ok(()), |message| Err(Error::session(message)))
     }
 }
 
@@ -13226,6 +13268,71 @@ printf sdk-owned-command-key
     }
 
     #[test]
+    fn unified_transport_shutdown_flushes_pending_session_state_and_retires_access() {
+        for store_kind in [
+            crate::session::SessionStoreKind::Jsonl,
+            #[cfg(feature = "sqlite-sessions")]
+            crate::session::SessionStoreKind::Sqlite,
+        ] {
+            let directory = tempdir().expect("tempdir");
+            let handle = saving_handle_with_store(directory.path(), store_kind);
+            let store = handle.session_store();
+            let mut transport = SessionTransport::InProcess(Box::new(handle));
+            run_async(async {
+                let path = {
+                    let mut session = store.try_lock().unwrap();
+                    session.save().await.expect("initial session save");
+                    session.set_autosave_durability_mode(
+                        crate::session::AutosaveDurabilityMode::Balanced,
+                    );
+                    session.append_session_info(Some("pending at driver exit".to_string()));
+                    assert!(session.autosave_metrics().pending_mutations > 0);
+                    session.path.clone().expect("saved path")
+                };
+                let before = Session::open(path.to_str().unwrap()).await.unwrap();
+                assert_ne!(before.get_name().as_deref(), Some("pending at driver exit"));
+
+                transport.shutdown().await.expect("complete native cleanup");
+
+                let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+                assert_eq!(reopened.get_name().as_deref(), Some("pending at driver exit"));
+                assert_eq!(
+                    store.try_lock().unwrap().autosave_metrics().pending_mutations,
+                    0
+                );
+                assert!(transport.as_in_process_mut().is_none());
+                assert!(transport.as_rpc_mut().is_none());
+                for error in [
+                    transport.state().await.err(),
+                    transport.set_model("test-provider", "test-model").await.err(),
+                    transport.prompt("must not restart", |_| {}).await.err(),
+                    transport
+                        .prompt_with_images("must not restart", Vec::new(), |_| {})
+                        .await
+                        .err(),
+                    transport
+                        .prompt_with_content(
+                            vec![ContentBlock::Text(TextContent::new("must not restart"))],
+                            |_| {},
+                        )
+                        .await
+                        .err(),
+                ] {
+                    assert!(
+                        error
+                            .expect("closed transport must reject access")
+                            .to_string()
+                            .contains("closed")
+                    );
+                }
+                let completed = std::fs::read(&path).unwrap();
+                transport.shutdown().await.expect("shutdown is idempotent");
+                assert_eq!(std::fs::read(&path).unwrap(), completed);
+            });
+        }
+    }
+
+    #[test]
     fn shutdown_skips_autosave_for_ephemeral_session() {
         let tmp = tempdir().expect("tempdir");
         let warnings = run_async(async {
@@ -13636,6 +13743,68 @@ printf sdk-owned-command-key
 
     #[cfg(unix)]
     #[test]
+    fn unified_transport_failed_save_still_stops_owned_jobs_and_retains_failure() {
+        let _jobs = crate::jobs::process_test_guard();
+        let directory = tempdir().expect("tempdir");
+        let handle = saving_handle(directory.path());
+        let peer = saving_handle(directory.path());
+        let store = handle.session_store();
+        let owner = store.try_lock().unwrap().header.id.clone();
+        let peer_owner = peer.session_store().try_lock().unwrap().header.id.clone();
+        let _cleanup = SdkJobCleanup(owner.clone());
+        let _peer_cleanup = SdkJobCleanup(peer_owner.clone());
+        let scope = handle.session.agent.job_session_scope();
+        let peer_scope = peer.session.agent.job_session_scope();
+        let hub = scope.agent_hub_for_session(&owner).unwrap();
+        let owned_jobs = sdk_owned_test_jobs(&scope, &owner, directory.path());
+        let peer_jobs = sdk_owned_test_jobs(&peer_scope, &peer_owner, directory.path());
+        let mut transport = SessionTransport::InProcess(Box::new(handle));
+
+        run_async(async {
+            let path = {
+                let mut session = store.try_lock().unwrap();
+                session.save().await.expect("initial session save");
+                let path = session.path.clone().unwrap();
+                let blocked = directory.path().join("unwritable-session.jsonl");
+                std::fs::create_dir(&blocked).expect("block later save");
+                session.path = Some(blocked);
+                session.set_autosave_durability_mode(
+                    crate::session::AutosaveDurabilityMode::Strict,
+                );
+                session.append_session_info(Some("unsaved final mutation".to_string()));
+                path
+            };
+            let before = std::fs::read(&path).unwrap();
+            let failure = transport.shutdown().await.expect_err("save must fail");
+            assert!(failure.to_string().contains("failed to flush session autosave"));
+            assert!(transport.as_in_process_mut().is_none());
+            assert!(transport.state().await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            for job in owned_jobs {
+                let stopped = crate::jobs::wait(&owner, &job.id, Duration::ZERO).unwrap();
+                assert_eq!(stopped.status, crate::jobs::JobStatus::Killed.as_str());
+            }
+            for job in &peer_jobs {
+                let running = crate::jobs::wait(&peer_owner, &job.id, Duration::ZERO).unwrap();
+                assert_eq!(running.status, crate::jobs::JobStatus::Running.as_str());
+            }
+            {
+                let _scope = crate::agent_hub::enter_registry(hub);
+                assert!(crate::jobs::admit_owned_task(&owner).is_err());
+            }
+            let repeated = transport.shutdown().await.expect_err("failure is retained");
+            assert_eq!(repeated.to_string(), failure.to_string());
+
+            assert!(peer.shutdown_owned_resources().await.completed_cleanly());
+            for job in peer_jobs {
+                let stopped = crate::jobs::wait(&peer_owner, &job.id, Duration::ZERO).unwrap();
+                assert_eq!(stopped.status, crate::jobs::JobStatus::Killed.as_str());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn dropped_sdk_shutdown_retires_jobs_before_waiting_for_the_store() {
         let _jobs = crate::jobs::process_test_guard();
         let directory = tempdir().expect("tempdir");
@@ -13646,13 +13815,21 @@ printf sdk-owned-command-key
         let scope = handle.session.agent.job_session_scope();
         let hub = scope.agent_hub_for_session(&session_id).unwrap();
         let jobs = sdk_owned_test_jobs(&scope, &session_id, directory.path());
+        let mut transport = SessionTransport::InProcess(Box::new(handle));
 
         run_async(async {
             let held_store = store.try_lock().unwrap();
-            let mut shutdown = Box::pin(handle.shutdown_owned_resources());
+            let mut shutdown = Box::pin(transport.shutdown());
             assert!(futures::poll!(shutdown.as_mut()).is_pending());
             drop(shutdown);
             drop(held_store);
+            assert!(transport.as_in_process_mut().is_none());
+            assert!(transport.state().await.is_err());
+            let failure = transport
+                .shutdown()
+                .await
+                .expect_err("abandoned shutdown cannot claim completion");
+            assert!(failure.to_string().contains("completion is unconfirmed"));
             for job in jobs {
                 let stopped =
                     crate::jobs::wait_async(&session_id, &job.id, Duration::from_secs(10))
