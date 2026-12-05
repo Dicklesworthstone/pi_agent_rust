@@ -19437,7 +19437,7 @@ function pipeline(...args) {
   return __streamPipeline(args, callback);
 }
 
-function __streamPipeline(args, callback, signal) {
+function __streamPipeline(args, callback, signal, consumeFunctionOutput = false) {
   __streamValidateSignal(signal);
   const streams = args.length === 1 && Array.isArray(args[0]) ? args[0].slice() : args;
   if (streams.length < 2) throw new Error("pipeline requires at least two streams");
@@ -19456,6 +19456,10 @@ function __streamPipeline(args, callback, signal) {
     const stream = streams[index];
     const readable = index < streams.length - 1;
     const writable = index > 0;
+    if (typeof stream === "function") {
+      stages.push({ fn: stream, readable, writable });
+      continue;
+    }
     if (stream && typeof stream.on === "function" && typeof stream.removeListener === "function") {
       if (readable && typeof stream.pipe !== "function") {
         throw new TypeError(`pipeline source at index ${index} is not readable`);
@@ -19487,7 +19491,11 @@ function __streamPipeline(args, callback, signal) {
     }
     throw new TypeError(`pipeline stage at index ${index} is not a stream`);
   }
-  const last = streams[streams.length - 1];
+  const functionDestination = typeof streams[streams.length - 1] === "function";
+  const last = functionDestination ? new PassThrough({ objectMode: true }) : streams[streams.length - 1];
+  const functionController = stages.some(stage => stage.fn) ? new AbortController() : null;
+  let completionValue = functionDestination ? undefined : last;
+  let pendingFunctions = 0;
   const records = [];
   const recordFor = (stream, readable, writable) => {
     const record = {
@@ -19501,6 +19509,7 @@ function __streamPipeline(args, callback, signal) {
   for (const stage of stages) {
     if (stage.node) recordFor(stage.node, stage.readable, stage.writable);
   }
+  if (functionDestination) recordFor(last, false, true);
   const connections = [];
   let failure = null;
   let settingUp = true;
@@ -19524,7 +19533,7 @@ function __streamPipeline(args, callback, signal) {
     }
   };
   const maybeComplete = () => {
-    if (settled || settingUp || destroying) return;
+    if (settled || settingUp || destroying || pendingFunctions > 0) return;
     if (failure) {
       if (records.some(record => record.waitClose && !record.closed && record.stream.closed !== true)) return;
     } else {
@@ -19533,14 +19542,21 @@ function __streamPipeline(args, callback, signal) {
       if (error) { fail(error); return; }
     }
     settled = true;
+    // Function stages share one lifetime, including pipelines with no caller
+    // signal. Retire that lifetime after all admitted work has settled.
+    functionController?.abort();
     cleanup();
-    if (callback) __streamQueueMicrotask(() => callback(failure, last));
+    if (callback) __streamQueueMicrotask(() => callback(failure, completionValue));
   };
   const fail = (error) => {
     if (settled || failure) return;
     failure = __streamToError(error);
     destroying = true;
     unpipe();
+    // Wake cooperative generators before waiting for their return() or an
+    // asynchronous sink. Destroying only the stream wrappers cannot release
+    // a generator blocked in its own signal-aware operation.
+    functionController?.abort(failure);
     for (const record of records) {
       const stream = record.stream;
       record.waitClose = typeof stream.destroy === "function" && __streamEmitsClose(stream);
@@ -19561,44 +19577,202 @@ function __streamPipeline(args, callback, signal) {
     maybeComplete();
   };
   const onAbort = () => { if (signal.aborted) fail(__streamAbortError(signal)); };
+  const deferFunctionReturn = (record, error) => {
+    if (!record.consumerFunction?.returning) return false;
+    // A function's intentional iterator return owns this close, including
+    // secondary destroy errors. Observe cleanup before retiring the input,
+    // but let the function's own result decide whether the pipeline failed.
+    record.deferredError = record.deferredError || error;
+    if (record.consumerFunction.complete) finishFunction(record.consumerFunction);
+    return true;
+  };
   const guard = (record) => {
-    record.onError = (error) => fail(error);
-    record.onClose = () => { record.closed = true; maybeComplete(); };
+    record.onError = (error) => { if (!deferFunctionReturn(record, error)) fail(error); };
+    record.onClose = () => {
+      record.closed = true;
+      if (record.deferredError && record.consumerFunction.complete) finishFunction(record.consumerFunction);
+      maybeComplete();
+    };
     record.stream.on("error", record.onError);
     record.stream.on("close", record.onClose);
   };
   const observe = (record) => {
     record.observer = __observeStreamCompletion(record.stream, record, (error) => {
-      if (error) { fail(error); return; }
+      if (error) {
+        if (!deferFunctionReturn(record, error)) fail(error);
+        return;
+      }
       record.complete = true;
+      if (record.producerFunction) completeFunction(record.producerFunction);
       maybeComplete();
     });
   };
-  const own = (stream, readable, writable) => {
+  const finishFunction = (stage) => {
+    stage.complete = true;
+    for (const record of records) {
+      if (record.consumerFunction === stage && record.deferredError) {
+        if (!record.closed && record.stream.closed !== true && __streamEmitsClose(record.stream)) continue;
+        // An intermediate Node pipe still owns this writable side. Early
+        // read cancellation must tear down that upstream writer, not leave
+        // it blocked forever behind a destination that can no longer drain.
+        if (record.writable && !__streamWriteComplete(record.stream)) {
+          fail(__streamAbortError(functionController.signal));
+          return;
+        }
+        record.complete = true;
+        // Returning a generator output also completes its owned upstream
+        // iteration. Retire function-only chains from downstream to source.
+        if (record.producerFunction) completeFunction(record.producerFunction);
+      }
+    }
+  };
+  const completeFunction = (stage) => {
+    if (stage.completing) return stage.completing;
+    // A function can finish without ever iterating its input. Returning an
+    // unstarted generator does not execute its body or finally, so explicitly
+    // close every admitted input instead of relying on generator cleanup.
+    pendingFunctions++;
+    stage.completing = Promise.resolve().then(() => stage.closeInput()).then(() => {
+      finishFunction(stage);
+    }, fail).finally(() => {
+      pendingFunctions--;
+      maybeComplete();
+    });
+    return stage.completing;
+  };
+  const own = (stream, readable, writable, producerFunction) => {
     // Record ownership before any listener operation can fail. Earlier
     // adapters remain guarded if a later getReader/getWriter throws.
     const record = recordFor(stream, readable, writable);
+    record.producerFunction = producerFunction;
     guard(record);
     observe(record);
+    if (failure) {
+      // A user function/getReader can synchronously abort and then return a
+      // newly acquired owner. The first failure did not yet know this owner;
+      // adopt its cleanup before considering the aborted setup complete.
+      record.waitClose = typeof stream.destroy === "function" && __streamEmitsClose(stream);
+      try { if (!stream.destroyed && !record.closed) stream.destroy(failure); }
+      catch (_) { record.waitClose = false; }
+    }
     return stream;
+  };
+  const iterableSource = (iterable, producerFunction) => {
+    // Raw pipeline iterables preserve iteration semantics; only the public
+    // Readable.from() treats strings and Buffers as one payload.
+    const source = typeof iterable === "string" || Buffer.isBuffer(iterable)
+      ? iterable[Symbol.iterator]() : iterable;
+    return own(Readable.from(source), true, false, producerFunction);
+  };
+  const invalidReturn = (index, expected) => __streamError("ERR_INVALID_RETURN_VALUE",
+    `pipeline function at index ${index} must return ${expected}`);
+  const sourceResult = (value, index) => {
+    if (value && typeof value.on === "function" && typeof value.removeListener === "function" &&
+        typeof value.pipe === "function") return own(value, true, false);
+    if (typeof value?.getReader === "function") {
+      webPort(value, webReaders, index);
+      return own(Readable.fromWeb(value, { objectMode: true }), true, false);
+    }
+    if (value != null && (typeof value[Symbol.asyncIterator] === "function" ||
+        typeof value[Symbol.iterator] === "function")) return iterableSource(value);
+    // A mistaken async source/transform can already own a rejecting promise.
+    // Observe it while rejecting its unsupported shape without consuming it.
+    if (typeof value?.then === "function") Promise.resolve(value).catch(() => {});
+    throw invalidReturn(index, "an iterable or readable stream");
+  };
+  const invokeFunction = (stage, index) => {
+    const options = { signal: functionController.signal };
+    const fn = stage.fn;
+    if (index === 0) {
+      stage.output = sourceResult(fn(options), index);
+      return;
+    }
+    const source = stages[index - 1].output;
+    for (const record of records) {
+      if (record.stream === source) record.consumerFunction = stage;
+    }
+    let iterator, returning, inputDone = false;
+    const inputIterator = () => iterator ??= source[Symbol.asyncIterator]();
+    const input = {
+      async next(value) {
+        const result = await inputIterator().next(value);
+        if (result.done) inputDone = true;
+        return result;
+      },
+      return(value) {
+        if (returning) return returning;
+        // Mark before calling return(): cleanup can synchronously emit
+        // close/error before the function's own rejection is visible.
+        stage.returning = true;
+        const owned = inputIterator();
+        returning = (async () => {
+          try { return await owned.return?.(value) ?? { value, done: true }; }
+          catch (_) {
+            // Pipeline function inputs follow Node's early-exit contract:
+            // an upstream destroy error must not mask a body exception or
+            // turn an intentional break into a failed pipeline.
+            return { value, done: true };
+          }
+        })();
+        return returning;
+      },
+      [Symbol.asyncIterator]() { return this; },
+    };
+    stage.closeInput = () => inputDone ? undefined : input.return();
+    const result = fn(input, options);
+    if (stage.readable) {
+      if (typeof result?.[Symbol.asyncIterator] !== "function") {
+        if (typeof result?.then === "function") Promise.resolve(result).catch(() => {});
+        throw invalidReturn(index, "an async iterable");
+      }
+      stage.output = iterableSource(result, stage);
+      return;
+    }
+    if (typeof result?.then === "function") {
+      // Keep an async consumer owned even after abort. Its rejection and
+      // finally blocks must settle before the pipeline reports completion.
+      pendingFunctions++;
+      Promise.resolve(result).then(async value => {
+        await completeFunction(stage);
+        if (!failure) {
+          completionValue = value;
+          last.end(value);
+        }
+      }, fail).catch(fail).finally(() => {
+        pendingFunctions--;
+        maybeComplete();
+      });
+    } else if (typeof result?.[Symbol.asyncIterator] === "function") {
+      const output = iterableSource(result, stage);
+      connections.push([output, last]);
+      output.pipe(last);
+    } else {
+      throw invalidReturn(index, "a promise or async iterable");
+    }
+    // The promise API has no returned stream on which to consume a generator
+    // destination. Drain that output with the same bounded pipe machinery.
+    if (consumeFunctionOutput) last.resume();
   };
   try {
     // Ownership guards outlive each completion observer. In particular, a
     // peer's asynchronous _destroy error must remain observed until close.
     for (const record of records) guard(record);
     for (const record of records) observe(record);
+    if (signal) {
+      signal.addEventListener("abort", onAbort);
+      if (signal.aborted) onAbort();
+    }
     // An already-aborted request owns supplied Node streams but must not
     // acquire Web locks or an iterable's resources merely to cancel them.
-    if (!signal?.aborted) for (const stage of stages) {
+    if (!signal?.aborted) for (let index = 0; index < stages.length; index++) {
+      const stage = stages[index];
       // Acquiring a user-supplied iterator or reader can synchronously abort.
       // Stop acquiring resources; the signal handler below owns teardown.
       if (failure || signal?.aborted) break;
-      if (stage.iterable) {
-        const first = stage.iterable;
-        // Raw pipeline iterables preserve iteration semantics; only the
-        // public Readable.from() treats strings and Buffers as one payload.
-        const source = typeof first === "string" || Buffer.isBuffer(first) ? first[Symbol.iterator]() : first;
-        stage.output = own(Readable.from(source), true, false);
+      if (stage.fn) {
+        invokeFunction(stage, index);
+      } else if (stage.iterable) {
+        stage.output = iterableSource(stage.iterable);
       } else if (!stage.node) {
         // Object mode preserves Web values and typed-array views. Each
         // adapter still bounds its queue and pulls only under downstream
@@ -19609,19 +19783,24 @@ function __streamPipeline(args, callback, signal) {
       }
     }
     for (const record of records) {
-      if (record.stream.errored) { fail(record.stream.errored); break; }
+      if (record.stream.errored) {
+        if (deferFunctionReturn(record, record.stream.errored)) continue;
+        fail(record.stream.errored);
+        break;
+      }
       if ((record.stream.destroyed || record.closed) &&
           ((record.readable && !__streamReadComplete(record.stream)) ||
            (record.writable && !__streamWriteComplete(record.stream)))) {
-        fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "premature stream close"));
+        const error = __streamError("ERR_STREAM_PREMATURE_CLOSE", "premature stream close");
+        if (deferFunctionReturn(record, error)) continue;
+        fail(error);
         break;
       }
     }
-    if (signal && !failure) {
-      signal.addEventListener("abort", onAbort);
-      if (signal.aborted) onAbort();
-    }
     for (let index = 0; !failure && index < stages.length - 1; index++) {
+      // Function stages pull their predecessor through async iteration.
+      // Piping into them as well would race a second consumer for its bytes.
+      if (stages[index + 1].fn) continue;
       const source = stages[index].output;
       const destination = stages[index + 1].input;
       connections.push([source, destination]);
@@ -19649,7 +19828,7 @@ const promises = {
     __streamPipeline(args, (error, stream) => {
       if (error) reject(error);
       else resolve(stream);
-    }, signal);
+    }, signal, true);
   }),
   finished: (stream, options) => new Promise((resolve, reject) => {
     __observeStreamCompletion(stream, options ?? {}, (error) => {
@@ -34386,10 +34565,12 @@ mod tests {
         // stateful consumer decoding; object-mode payloads retain identity.
         // Constructor signals fence work immediately, retain adapter cleanup,
         // and retire listeners only after all owned stream sides complete.
+        // Iterable factories, async-generator transforms and function sinks
+        // share cancellation, bound demand and await every admitted return.
         (
             "node:stream",
-            77_291,
-            "cf7c226fe388ee0739811616a0635df26dd30927bd8a1b628be86d42f7f110e8",
+            85_678,
+            "846275a3d45783c1570126c22a42c16ab51ea9da33b0b2ab56e2816f230b890b",
         ),
         // First receipt for node:zlib: its 3,065-byte whole-buffer subset
         // grows to 10,729 bytes with native incremental Transform factories,
@@ -55553,6 +55734,352 @@ const defer = () => { let resolve, reject; const promise = new Promise((a,b) => 
                 "{result}",
             );
         });
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_runs_function_stages_and_returns_sink_values() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, PassThrough, pipeline, promises } = await import('node:stream');
+const promised = await import('node:stream/promises');
+for (const api of ['callback', 'embedded', 'module']) {
+    let sourceCalls = 0, transformCalls = 0, sinkCalls = 0, endpoint;
+    let sourceSignal, transformSignal, sinkSignal;
+    const seen = [];
+    const source = ({ signal }) => { sourceCalls++; sourceSignal = signal; return [1, 2, 3, 4]; };
+    const transform = async function* (values, { signal }) {
+        transformCalls++; transformSignal = signal;
+        for await (const value of values) yield value * 2;
+    };
+    const sink = async (values, { signal }) => {
+        sinkCalls++; sinkSignal = signal;
+        let total = 0; for await (const value of values) { seen.push(value); total += value; }
+        return total;
+    };
+    const stages = [source, transform, new PassThrough({ objectMode: true, highWaterMark: 1 }), sink];
+    const work = api === 'callback' ? new Promise((resolve, reject) => {
+        endpoint = pipeline(...stages, (error, value) => error ? reject(error) : resolve(value));
+    }) : api === 'embedded' ? promises.pipeline(...stages) : promised.pipeline(...stages);
+    check(await success(work, api + ' function pipeline') === 20, api + ' forwards the sink return value');
+    check(seen.join(',') === '2,4,6,8', api + ' preserves ordering across function and Node stages');
+    check(sourceCalls === 1 && transformCalls === 1 && sinkCalls === 1, api + ' invokes each function once');
+    check(sourceSignal === transformSignal && sourceSignal === sinkSignal && sourceSignal.aborted,
+        api + ' shares and retires one function lifetime');
+    if (api === 'callback') check(endpoint instanceof Readable, 'callback pipeline returns a readable sink-result endpoint');
+}
+
+const mixedValues = [], webTransform = new TransformStream({ transform(value, controller) { controller.enqueue(value + 1); } });
+const mixedSink = new Writable({ objectMode: true, write(value, _encoding, done) { mixedValues.push(value); done(); } });
+const mixed = await success(promises.pipeline(() => Readable.from([2, 4]), async function* (values) {
+    for await (const value of values) yield value * 3;
+}, webTransform, mixedSink), 'mixed function and Web pipeline');
+check(mixed === mixedSink, 'ordinary writable destinations preserve the existing endpoint result');
+check(mixedValues.join(',') === '7,13', 'factory, generator, Web transform and Node sink compose');
+check(!webTransform.readable.locked && !webTransform.writable.locked && mixedSink.closed, 'mixed completion releases Web locks and Node owners');
+
+const object = { identity: 'factory Web value' };
+const webSource = new ReadableStream({ start(controller) { controller.enqueue(object); controller.close(); } });
+const result = await success(promises.pipeline(() => webSource, async values => {
+    let received; for await (const value of values) received = value; return received;
+}), 'Web source factory');
+check(result === object && !webSource.locked, 'factory Web readables preserve object identity and release their reader');
+
+let generated = 0;
+const generatorValue = await success(promised.pipeline([1], async function* (values) {
+    for await (const value of values) for (let index = 0; index < 40; index++) { generated++; yield value + index; }
+}), 'async iterable destination beyond high water mark');
+check(generatorValue === undefined && generated === 40, 'promise pipelines drain async iterable destinations beyond their high water mark');
+for (const value of [undefined, null, false, 0, '']) {
+    const output = await success(promises.pipeline([1], async values => {
+        for await (const chunk of values) void chunk; return value;
+    }), 'falsy sink result');
+    check(output === value, 'sink values retain their identity instead of becoming the endpoint');
+}
+return checks;
+",
+            23,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_function_stages_bound_demand_and_own_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, promises } = await import('node:stream');
+const control = new AbortController(), reason = new Error('stop slow function pipeline');
+const started = defer(), cleanup = defer();
+let produced = 0, transformed = 0, written = 0, returned = 0, finalizing = 0;
+let sourceSignal, transformSignal, releaseWrite, outcome;
+const source = ({ signal }) => {
+    sourceSignal = signal;
+    return (async function* () {
+        try { for (let index = 0; index < 256; index++) { produced++; yield index; } }
+        finally { returned++; }
+    })();
+};
+const transform = async function* (values, { signal }) {
+    transformSignal = signal;
+    try { for await (const value of values) { transformed++; yield value * 2; } }
+    finally { finalizing++; await cleanup.promise; }
+};
+const sink = new Writable({ objectMode: true, highWaterMark: 1,
+    write(value, encoding, done) { written++; releaseWrite = done; started.resolve(); } });
+const work = promises.pipeline(source, transform, sink, { signal: control.signal })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await success(started.promise, 'first function-pipeline write');
+await tick(256);
+const held = produced;
+await tick(256);
+check(produced === held && produced <= 4 && transformed <= 2 && written === 1,
+    'a stalled sink bounds both iterable and generator demand');
+control.abort(reason);
+releaseWrite();
+await tick(128);
+check(sourceSignal === transformSignal && sourceSignal.aborted && sourceSignal.reason.cause === reason,
+    'abort reaches every admitted function through the shared lifetime');
+check(outcome === undefined && finalizing === 1, 'pipeline cannot acknowledge abort before generator finally completes');
+cleanup.resolve();
+await success(work, 'function iterator cleanup');
+check(outcome?.ok === false && outcome.error.name === 'AbortError' && outcome.error.cause === reason,
+    'generator cleanup preserves the originating abort');
+check(returned === 1 && finalizing === 1 && written === 1 && sink.closed,
+    'cancellation retires iterators exactly once and prevents late writes');
+
+const sinkStarted = defer(), sinkCleanup = defer(), sinkControl = new AbortController();
+const sinkReason = new Error('stop asynchronous sink');
+let sinkSignal, sinkFinalizers = 0, sinkOutcome;
+const sinkWork = promises.pipeline([5, 7], async (values, { signal }) => {
+    sinkSignal = signal;
+    try {
+        let total = 0; for await (const value of values) total += value;
+        sinkStarted.resolve(); await sinkCleanup.promise; return total;
+    } finally { sinkFinalizers++; }
+}, { signal: sinkControl.signal }).then(value => { sinkOutcome = { ok: true, value }; },
+    error => { sinkOutcome = { ok: false, error }; });
+await success(sinkStarted.promise, 'asynchronous sink finalization');
+sinkControl.abort(sinkReason);
+await tick(96);
+check(sinkSignal.aborted && sinkOutcome === undefined && sinkFinalizers === 0,
+    'an admitted sink promise stays owned after abort');
+sinkCleanup.resolve();
+await success(sinkWork, 'owned asynchronous sink');
+check(sinkOutcome?.ok === false && sinkOutcome.error.cause === sinkReason && sinkFinalizers === 1,
+    'a late successful sink value cannot overwrite cancellation');
+
+for (const generator of [false, true]) for (const cleanupFails of [false, true]) {
+    const failure = new Error(generator ? 'transform failed' : 'sink failed');
+    const cleanupFailure = new Error('secondary input cleanup failure');
+    let finalized = 0, functionSignal;
+    const input = Readable.from((async function* () {
+        try { yield 1; yield 2; }
+        finally { finalized++; await Promise.resolve(); if (cleanupFails) throw cleanupFailure; }
+    })());
+    const stages = generator ? [input, async function* (values, { signal }) {
+        functionSignal = signal;
+        for await (const value of values) { void value; throw failure; }
+    }, new Writable({ objectMode: true })] : [input, async (values, { signal }) => {
+        functionSignal = signal;
+        for await (const value of values) { void value; throw failure; }
+    }];
+    await rejectsWith(promises.pipeline(...stages), failure, 'function error survives input iterator return and cleanup failure');
+    check(finalized === 1 && input.closed && functionSignal.aborted && functionSignal.reason === failure,
+        'function failure cancels and reaps its upstream owner');
+}
+return checks;
+",
+            15,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_function_setup_validates_before_consumption() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, promises } = await import('node:stream');
+let factoryCalls = 0, sinkCalls = 0;
+const factory = () => { factoryCalls++; return [1]; };
+const invalid = await settle(promises.pipeline(factory, {}, new Writable({ objectMode: true })), 'invalid downstream role');
+check(!invalid.ok && invalid.error instanceof TypeError && factoryCalls === 0, 'static stage validation precedes source-factory invocation');
+
+const locked = new WritableStream(), writer = locked.getWriter();
+const lockedResult = await settle(promises.pipeline(factory, locked), 'locked destination');
+check(!lockedResult.ok && factoryCalls === 0 && locked.locked, 'locked downstream validation neither invokes a factory nor releases another owner');
+writer.releaseLock();
+
+const control = new AbortController(), reason = new Error('already cancelled');
+control.abort(reason);
+const supplied = Readable.from([1]);
+const cancelled = await settle(promises.pipeline(supplied, async values => {
+    sinkCalls++; for await (const value of values) void value;
+}, { signal: control.signal }), 'pre-aborted supplied stream');
+check(!cancelled.ok && cancelled.error.cause === reason && supplied.closed && sinkCalls === 0,
+    'pre-aborted pipelines close supplied Node owners without invoking functions');
+const cancelledFactory = await settle(promises.pipeline(factory, async () => 1, { signal: control.signal }), 'pre-aborted source factory');
+check(!cancelledFactory.ok && cancelledFactory.error.cause === reason && factoryCalls === 0,
+    'pre-aborted pipelines acquire no source factory resources');
+
+for (const source of [() => 7, () => Promise.reject(new Error('invalid promised source'))]) {
+    const result = await settle(promises.pipeline(source, new Writable({ objectMode: true })), 'invalid source return');
+    check(!result.ok && result.error.code === 'ERR_INVALID_RETURN_VALUE', 'source functions require an iterable or readable return value');
+}
+for (const generator of [false, true]) {
+    let pulls = 0, returns = 0;
+    const input = { [Symbol.asyncIterator]() { return this; },
+        next() { pulls++; return Promise.resolve({ value: 1, done: false }); },
+        return() { returns++; return Promise.resolve({ done: true }); } };
+    const stages = generator ? [input, () => [], new Writable({ objectMode: true })] : [input, () => 7];
+    const result = await settle(promises.pipeline(...stages), 'invalid function return shape');
+    check(!result.ok && result.error.code === 'ERR_INVALID_RETURN_VALUE', 'transform and sink functions enforce their different return shapes');
+    check(pulls === 0 && returns === 1, 'invalid function setup returns its admitted iterator without pulling');
+}
+
+const duringSetup = new AbortController(), setupReason = new Error('abort in source factory');
+const release = defer();
+let pulls = 0, returns = 0, lateSinkCalls = 0, outcome;
+const acquired = { [Symbol.asyncIterator]() { return this; }, next() { pulls++; return Promise.resolve({ value: 1, done: false }); },
+    async return() { returns++; await release.promise; return { done: true }; } };
+const work = promises.pipeline(() => { duringSetup.abort(setupReason); return acquired; }, async values => {
+    lateSinkCalls++; for await (const value of values) void value;
+}, { signal: duringSetup.signal }).then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await tick(128);
+check(outcome === undefined && pulls === 0 && returns === 1 && lateSinkCalls === 0,
+    'a factory result acquired after synchronous abort remains owned through asynchronous return');
+release.resolve();
+await success(work, 'source returned after setup abort');
+check(outcome?.ok === false && outcome.error.cause === setupReason && returns === 1,
+    'setup cancellation waits for the late owner and preserves its originating reason');
+return checks;
+",
+            12,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_function_early_returns_reap_all_admitted_inputs() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, PassThrough, promises } = await import('node:stream');
+for (const stop of ['return', 'break']) {
+    const value = await success(promises.pipeline([1, 2, 3], async values => {
+        for await (const first of values) { if (stop === 'return') return first; break; }
+        return 11;
+    }), 'early function sink ' + stop);
+    check(value === (stop === 'return' ? 1 : 11), 'intentional sink ' + stop + ' preserves its result');
+}
+for (const stop of ['return', 'break']) {
+    const received = [], sink = new Writable({ objectMode: true, write(value, _encoding, done) { received.push(value); done(); } });
+    await success(promises.pipeline([1, 2, 3], async function* (values) {
+        for await (const value of values) { yield value; if (stop === 'return') return; break; }
+    }, sink), 'early generator transform ' + stop);
+    check(received.join(',') === '1' && sink.closed, 'intentional generator ' + stop + ' completes downstream delivery');
+}
+check(await success(promises.pipeline([1, 2, 3], async function* (values) {
+    for await (const value of values) { yield value; return; }
+}), 'early generator destination') === undefined, 'early generator destinations drain and complete');
+
+const entered = defer(), release = defer();
+let finalized = 0, functionFinalizers = 0, earlyOutcome;
+const earlySource = Readable.from((async function* () {
+    try { yield 1; yield 2; }
+    finally { finalized++; entered.resolve(); await release.promise; }
+})());
+const identity = async function* (values) {
+    try { for await (const value of values) yield value; }
+    finally { functionFinalizers++; }
+};
+const earlyWork = promises.pipeline(earlySource, identity, identity, async values => {
+    for await (const value of values) return value;
+}).then(value => { earlyOutcome = { ok: true, value }; }, error => { earlyOutcome = { ok: false, error }; });
+await success(entered.promise, 'nested source return started');
+await tick(96);
+check(earlyOutcome === undefined && finalized === 1, 'early return retains delayed upstream cleanup ownership');
+release.resolve();
+await success(earlyWork, 'nested function return');
+check(earlyOutcome?.ok && earlyOutcome.value === 1 && finalized === 1 && functionFinalizers === 2 && earlySource.closed,
+    'early return cascades once through every generator owner');
+
+for (const generator of [false, true]) {
+    const cleanupFailure = new Error('secondary successful-return cleanup failure');
+    let returned = 0;
+    const input = Readable.from((async function* () {
+        try { yield 1; yield 2; }
+        finally { returned++; await Promise.resolve(); throw cleanupFailure; }
+    })());
+    const stage = generator ? async function* (values) {
+        for await (const value of values) { yield value; return; }
+    } : async values => { for await (const value of values) return value; };
+    const result = await success(promises.pipeline(input, stage), 'successful function return with secondary cleanup error');
+    check(result === (generator ? undefined : 1) && returned === 1 && input.closed,
+        'secondary iterator cleanup errors do not replace an intentional successful function result');
+}
+
+const failure = new Error('independent upstream error'), active = new Readable({ objectMode: true });
+let activeSignal;
+const failed = promises.pipeline(active, async (values, { signal }) => {
+    activeSignal = signal;
+    await new Promise(resolve => signal.addEventListener('abort', resolve));
+    for await (const value of values) void value;
+});
+active.destroy(failure);
+await rejectsWith(failed, failure, 'independent upstream errors still cancel an idle function');
+check(activeSignal.aborted && activeSignal.reason === failure && active.closed, 'unrelated failures retain their cause and retire owners');
+const closed = new Readable({ objectMode: true });
+const closedWork = promises.pipeline(closed, async values => { for await (const value of values) void value; });
+closed.destroy();
+const premature = await settle(closedWork, 'unexpected upstream close');
+check(!premature.ok && premature.error.code === 'ERR_STREAM_PREMATURE_CLOSE', 'unexpected upstream close is not mistaken for a function return');
+
+for (const position of ['direct', 'before', 'after']) {
+    let returned = 0;
+    const input = Readable.from((async function* () {
+        try { for (let value = 0; value < 256; value++) yield value; }
+        finally { returned++; }
+    })());
+    const pass = new PassThrough({ objectMode: true, highWaterMark: 1 });
+    const transform = async function* (values) { for await (const value of values) yield value; };
+    const stages = position === 'before' ? [input, transform, pass] : position === 'after' ? [input, pass, transform] : [input, pass];
+    const result = await settle(promises.pipeline(...stages, async values => {
+        for await (const value of values) return value;
+    }), 'early return across an unfinished Node writer');
+    check(!result.ok && result.error.code === 'ABORT_ERR' && input.closed && pass.closed && returned === 1,
+        'early return aborts an unfinished Node writer instead of stranding its upstream source');
+}
+
+for (const layers of [0, 2]) {
+    let pulls = 0, returns = 0, bodies = 0;
+    const input = { [Symbol.asyncIterator]() { return this; },
+        next() { pulls++; return Promise.resolve({ value: 1, done: false }); },
+        return() { returns++; return Promise.resolve({ done: true }); } };
+    const stages = [input];
+    for (let index = 0; index < layers; index++) stages.push(async function* (values) {
+        bodies++; for await (const value of values) yield value;
+    });
+    const value = await success(promises.pipeline(...stages, async () => 42), 'sink without input consumption');
+    check(value === 42 && pulls === 0 && returns === 1 && bodies === 0,
+        'unconsumed function chains return every admitted iterator without starting generator bodies');
+}
+for (const abort of [false, true]) {
+    const control = new AbortController(), reason = new Error('abort during unused-input return');
+    const entered = defer(), release = defer();
+    let pulls = 0, returns = 0, outcome;
+    const input = { [Symbol.asyncIterator]() { return this; },
+        next() { pulls++; return Promise.resolve({ value: 1, done: false }); },
+        async return() { returns++; entered.resolve(); await release.promise; return { done: true }; } };
+    const work = promises.pipeline(input, async () => 42, { signal: control.signal })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await success(entered.promise, 'unused-input return started');
+    if (abort) control.abort(reason);
+    await tick(96);
+    check(outcome === undefined && pulls === 0 && returns === 1, 'unused-input cleanup remains owned through delayed return');
+    release.resolve();
+    await success(work, 'unused-input return completed');
+    check(abort ? !outcome.ok && outcome.error.cause === reason : outcome.ok && outcome.value === 42,
+        'cleanup completion preserves either the sink value or an intervening abort');
+}
+return checks;
+",
+            21,
+        );
     }
 
     #[test]
