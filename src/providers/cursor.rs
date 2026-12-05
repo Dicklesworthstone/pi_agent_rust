@@ -61,6 +61,185 @@ const CURSOR_CLIENT_VERSION: &str = "cli-2026.01.09-231024f";
 const CURSOR_API_NAME: &str = "cursor-agent";
 /// Error bodies are diagnostic control data, not generated model output.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Admission limits apply before flattening a transcript, cloning schemas, or
+/// allocating nested protobuf messages. The wire limit also includes JSON
+/// escaping and every protobuf envelope, not just the original prompt text.
+/// The five-byte Connect frame prefix is additional to this protobuf limit.
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_ITEMS: usize = 16_384;
+const MAX_REQUEST_JSON_DEPTH: usize = 64;
+
+fn request_limit_error() -> Error {
+    Error::provider(
+        "cursor",
+        "PI_CURSOR_REQUEST_LIMIT: request exceeds Cursor's local byte, item, or nesting limit; compact the conversation or reduce tool schemas before retrying",
+    )
+}
+
+#[derive(Default)]
+struct RequestBudget {
+    bytes: usize,
+    items: usize,
+}
+
+impl RequestBudget {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(request_limit_error)?;
+        if self.bytes > MAX_REQUEST_BYTES {
+            return Err(request_limit_error());
+        }
+        Ok(())
+    }
+
+    fn item(&mut self) -> Result<()> {
+        self.items = self.items.checked_add(1).ok_or_else(request_limit_error)?;
+        if self.items > MAX_REQUEST_ITEMS {
+            return Err(request_limit_error());
+        }
+        Ok(())
+    }
+
+    fn json(&mut self, value: &serde_json::Value, depth: usize) -> Result<()> {
+        if depth > MAX_REQUEST_JSON_DEPTH {
+            return Err(request_limit_error());
+        }
+        self.item()?;
+        match value {
+            serde_json::Value::String(text) => self.charge(text.len()),
+            serde_json::Value::Array(values) => {
+                self.charge(values.len().saturating_add(2))?;
+                for value in values {
+                    self.json(value, depth + 1)?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Object(values) => {
+                self.charge(values.len().saturating_add(2))?;
+                for (key, value) in values {
+                    self.charge(key.len())?;
+                    self.json(value, depth + 1)?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Number(number) => self.charge(number.to_string().len()),
+            serde_json::Value::Bool(_) | serde_json::Value::Null => self.charge(5),
+        }
+    }
+
+    fn block(&mut self, block: &ContentBlock, user: bool) -> Result<()> {
+        self.item()?;
+        self.charge(1)?; // text block separators
+        match block {
+            ContentBlock::Text(text) => self.charge(text.text.len()),
+            ContentBlock::ToolCall(call) if !user => {
+                self.charge(call.id.len())?;
+                self.charge(call.name.len())?;
+                self.json(&call.arguments, 0)
+            }
+            ContentBlock::Media(media) if user => {
+                // The placeholder carries the MIME label and a sanitized
+                // name, never the potentially huge media payload itself.
+                self.charge(media.mime_type.len())?;
+                self.charge(media.name.as_ref().map_or(0, String::len))?;
+                self.charge(128)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn validate_request_context(context: &Context<'_>) -> Result<()> {
+    let mut budget = RequestBudget::default();
+    budget.charge(context.system_prompt.as_deref().map_or(0, str::len))?;
+    for message in context.messages.iter() {
+        budget.item()?;
+        match message {
+            Message::User(user) => match &user.content {
+                UserContent::Text(text) => budget.charge(text.len())?,
+                UserContent::Blocks(blocks) => {
+                    for block in blocks {
+                        budget.block(block, true)?;
+                    }
+                }
+            },
+            Message::Assistant(assistant) => {
+                for block in &assistant.content {
+                    budget.block(block, false)?;
+                }
+            }
+            Message::ToolResult(result) => {
+                budget.charge(result.tool_call_id.len())?;
+                budget.charge(result.tool_name.len())?;
+                for block in &result.content {
+                    budget.block(block, false)?;
+                }
+            }
+            Message::Custom(custom) => budget.charge(custom.content.len())?,
+        }
+    }
+    for tool in context.tools.iter() {
+        budget.item()?;
+        budget.charge(tool.name.len())?;
+        budget.charge(tool.description.len())?;
+        budget.json(&tool.parameters, 0)?;
+    }
+    // The common prompt-tool formatter serializes this same catalog. Admit
+    // its escaped size without allocating a second copy of every schema.
+    #[derive(serde::Serialize)]
+    struct RequestTool<'a> {
+        name: &'a str,
+        description: &'a str,
+        parameters: &'a serde_json::Value,
+    }
+    let catalog = context
+        .tools
+        .iter()
+        .map(|tool| RequestTool {
+            name: &tool.name,
+            description: &tool.description,
+            parameters: &tool.parameters,
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_writer(RequestJsonWriter::default(), &catalog).map_err(|_| request_limit_error())?;
+    Ok(())
+}
+
+/// Refuse JSON expansion before extending the output allocation. Counting raw
+/// text alone misses control characters which expand into six-byte escapes.
+#[derive(Default)]
+struct RequestJsonWriter {
+    output: Option<Vec<u8>>,
+    written: usize,
+}
+
+impl std::io::Write for RequestJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_REQUEST_BYTES.saturating_sub(self.written) {
+            return Err(std::io::Error::other("Cursor request JSON byte limit"));
+        }
+        self.written += bytes.len();
+        if let Some(output) = &mut self.output {
+            output.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn request_json(value: &impl serde::Serialize) -> Result<String> {
+    let mut writer = RequestJsonWriter {
+        output: Some(Vec::new()),
+        written: 0,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(|_| request_limit_error())?;
+    String::from_utf8(writer.output.ok_or_else(request_limit_error)?).map_err(|_| request_limit_error())
+}
 
 // ============================================================================
 // Minimal protobuf wire codec (proto3 subset)
@@ -101,9 +280,13 @@ mod pb {
     /// Write a length-delimited field (used for strings, bytes and nested
     /// messages).
     pub fn write_len_delim(out: &mut Vec<u8>, field: u32, data: &[u8]) {
-        write_tag(out, field, WIRE_LEN);
-        write_varint(out, data.len() as u64);
+        write_len_prefix(out, field, data.len());
         out.extend_from_slice(data);
+    }
+
+    pub fn write_len_prefix(out: &mut Vec<u8>, field: u32, len: usize) {
+        write_tag(out, field, WIRE_LEN);
+        write_varint(out, len as u64);
     }
 
     /// Write a UTF-8 string field.
@@ -316,47 +499,69 @@ impl FrameBuffer {
 //   UserMessage.message_id                      = 2
 //   ModelDetails.model_id                        = 1
 
+fn request_field_len(len: usize) -> Result<usize> {
+    let mut remaining = u64::try_from(len).map_err(|_| request_limit_error())?;
+    let mut overhead = 2usize; // one-byte tag and at least one length byte
+    while remaining >= 0x80 {
+        remaining >>= 7;
+        overhead += 1;
+    }
+    len.checked_add(overhead).ok_or_else(request_limit_error)
+}
+
+fn request_fields_len(lengths: &[usize]) -> Result<usize> {
+    lengths.iter().try_fold(0usize, |total, len| {
+        total
+            .checked_add(request_field_len(*len)?)
+            .ok_or_else(request_limit_error)
+    })
+}
+
 /// Serialize a single-turn `AgentClientMessage { run_request: AgentRunRequest }`.
+/// Compute the exact nested wire size first and write into one bounded buffer;
+/// constructing every intermediate protobuf message duplicated the transcript
+/// once for each wrapper before any admission check could run.
 fn build_run_request(
     model_id: &str,
     system_prompt: Option<&str>,
     user_text: &str,
     conversation_id: &str,
     message_id: &str,
-) -> Vec<u8> {
-    // UserMessage { text = 1, message_id = 2 }
-    let mut user_message = Vec::new();
-    pb::write_string(&mut user_message, 1, user_text);
-    pb::write_string(&mut user_message, 2, message_id);
-
-    // UserMessageAction { user_message = 1 }
-    let mut user_message_action = Vec::new();
-    pb::write_len_delim(&mut user_message_action, 1, &user_message);
-
-    // ConversationAction { user_message_action = 1 }
-    let mut action = Vec::new();
-    pb::write_len_delim(&mut action, 1, &user_message_action);
-
-    // ModelDetails { model_id = 1 }
-    let mut model_details = Vec::new();
-    pb::write_string(&mut model_details, 1, model_id);
-
-    // AgentRunRequest { action = 2, model_details = 3, conversation_id = 5,
-    //                   custom_system_prompt = 8 }
-    let mut run_request = Vec::new();
-    pb::write_len_delim(&mut run_request, 2, &action);
-    pb::write_len_delim(&mut run_request, 3, &model_details);
-    pb::write_string(&mut run_request, 5, conversation_id);
-    if let Some(system) = system_prompt
-        && !system.is_empty()
-    {
-        pb::write_string(&mut run_request, 8, system);
+) -> Result<Vec<u8>> {
+    let system_prompt = system_prompt.filter(|system| !system.is_empty());
+    let user_message_len = request_fields_len(&[user_text.len(), message_id.len()])?;
+    let user_action_len = request_field_len(user_message_len)?;
+    let action_len = request_field_len(user_action_len)?;
+    let model_len = request_field_len(model_id.len())?;
+    let mut run_len = request_fields_len(&[action_len, model_len, conversation_id.len()])?;
+    if let Some(system) = system_prompt {
+        run_len = run_len
+            .checked_add(request_field_len(system.len())?)
+            .ok_or_else(request_limit_error)?;
+    }
+    let message_len = request_field_len(run_len)?;
+    if message_len > MAX_REQUEST_BYTES || u32::try_from(message_len).is_err() {
+        return Err(request_limit_error());
     }
 
-    // AgentClientMessage { run_request = 1 }
     let mut message = Vec::new();
-    pb::write_len_delim(&mut message, 1, &run_request);
     message
+        .try_reserve_exact(message_len)
+        .map_err(|_| request_limit_error())?;
+    pb::write_len_prefix(&mut message, 1, run_len);
+    pb::write_len_prefix(&mut message, 2, action_len);
+    pb::write_len_prefix(&mut message, 1, user_action_len);
+    pb::write_len_prefix(&mut message, 1, user_message_len);
+    pb::write_string(&mut message, 1, user_text);
+    pb::write_string(&mut message, 2, message_id);
+    pb::write_len_prefix(&mut message, 3, model_len);
+    pb::write_string(&mut message, 1, model_id);
+    pb::write_string(&mut message, 5, conversation_id);
+    if let Some(system) = system_prompt {
+        pb::write_string(&mut message, 8, system);
+    }
+    debug_assert_eq!(message.len(), message_len);
+    Ok(message)
 }
 
 fn render_user_content(content: &UserContent) -> String {
@@ -383,7 +588,8 @@ fn render_user_content(content: &UserContent) -> String {
 /// Build the effective `(custom_system_prompt, user_text)` pair for Cursor's
 /// unary-request / streaming-response `AgentService/Run` endpoint, preserving
 /// multi-turn conversation history, tool schemas, and `ToolResult` continuations.
-fn build_cursor_turn_context(context: &Context<'_>) -> Option<(Option<String>, String)> {
+fn build_cursor_turn_context(context: &Context<'_>) -> Result<(Option<String>, String)> {
+    validate_request_context(context)?;
     let (last_user_idx, latest_user) =
         context
             .messages
@@ -396,7 +602,8 @@ fn build_cursor_turn_context(context: &Context<'_>) -> Option<(Option<String>, S
                     Some((idx, custom.content.clone()))
                 }
                 _ => None,
-            })?;
+            })
+            .ok_or_else(|| Error::provider("cursor", "No user message to send to Cursor"))?;
     let has_trailing_tool_turns = context.messages[last_user_idx + 1..]
         .iter()
         .any(|msg| matches!(msg, Message::Assistant(_) | Message::ToolResult(_)));
@@ -482,10 +689,10 @@ fn build_cursor_turn_context(context: &Context<'_>) -> Option<(Option<String>, S
     let user_text = if history.is_empty() {
         request
     } else {
-        serde_json::json!({"conversation_history": history, "request": request}).to_string()
+        request_json(&serde_json::json!({"conversation_history": history, "request": request}))?
     };
     let effective_system = (!system_sections.is_empty()).then(|| system_sections.join("\n\n"));
-    Some((effective_system, user_text))
+    Ok((effective_system, user_text))
 }
 
 // ============================================================================
@@ -700,7 +907,7 @@ struct StreamState {
     usage_observer: Option<crate::provider::UsageObserver>,
     /// Used only to redact this request's diagnostics; never serialized and
     /// released with the wire source at the terminal boundary.
-    diagnostic_token: Option<String>,
+    diagnostic_secrets: Vec<String>,
     error_message: Option<String>,
     allowed_tools: std::collections::HashSet<String>,
     tool_tag_parser: crate::provider::PromptToolCallParser,
@@ -727,7 +934,7 @@ impl StreamState {
             output_tokens: 0,
             used_tokens: None,
             usage_observer: None,
-            diagnostic_token: None,
+            diagnostic_secrets: Vec::new(),
             error_message: None,
             allowed_tools: std::collections::HashSet::new(),
             tool_tag_parser: crate::provider::PromptToolCallParser::default(),
@@ -749,8 +956,14 @@ impl StreamState {
         self
     }
 
+    #[cfg(test)]
     fn with_diagnostic_token(mut self, token: String) -> Self {
-        self.diagnostic_token = Some(token);
+        self.diagnostic_secrets.push(token);
+        self
+    }
+
+    fn with_diagnostic_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.diagnostic_secrets = secrets;
         self
     }
 
@@ -806,7 +1019,7 @@ impl StreamState {
         self.source = Box::pin(stream::empty());
         self.frames = FrameBuffer::default();
         self.tool_tag_parser = crate::provider::PromptToolCallParser::default();
-        self.diagnostic_token = None;
+        self.diagnostic_secrets.clear();
     }
 
     /// Close the currently-open content block, emitting its `*End` event.
@@ -1061,8 +1274,10 @@ impl StreamState {
         if frame.end_stream {
             // Invalid or absent terminal metadata must never promote partial
             // output to a successful assistant message.
-            self.error_message =
-                connect::terminal_error(&payload, self.diagnostic_token.as_deref())?;
+            self.error_message = connect::terminal_error(
+                &payload,
+                self.diagnostic_secrets.iter().map(String::as_str),
+            )?;
             self.finalize()?;
             // The end-of-stream frame is the protocol terminator: stop reading so
             // we neither process data frames that arrive after `Done` nor block on
@@ -1222,6 +1437,7 @@ pub struct CursorProvider {
     model: String,
     base_url: String,
     provider: String,
+    compat: Option<crate::models::CompatConfig>,
 }
 
 impl CursorProvider {
@@ -1232,6 +1448,7 @@ impl CursorProvider {
             model: model.into(),
             base_url: CURSOR_API_URL.to_string(),
             provider: "cursor".to_string(),
+            compat: None,
         }
     }
 
@@ -1249,12 +1466,93 @@ impl CursorProvider {
         self
     }
 
+    /// Apply catalog request headers. JSON request-field overrides do not
+    /// apply to Cursor's protobuf transport.
+    #[must_use]
+    pub fn with_compat(mut self, compat: Option<crate::models::CompatConfig>) -> Self {
+        self.compat = compat;
+        self
+    }
+
     /// Use a custom HTTP client (VCR / test harness).
     #[must_use]
     pub fn with_client(mut self, client: Client) -> Self {
         self.client = client;
         self
     }
+
+    fn request_headers(
+        &self,
+        options: &StreamOptions,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let compatibility = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.custom_headers.as_ref());
+        let mut bytes = 0usize;
+        for layer in compatibility
+            .into_iter()
+            .chain(std::iter::once(&options.headers))
+        {
+            if layer.len() > 100 {
+                return Err(Error::config(
+                    "Cursor custom headers exceed the header count limit",
+                ));
+            }
+            for (name, value) in layer {
+                bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+                if bytes > 64 * 1024 {
+                    return Err(Error::config(
+                        "Cursor custom headers exceed the 64 KiB byte limit",
+                    ));
+                }
+            }
+        }
+        let headers =
+            super::resolve_request_headers(compatibility, &options.headers, &["authorization"])?;
+        // These fields describe bytes the adapter owns. Letting a custom
+        // header claim another encoding/length corrupts an otherwise valid
+        // request; Host changes also separate credential authority from the
+        // configured endpoint. Matching declarations remain harmless.
+        for (name, value) in &headers {
+            let valid = match name.as_str() {
+                "content-type" => value.eq_ignore_ascii_case("application/connect+proto"),
+                "connect-protocol-version" => value == "1",
+                "connect-accept-encoding" => value.eq_ignore_ascii_case(connect::ACCEPT_ENCODING),
+                "content-length" | "transfer-encoding" | "host" | "connect-content-encoding" => false,
+                _ => true,
+            };
+            if !valid {
+                return Err(Error::config(format!(
+                    "Cursor request header {name:?} conflicts with the configured endpoint or Connect framing"
+                )));
+            }
+        }
+        Ok(headers)
+    }
+}
+
+fn request_diagnostic_secrets(
+    token: Option<&str>,
+    headers: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut secrets = token.into_iter().map(ToString::to_string).collect::<Vec<_>>();
+    for (name, value) in headers {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        secrets.push(value.to_string());
+        if matches!(name.as_str(), "authorization" | "proxy-authorization")
+            && let Some(separator) = value.find(char::is_whitespace)
+        {
+            let credential = value[separator..].trim();
+            if !credential.is_empty() {
+                secrets.push(credential.to_string());
+            }
+        }
+    }
+    secrets
 }
 
 /// Resolve the Cursor access token from the request options / environment.
@@ -1322,19 +1620,35 @@ impl Provider for CursorProvider {
             ));
         }
 
-        let env_token = std::env::var("CURSOR_API_KEY")
-            .ok()
-            .or_else(|| std::env::var("CURSOR_ACCESS_TOKEN").ok());
-        let token =
-            pick_token(options.api_key.as_deref(), env_token.as_deref()).ok_or_else(|| {
+        let mut headers = self.request_headers(options)?;
+        let token = if headers.contains_key("authorization") {
+            None
+        } else {
+            let env_token = std::env::var("CURSOR_API_KEY")
+                .ok()
+                .filter(|token| !token.trim().is_empty())
+                .or_else(|| std::env::var("CURSOR_ACCESS_TOKEN").ok());
+            pick_token(options.api_key.as_deref(), env_token.as_deref())
+        };
+        if token.as_ref().is_some_and(|value| value.len() > 64 * 1024) {
+            return Err(Error::config(
+                "Cursor credential exceeds the header byte limit",
+            ));
+        }
+        let authorization = headers
+            .get("authorization")
+            .cloned()
+            .or_else(|| token.as_ref().map(|token| format!("Bearer {token}")))
+            .ok_or_else(|| {
                 Error::provider(
                     &self.provider,
                     "Missing Cursor credentials. Run /login cursor or set CURSOR_API_KEY.",
                 )
             })?;
+        headers.insert("authorization".to_string(), authorization);
+        let diagnostic_secrets = request_diagnostic_secrets(token.as_deref(), &headers);
 
-        let (effective_system, user_text) = build_cursor_turn_context(context)
-            .ok_or_else(|| Error::provider(&self.provider, "No user message to send to Cursor"))?;
+        let (effective_system, user_text) = build_cursor_turn_context(context)?;
         let conversation_id = Uuid::new_v4().to_string();
         let message_id = Uuid::new_v4().to_string();
         let request_id = Uuid::new_v4().to_string();
@@ -1348,27 +1662,31 @@ impl Provider for CursorProvider {
             &user_text,
             &conversation_id,
             &message_id,
-        );
+        )?;
         let framed = encode_frame(0, &request_body);
 
-        let request = self
+        let mut request = self
             .client
             .post(&self.base_url)
             .header("content-type", "application/connect+proto")
             .header("connect-protocol-version", "1")
             .header("connect-accept-encoding", connect::ACCEPT_ENCODING)
-            .header("authorization", format!("Bearer {token}"))
             .header("x-ghost-mode", "true")
             .header("x-cursor-client-type", "cli")
             .header("x-cursor-client-version", CURSOR_CLIENT_VERSION)
             .header("x-request-id", request_id)
             .body(framed);
+        for (name, value) in &headers {
+            request = request.try_header(name, value)?;
+        }
 
         let response = Box::pin(request.send()).await?;
         let status = response.status();
         if !(200..300).contains(&status) {
             let body = match response.text_limited(MAX_ERROR_BODY_BYTES).await {
-                Ok(body) => connect::diagnostic_detail(&body, Some(&token)),
+                Ok(body) => {
+                    connect::diagnostic_detail(&body, diagnostic_secrets.iter().map(String::as_str))
+                }
                 Err(_) => format!(
                     "response body could not be read within the {MAX_ERROR_BODY_BYTES}-byte diagnostic limit"
                 ),
@@ -1394,7 +1712,7 @@ impl Provider for CursorProvider {
         let mut state = StreamState::new(response.bytes_stream(), partial)
             .with_allowed_tools(allowed_tools)
             .with_usage_observer(options.usage_observer.clone())
-            .with_diagnostic_token(token);
+            .with_diagnostic_secrets(diagnostic_secrets);
         state.encoding = encoding;
         Ok(state.into_stream())
     }
@@ -1547,7 +1865,8 @@ mod tests {
             "hello cursor",
             "conv-123",
             "msg-456",
-        );
+        )
+        .expect("bounded request");
         // AgentClientMessage.run_request (1) -> AgentRunRequest
         let run_request = descend(&bytes, 1).expect("run_request");
         // model_details (3) -> model_id (1)
@@ -1572,10 +1891,10 @@ mod tests {
 
     #[test]
     fn build_run_request_omits_empty_system_prompt() {
-        let bytes = build_run_request("m", Some(""), "hi", "c", "msg");
+        let bytes = build_run_request("m", Some(""), "hi", "c", "msg").unwrap();
         let run_request = descend(&bytes, 1).expect("run_request");
         assert!(read_string(run_request, 8).is_none());
-        let bytes_none = build_run_request("m", None, "hi", "c", "msg");
+        let bytes_none = build_run_request("m", None, "hi", "c", "msg").unwrap();
         let rr = descend(&bytes_none, 1).expect("run_request");
         assert!(read_string(rr, 8).is_none());
     }
@@ -1634,7 +1953,7 @@ mod tests {
         ];
         let ctx = Context::owned(Some("system".into()), messages, Vec::new());
         let (system, user) = build_cursor_turn_context(&ctx).expect("retry turn");
-        let bytes = build_run_request("model", system.as_deref(), &user, "c", "m");
+        let bytes = build_run_request("model", system.as_deref(), &user, "c", "m").unwrap();
         let run = descend(&bytes, 1).unwrap();
         assert_eq!(read_string(run, 8).as_deref(), Some("system"));
         let action = descend(run, 2).unwrap();
@@ -2018,7 +2337,8 @@ mod tests {
         );
         let (effective_sys, cont_prompt) =
             build_cursor_turn_context(&ctx2).expect("turn 2 context");
-        let bytes = build_run_request("model", effective_sys.as_deref(), &cont_prompt, "c2", "m2");
+        let bytes = build_run_request("model", effective_sys.as_deref(), &cont_prompt, "c2", "m2")
+            .unwrap();
         let run = descend(&bytes, 1).expect("run request");
         let system = read_string(run, 8).expect("system prompt");
         assert_eq!(

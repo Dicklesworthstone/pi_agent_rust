@@ -1453,6 +1453,7 @@ fn create_transport_provider(
             cursor::CursorProvider::new(entry.model.id.clone())
                 .with_provider_name(entry.model.provider.clone())
                 .with_base_url(normalize_cursor_base(&entry.model.base_url))
+                .with_compat(entry.compat.clone())
                 .with_client(client),
         )),
         ProviderRouteKind::NativeCohere | ProviderRouteKind::ApiCohereChat => Ok(Arc::new(

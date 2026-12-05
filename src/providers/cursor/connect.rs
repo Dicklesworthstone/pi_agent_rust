@@ -21,8 +21,11 @@ pub(super) const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 /// Server diagnostics can echo credentials even when the request failed.
 /// Redact before clipping so a credential that crosses the output boundary
 /// cannot leak a prefix. Keep the validated protocol code outside this text.
-pub(super) fn diagnostic_detail(message: &str, token: Option<&str>) -> String {
-    let secrets = token.into_iter().collect::<Vec<_>>();
+pub(super) fn diagnostic_detail<'a>(
+    message: &str,
+    secrets: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let secrets = secrets.into_iter().collect::<Vec<_>>();
     let redacted =
         crate::auth::redact_known_secrets_bounded(message, &secrets, MAX_DIAGNOSTIC_BYTES);
     let mut escaped = String::with_capacity(redacted.len());
@@ -142,7 +145,10 @@ fn single_header<'a>(headers: &'a [(String, String)], name: &str) -> Result<Opti
 
 /// Success omits `error` entirely. In particular, `error: null` is invalid,
 /// not a successful RPC. Unknown top-level fields remain forward-compatible.
-pub(super) fn terminal_error(payload: &[u8], token: Option<&str>) -> Result<Option<String>> {
+pub(super) fn terminal_error<'a>(
+    payload: &[u8],
+    secrets: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<String>> {
     let value: Value =
         serde_json::from_slice(payload).map_err(|_| protocol("malformed Connect terminal JSON"))?;
     let object = value
@@ -180,7 +186,7 @@ pub(super) fn terminal_error(payload: &[u8], token: Option<&str>) -> Result<Opti
     // The agent flattens stream errors into message text. Carry the validated
     // code across that boundary rather than asking recovery to infer it from
     // optional, untrusted prose. No synthetic HTTP status is introduced.
-    Ok(Some(code.diagnostic(&diagnostic_detail(message, token))))
+    Ok(Some(code.diagnostic(&diagnostic_detail(message, secrets))))
 }
 
 #[cfg(test)]

@@ -627,11 +627,16 @@ fn terminal_usage_replaces_estimate_before_buffered_terminal_is_consumed() {
     });
 }
 
+struct CursorHttpRequest {
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
 fn cursor_http_server(
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
-) -> (String, std::thread::JoinHandle<()>) {
+) -> (String, std::thread::JoinHandle<CursorHttpRequest>) {
     use std::io::{BufRead, Read, Write};
     use std::time::{Duration, Instant};
 
@@ -662,16 +667,18 @@ fn cursor_http_server(
         let mut request = std::io::BufReader::new(socket);
         let mut line = String::new();
         let mut content_length = None;
+        let mut headers = Vec::new();
         loop {
             line.clear();
             assert!(request.read_line(&mut line).unwrap() > 0);
             if line == "\r\n" {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                content_length = Some(value.trim().parse::<usize>().unwrap());
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = Some(value.trim().parse::<usize>().unwrap());
+                }
+                headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
             }
         }
         let mut request_body = vec![0; content_length.expect("framed Cursor request body")];
@@ -684,6 +691,10 @@ fn cursor_http_server(
         )
         .unwrap();
         socket.write_all(&body).unwrap();
+        CursorHttpRequest {
+            headers,
+            body: request_body,
+        }
     });
     (
         format!("http://{address}/agent.v1.AgentService/Run"),
@@ -940,4 +951,320 @@ fn cursor_response_stream_is_fused_after_success_and_protocol_failure() {
             }
         }
     });
+}
+
+#[test]
+fn cursor_request_limit_counts_every_protobuf_wrapper_at_the_exact_boundary() {
+    let sample = "x".repeat(super::MAX_REQUEST_BYTES - 256);
+    let encoded = super::build_run_request("m", Some("s"), &sample, "c", "id").unwrap();
+    let overhead = encoded.len() - sample.len();
+    drop(encoded);
+    drop(sample);
+    let mut exact = "x".repeat(super::MAX_REQUEST_BYTES - overhead);
+    let encoded = super::build_run_request("m", Some("s"), &exact, "c", "id").unwrap();
+    assert_eq!(encoded.len(), super::MAX_REQUEST_BYTES);
+    let framed = encode_frame(0, &encoded);
+    assert_eq!(
+        usize::try_from(u32::from_be_bytes(framed[1..5].try_into().unwrap())).unwrap(),
+        encoded.len(),
+    );
+    exact.push('x');
+    assert!(super::build_run_request("m", Some("s"), &exact, "c", "id").is_err());
+    assert!(super::request_field_len(usize::MAX).is_err());
+}
+
+#[test]
+fn cursor_context_limits_cover_history_json_expansion_schemas_and_dense_inputs() {
+    use crate::model::{Message, UserContent, UserMessage};
+    use crate::provider::ToolDef;
+
+    let user = |text: String| {
+        Message::User(UserMessage {
+            content: UserContent::Text(text),
+            timestamp: 0,
+        })
+    };
+    for case in ["prompt", "system", "history", "schema", "items", "depth"] {
+        let mut context = diagnostic_context();
+        match case {
+            "prompt" => {
+                context.messages = vec![user("x".repeat(super::MAX_REQUEST_BYTES + 1))].into();
+            }
+            "system" => {
+                context.system_prompt = Some("x".repeat(super::MAX_REQUEST_BYTES + 1).into());
+            }
+            "history" => {
+                // Raw text fits comfortably, but JSON expands each NUL to
+                // six bytes while replaying this earlier user turn.
+                context
+                    .messages
+                    .to_mut()
+                    .insert(0, user("\0".repeat(super::MAX_REQUEST_BYTES / 6 + 1)));
+            }
+            "schema" | "depth" => {
+                let mut parameters = if case == "schema" {
+                    serde_json::json!({
+                        "description": "\0".repeat(super::MAX_REQUEST_BYTES / 6 + 1)
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
+                if case == "depth" {
+                    for _ in 0..=super::MAX_REQUEST_JSON_DEPTH {
+                        parameters = serde_json::Value::Array(vec![parameters]);
+                    }
+                }
+                context.tools = vec![ToolDef {
+                    name: "read".into(),
+                    description: "Read a file".into(),
+                    parameters,
+                }]
+                .into();
+            }
+            "items" => {
+                context.messages = vec![user("x".into()); super::MAX_REQUEST_ITEMS + 1].into();
+            }
+            _ => unreachable!(),
+        }
+        let error = super::build_cursor_turn_context(&context).expect_err(case);
+        assert!(
+            error.to_string().contains("PI_CURSOR_REQUEST_LIMIT"),
+            "{case}"
+        );
+        assert!(!crate::failover::call_error_is_retryable(&error), "{case}");
+    }
+
+    let mut nested = serde_json::Value::Null;
+    for _ in 0..super::MAX_REQUEST_JSON_DEPTH {
+        nested = serde_json::Value::Array(vec![nested]);
+    }
+    let mut context = diagnostic_context();
+    context.tools = vec![ToolDef {
+        name: "read".into(),
+        description: "At the nesting boundary".into(),
+        parameters: nested,
+    }]
+    .into();
+    assert!(super::build_cursor_turn_context(&context).is_ok());
+}
+
+#[test]
+fn cursor_catalog_and_request_headers_reach_the_wire_with_declared_precedence() {
+    use crate::models::{CompatConfig, ModelEntry};
+    use crate::provider::{InputType, Model};
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    for (override_auth, expected_auth, fallback) in [
+        (
+            "Bearer request-secret",
+            "Bearer request-secret",
+            Some("fallback-secret"),
+        ),
+        ("  ", "Bearer catalog-secret", Some("fallback-secret")),
+        ("Bearer header-only", "Bearer header-only", None),
+    ] {
+        let (url, server) = cursor_http_server(
+            200,
+            "application/connect+proto",
+            encode_frame(CONNECT_END_STREAM_FLAG, b"{}"),
+        );
+        let entry = ModelEntry {
+            model: Model {
+                id: "cursor-header-fixture".into(),
+                name: "Cursor header fixture".into(),
+                api: "cursor-agent".into(),
+                provider: "cursor".into(),
+                base_url: url,
+                reasoning: false,
+                input: vec![InputType::Text],
+                cost: ModelCost::default(),
+                context_window: 200_000,
+                max_tokens: 4096,
+                headers: Default::default(),
+            },
+            api_key: None,
+            headers: Default::default(),
+            auth_header: true,
+            oauth_config: None,
+            compat: Some(CompatConfig {
+                custom_headers: Some(
+                    [
+                        ("X-Tenant".into(), "catalog-tenant".into()),
+                        ("X-Route".into(), "catalog-route".into()),
+                        ("Authorization".into(), "Bearer catalog-secret".into()),
+                    ]
+                    .into(),
+                ),
+                ..CompatConfig::default()
+            }),
+        };
+        let provider = crate::providers::create_provider(&entry, None).unwrap();
+        let options = StreamOptions {
+            api_key: fallback.map(str::to_string),
+            headers: [
+                ("x-route".into(), "request-route".into()),
+                ("x-request-id".into(), "request-trace".into()),
+                ("AUTHORIZATION".into(), override_auth.into()),
+            ]
+            .into(),
+            ..StreamOptions::default()
+        };
+        runtime.block_on(async {
+            let mut output = provider
+                .stream(&diagnostic_context(), &options)
+                .await
+                .unwrap();
+            let mut done = false;
+            while let Some(event) = output.next().await {
+                done |= matches!(event.unwrap(), StreamEvent::Done { .. });
+            }
+            assert!(done);
+        });
+        let captured = server.join().unwrap();
+        for (name, value) in [
+            ("x-tenant", "catalog-tenant"),
+            ("x-route", "request-route"),
+            ("x-request-id", "request-trace"),
+            ("authorization", expected_auth),
+            ("content-type", "application/connect+proto"),
+        ] {
+            let values = captured
+                .headers
+                .iter()
+                .filter(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(values, vec![value], "{name}");
+        }
+        assert_eq!(captured.body[0], 0);
+        assert_eq!(
+            usize::try_from(u32::from_be_bytes(captured.body[1..5].try_into().unwrap())).unwrap(),
+            captured.body.len() - 5,
+        );
+    }
+}
+
+#[test]
+fn cursor_refuses_invalid_headers_and_oversized_context_before_transport() {
+    let provider = CursorProvider::new("cursor-local-admission")
+        .with_base_url("http://127.0.0.1:1/agent.v1.AgentService/Run");
+    for (headers, expected) in [
+        (
+            vec![("X-Key", "secret\r\ninjected: yes")],
+            "forbidden control character",
+        ),
+        (
+            vec![("X-Route", "one"), ("x-route", "two")],
+            "Conflicting values",
+        ),
+        (vec![("Content-Type", "application/json")], "Connect framing"),
+        (vec![("HOST", "different-authority")], "configured endpoint"),
+        (
+            vec![("Connect-Content-Encoding", "gzip")],
+            "Connect framing",
+        ),
+    ] {
+        let options = StreamOptions {
+            api_key: Some("fixture-key".into()),
+            headers: headers
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+            ..StreamOptions::default()
+        };
+        let context = diagnostic_context();
+        let result = provider
+            .stream(&context, &options)
+            .now_or_never()
+            .expect("local refusal must precede transport polling");
+        let Err(error) = result else {
+            panic!("invalid headers were transmitted")
+        };
+        assert!(error.to_string().contains(expected));
+        assert!(!error.to_string().contains("injected"));
+    }
+    let mut context = diagnostic_context();
+    context.system_prompt = Some("x".repeat(super::MAX_REQUEST_BYTES + 1).into());
+    let options = StreamOptions {
+        api_key: Some("fixture-key".into()),
+        ..StreamOptions::default()
+    };
+    let result = provider
+        .stream(&context, &options)
+        .now_or_never()
+        .expect("context admission must precede transport polling");
+    let Err(error) = result else {
+        panic!("oversized request was transmitted")
+    };
+    assert!(error.to_string().contains("PI_CURSOR_REQUEST_LIMIT"));
+}
+
+#[test]
+fn cursor_gateway_credentials_are_screened_from_http_and_terminal_errors() {
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let diagnostic = "denied: selected+bearer/%42; selected%2Bbearer%2F%2542; gateway-secret";
+    for terminal in [false, true] {
+        let (status, content_type, body) = if terminal {
+            (
+                200,
+                "application/connect+proto",
+                encode_frame(
+                    CONNECT_END_STREAM_FLAG,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "error": {"code": "unauthenticated", "message": diagnostic}
+                    }))
+                    .unwrap(),
+                ),
+            )
+        } else {
+            (401, "application/json", diagnostic.as_bytes().to_vec())
+        };
+        let (url, server) = cursor_http_server(status, content_type, body);
+        let provider = CursorProvider::new("cursor-header-diagnostic").with_base_url(url);
+        let options = StreamOptions {
+            api_key: Some("unused-fallback".into()),
+            headers: [
+                ("Authorization".into(), "Bearer selected+bearer/%42".into()),
+                ("X-Gateway-Key".into(), "gateway-secret".into()),
+            ]
+            .into(),
+            ..StreamOptions::default()
+        };
+        runtime.block_on(async {
+            let result = provider.stream(&diagnostic_context(), &options).await;
+            let message = if terminal {
+                let mut output = result.unwrap();
+                let mut error_message = None;
+                while let Some(event) = output.next().await {
+                    if let StreamEvent::Error { error, .. } = event.unwrap() {
+                        error_message = error.error_message;
+                    }
+                }
+                error_message.expect("terminal error")
+            } else {
+                let Err(error) = result else {
+                    panic!("HTTP 401 was accepted")
+                };
+                error.to_string()
+            };
+            for secret in [
+                "selected+bearer/%42",
+                "selected%2Bbearer%2F%2542",
+                "gateway-secret",
+            ] {
+                assert!(!message.contains(secret), "credential leaked: {message}");
+            }
+            assert!(message.contains("[REDACTED]"));
+            assert!(if terminal {
+                message.starts_with("PI_CONNECT_ERROR[unauthenticated]:")
+            } else {
+                message.contains("Cursor API error (HTTP 401):")
+            });
+        });
+        server.join().unwrap();
+    }
 }
