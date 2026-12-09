@@ -4609,6 +4609,13 @@ impl Agent {
                     on_event(agent_end_event);
                     return Err(err);
                 }
+                // Saving completed work may outlast the run or its owner. Let
+                // the boundary restore staged input before admitting a turn.
+                if !cancelled_at_boundary
+                    && (cancellation.reason().is_some() || cancellation.queue_time_expired())
+                {
+                    continue;
+                }
 
                 let delivering_follow_up = follow_up_staged && !cancelled_at_boundary;
                 if delivering_follow_up {

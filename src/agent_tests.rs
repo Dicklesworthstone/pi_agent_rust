@@ -4135,6 +4135,106 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_during_a_successful_checkpoint_preserves_the_next_steering_turn() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for cancel in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let prompt = user_message("first turn");
+                let mut saved = Session::create_with_dir(Some(temp.path().join("sessions")));
+                saved.set_autosave_durability_mode(crate::session::AutosaveDurabilityMode::Strict);
+                saved.append_model_message(prompt.clone());
+                saved.save().await.unwrap();
+                let path = saved.path.clone().expect("saved prompt");
+                let saved = Arc::new(Mutex::new(saved));
+                let cap = Duration::from_secs(1);
+                let provider = CapturingProvider::new("openai-responses");
+                let calls = provider.calls();
+                let mut agent = Agent::new(
+                    Arc::new(provider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig {
+                        max_time: (!cancel).then_some(cap),
+                        ..AgentConfig::default()
+                    },
+                );
+                let observed_calls = Arc::clone(&calls);
+                let offered = StdTestMutex::new(Some(queued_user_message("accepted steering")));
+                agent.register_message_fetchers(
+                    Some(Arc::new(move || {
+                        let batch = if observed_calls.lock().unwrap().is_empty() {
+                            Vec::new()
+                        } else {
+                            offered.lock().unwrap().take().into_iter().collect()
+                        };
+                        Box::pin(futures::future::ready(batch))
+                    })),
+                    None,
+                );
+
+                let mut session = AgentSession::new(
+                    agent,
+                    Arc::clone(&saved),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                // The prompt is already durable. Hold the real session lock
+                // while the completed assistant is waiting to checkpoint.
+                session.arm_turn_checkpoint(1);
+                let durable = session.agent.turn_checkpoint.take().unwrap();
+                let (abort, signal) = AbortHandle::new();
+                session.agent.turn_checkpoint = Some(Arc::new(move |messages| {
+                    let mut save = durable(messages);
+                    let saved = Arc::clone(&saved);
+                    let abort = abort.clone();
+                    Box::pin(async move {
+                        let cx = AgentCx::for_request();
+                        let guard = OwnedMutexGuard::lock(saved, cx.cx()).await.unwrap();
+                        assert!(futures::poll!(save.as_mut()).is_pending());
+                        if cancel {
+                            abort.abort();
+                        } else {
+                            asupersync::time::sleep(asupersync::time::wall_now(), cap).await;
+                        }
+                        drop(guard);
+                        save.await
+                    })
+                }));
+                let stopped = session
+                    .agent
+                    .run_with_message_with_abort(prompt, Some(signal), |_| {})
+                    .await
+                    .unwrap();
+                if cancel {
+                    assert_eq!(stopped.stop_reason, StopReason::Aborted);
+                } else {
+                    assert!(time_cap_marker(&stopped).is_some());
+                }
+                assert_eq!(session.agent.disarm_turn_checkpoint(), Some(2));
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                assert_eq!(session.agent.queued_message_count(), 1);
+                let reopened = Session::open(path.to_string_lossy().as_ref()).await.unwrap();
+                let history = reopened.to_messages_for_current_path();
+                assert_eq!(history.len(), 2);
+                assert_user_text(&history[0], "first turn");
+                assert!(matches!(&history[1], Message::Assistant(message)
+                    if assistant_text_content(&message.content) == "captured"));
+
+                session.agent.config.max_time = None;
+                session.agent.run("resume", |_| {}).await.unwrap();
+                assert_eq!(session.agent.queued_message_count(), 0);
+                let calls = calls.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                let delivered = calls[1].messages.iter().filter(|message| matches!(
+                    message, Message::User(UserMessage { content: UserContent::Text(text), .. })
+                        if text == "accepted steering"
+                ));
+                assert_eq!(delivered.count(), 1);
+            }
+        });
+    }
+
+    #[test]
     fn max_time_releases_stalled_queue_sources_and_resumes_both_delivery_owners() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
