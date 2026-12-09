@@ -1,4 +1,5 @@
 use super::*;
+use RecoveryTailPolicy::{AllowTornTail, RequireComplete};
 
 pub(super) fn header(leaf: Option<&str>) -> Value {
     let mut header = Session::in_memory().header;
@@ -245,6 +246,104 @@ fn invalid_native_records_and_torn_rows_never_become_successful_partial_reports(
 }
 
 #[test]
+fn torn_tail_policy_omits_only_an_incomplete_final_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("torn.jsonl");
+    let original = transcript(&path, &header(None), &[user("one", None, json!("saved"))]);
+    let tail = br#"  {"type":"message","message":{"role":"user","content":"cut"#;
+    let mut bytes = original.clone();
+    bytes.extend_from_slice(tail);
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(recover_session_text(&path).is_err());
+    let report = recover_session_text_with_policy(&path, AllowTornTail).unwrap();
+    let omitted = report.torn_tail().unwrap();
+    assert_eq!(omitted.line, 3);
+    assert_eq!(omitted.byte_offset, original.len() as u64);
+    assert_eq!(omitted.byte_count, tail.len() as u64);
+    assert_eq!(report.selected_leaf(), Some("one"));
+    assert_eq!(
+        report.source_sha256(),
+        crate::package_manager::hex_encode(&Sha256::digest(&bytes))
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["tornTail"]["byteOffset"], original.len());
+    assert_eq!(json["sourceBytes"], bytes.len());
+    let mut text = Vec::new();
+    report.write_selected_text(RecoverySelection::Active, &mut text).unwrap();
+    assert!(String::from_utf8(text).unwrap().contains(&omitted.to_string()));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // A short byte write can split any UTF-8 scalar inside a JSON string.
+    // Exercise a multibyte value immediately after an escaped quote.
+    for complete_bytes in 1..4 {
+        let mut bytes = original.clone();
+        bytes.extend_from_slice(br#"{"text":"quoted\" value "#);
+        bytes.extend_from_slice(&"🦀".as_bytes()[..complete_bytes]);
+        std::fs::write(&path, &bytes).unwrap();
+        let report = recover_session_text_with_policy(&path, AllowTornTail).unwrap();
+        assert_eq!(report.torn_tail().unwrap().byte_offset, original.len() as u64);
+        assert_eq!(report.selected_leaf(), Some("one"));
+    }
+    for invalid in [
+        b"{\"type\":\n".as_slice(),             // fully delimited damaged row
+        b"{\"type\":!",                         // illegal JSON token
+        b"{\"a\":0,\"a\":",                     // duplicate key before EOF
+        b"{\"text\":\"\xff",                    // invalid UTF-8
+        b"{\"text\":\"\xf0\x80",                // invalid scalar prefix inside a string
+        b"{\"text\":\xf0\x9f",                  // partial scalar outside a string
+        b"{\"text\":\"ok\"}\xf0\x9f",           // partial scalar after a complete record
+        b"{\"text\":\"\\\xf0\x9f",              // partial scalar after a JSON escape
+        b"{\"text\":\"\\uD800\xf0\x9f",         // unpaired surrogate before partial scalar
+        b"{\"text\":\"\\q",                     // invalid escape
+        b" [ {",                                // not an entry object
+        b"{\"id\":\"bad\",\"type\":\"future\"}", // valid JSON, invalid native record
+        b"{\"type\":\n{\"id\":",                // earlier corrupt row
+    ] {
+        let mut bytes = original.clone();
+        bytes.extend_from_slice(invalid);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(recover_session_text_with_policy(&path, AllowTornTail).is_err());
+    }
+    std::fs::write(&path, &original[..original.len() - 1]).unwrap();
+    let complete = recover_session_text_with_policy(&path, AllowTornTail).unwrap();
+    assert!(complete.torn_tail().is_none());
+    assert_eq!(complete.entries().len(), 1);
+    std::fs::write(&path, b"{\"type\":\"session\"").unwrap();
+    assert!(recover_session_text_with_policy(&path, AllowTornTail).is_err());
+}
+
+#[test]
+fn torn_tail_recovery_keeps_graph_limits_and_whole_file_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.jsonl");
+    for (head, rows) in [
+        (header(Some("cut")), vec![user("one", None, json!("saved"))]),
+        (header(None), vec![user("one", Some("cut"), json!("orphan"))]),
+    ] {
+        let mut bytes = transcript(&path, &head, &rows);
+        bytes.extend_from_slice(br#"{"id":"cut","#);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(recover_session_text_with_policy(&path, AllowTornTail).is_err());
+    }
+    let mut bytes = transcript(&path, &header(None), &[]);
+    let header_bytes = bytes.len();
+    bytes.extend_from_slice(br#"{"x":"#);
+    bytes.extend(std::iter::repeat_n(b'[', 70));
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(recover_session_text_with_policy(&path, AllowTornTail).is_err());
+    bytes.truncate(header_bytes);
+    bytes.extend_from_slice(br#"{"x":"abc"#);
+    std::fs::write(&path, &bytes).unwrap();
+    let owner = AgentCx::for_request();
+    let error = recover(&path, LIMITS, &owner, AllowTornTail, || {
+        *bytes.last_mut().unwrap() = b'z';
+        std::fs::write(&path, &bytes).unwrap();
+    });
+    assert!(error.is_err());
+}
+
+#[test]
 fn source_row_retained_entry_and_node_limits_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("limits.jsonl");
@@ -269,7 +368,7 @@ fn source_row_retained_entry_and_node_limits_are_independent() {
         },
         Limits { nodes: 2, ..LIMITS },
     ] {
-        assert!(recover(&path, limits, &AgentCx::for_request(), || {}).is_err());
+        assert!(recover(&path, limits, &AgentCx::for_request(), RequireComplete, || {}).is_err());
     }
     assert!(recover_session_text(&path).is_ok());
 }
@@ -283,14 +382,14 @@ fn same_length_rewrite_and_same_name_replacement_are_refused() {
         .unwrap()
         .replace("before", "after!");
     assert_eq!(changed.len(), original.len());
-    let result = recover(&path, LIMITS, &AgentCx::for_request(), || {
+    let result = recover(&path, LIMITS, &AgentCx::for_request(), RequireComplete, || {
         std::fs::write(&path, &changed).unwrap();
     });
     assert!(result.is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
     std::fs::write(&path, &original).unwrap();
     let retained = dir.path().join("original.retained");
-    let result = recover(&path, LIMITS, &AgentCx::for_request(), || {
+    let result = recover(&path, LIMITS, &AgentCx::for_request(), RequireComplete, || {
         std::fs::rename(&path, &retained).unwrap();
         std::fs::write(&path, &original).unwrap();
     });
@@ -305,7 +404,7 @@ fn cancelled_and_restricted_owners_cannot_start_reading() {
     let owner = AgentCx::for_request();
     owner.cancel_with(asupersync::types::CancelKind::User, Some("cancel recovery"));
     assert!(matches!(
-        recover(&absent, LIMITS, &owner, || {}),
+        recover(&absent, LIMITS, &owner, RequireComplete, || {}),
         Err(Error::Aborted)
     ));
     let restricted = asupersync::Cx::for_request().restrict::<asupersync::cx::cap::None>();
@@ -321,7 +420,7 @@ fn cancellation_before_verification_never_returns_the_recovered_prefix() {
     let path = dir.path().join("cancelled.jsonl");
     let original = transcript(&path, &header(None), &[user("a", None, json!("retained"))]);
     let owner = AgentCx::for_request();
-    let result = recover(&path, LIMITS, &owner, || {
+    let result = recover(&path, LIMITS, &owner, RequireComplete, || {
         owner.cancel_with(
             asupersync::types::CancelKind::User,
             Some("cancel second pass"),

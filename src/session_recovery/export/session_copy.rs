@@ -54,8 +54,25 @@ impl Session {
         check_owner(&owner)?;
         require_jsonl(destination.as_ref())?;
         let report = super::super::recover_session_text(source)?;
-        let prepared = PreparedCopy::new(&report, selected_leaf, &owner)?;
-        prepared.publish(&report, destination.as_ref(), &owner)?;
+        report.fork_text_session(destination, selected_leaf)
+    }
+}
+
+impl RecoveryReport {
+    /// Create a new native text-only session from the validated records in
+    /// this report. Its selected branch records the source digest and any
+    /// omitted tail. Selection and tool-batch checks match
+    /// [`Session::fork_recovered_text`].
+    pub fn fork_text_session(
+        &self,
+        destination: impl AsRef<Path>,
+        selected_leaf: Option<&str>,
+    ) -> Result<String> {
+        let owner = AgentCx::for_current_or_request();
+        check_owner(&owner)?;
+        require_jsonl(destination.as_ref())?;
+        let prepared = PreparedCopy::new(self, selected_leaf, &owner)?;
+        prepared.publish(self, destination.as_ref(), &owner)?;
         Ok(prepared.session_id)
     }
 }
@@ -230,7 +247,7 @@ impl PreparedCopy {
             .as_object_mut()
             .ok_or_else(|| invalid("invalid copy header"))?
             .remove("parentSession");
-        let notice = json!({
+        let mut notice = json!({
             "type":"message", "id":notice_id, "parentId":leaf, "timestamp":timestamp,
             "message":{
                 "role":"custom", "customType":PROVENANCE, "content":NOTICE,
@@ -243,6 +260,11 @@ impl PreparedCopy {
                 }
             }
         });
+        if let Some(tail) = report.torn_tail {
+            notice["message"]["content"] = json!(format!("{NOTICE} {tail}"));
+            notice["message"]["details"]["tornTail"] = json!(tail);
+            notice["message"]["details"]["allBranchesPreserved"] = json!(false);
+        }
         // Check the exact native schema before creating any destination. The
         // inspection envelope itself is never written as a session transcript.
         let _ = SessionHeader::deserialize(&header)?;

@@ -1091,8 +1091,10 @@ fn command_value(command: Option<&Commands>) -> Value {
             active,
             branch,
             root,
+            allow_torn_tail,
         }) => json!({
             "name": "recover",
+            "allow_torn_tail": allow_torn_tail,
             "source": source,
             "output": output.as_ref().map(|path| path.to_string_lossy().to_string()),
             "session_output": session_output

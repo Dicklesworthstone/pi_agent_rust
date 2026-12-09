@@ -204,7 +204,9 @@ impl RecoveryReport {
             "Media omissions in whole source: {}",
             self.omissions.len()
         )?;
-        if self.unterminated_final_row {
+        if let Some(tail) = self.torn_tail {
+            writeln!(writer, "{tail}")?;
+        } else if self.unterminated_final_row {
             writer
                 .write_all(b"Source ended without a newline; no source repair was performed.\n")?;
         }

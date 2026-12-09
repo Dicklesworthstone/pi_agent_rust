@@ -235,6 +235,62 @@ fn recovered_copy_opens_appends_saves_and_reopens_through_the_native_session_api
 }
 
 #[test]
+fn cli_torn_tail_copy_reopens_and_continues_from_an_intact_selected_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, mut original) = persisted_source(dir.path());
+    let intact_bytes = original.len();
+    let tail = br#"{"type":"message","id":"interrupted","message":{"role":"assistant","#;
+    original.extend_from_slice(tail);
+    std::fs::write(&source, &original).unwrap();
+    let output = dir.path().join("continued.jsonl");
+    let recover = |allow_torn_tail: bool| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        command.arg("recover").arg(&source);
+        if allow_torn_tail {
+            command.arg("--allow-torn-tail");
+        }
+        command.arg("--session-output").arg(&output).output().unwrap()
+    };
+    assert!(!recover(false).status.success());
+    assert!(!output.exists());
+    let result = recover(true);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete final JSON record"));
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+    rt.block_on(async {
+        let (mut session, diagnostics) = Session::open_with_diagnostics(output.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(diagnostics.skipped_entries.is_empty());
+        assert!(diagnostics.orphaned_parent_links.is_empty());
+        assert_ne!(session.header.id, "original-session");
+        let notice = serde_json::to_value(session.entries.last().unwrap()).unwrap();
+        assert_eq!(notice["parentId"], "answered");
+        let provenance = &notice["message"]["details"];
+        assert_eq!(provenance["tornTail"]["line"], 7);
+        assert_eq!(provenance["tornTail"]["byteOffset"], intact_bytes);
+        assert_eq!(provenance["tornTail"]["byteCount"], tail.len());
+        assert_eq!(provenance["sourceBytes"], original.len());
+        assert_eq!(provenance["allBranchesPreserved"], false);
+        assert!(notice["message"]["content"].as_str().unwrap().contains("incomplete final JSON record"));
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.append_message(pi::session::SessionMessage::User {
+            content: pi::sdk::UserContent::Text("Resume the work".to_string()),
+            timestamp: Some(1),
+        });
+        let leaf = session.leaf_id().unwrap().to_string();
+        session.save().await.unwrap();
+        let reopened = Session::open(output.to_str().unwrap()).await.unwrap();
+        assert_eq!(reopened.leaf_id(), Some(leaf.as_str()));
+        assert_eq!(reopened.entries.len(), 7);
+    });
+    let published = std::fs::read(&output).unwrap();
+    assert!(!recover(true).status.success());
+    assert_eq!(std::fs::read(output).unwrap(), published);
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}
+
+#[test]
 fn explicit_root_and_alternate_branch_resume_with_their_own_selected_paths() {
     let directory = tempfile::tempdir().unwrap();
     let (source, original) = persisted_source(directory.path());

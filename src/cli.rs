@@ -1387,13 +1387,14 @@ mod tests {
             active,
             branch,
             root,
+            allow_torn_tail,
         }) = cli.command
         else {
             return Err(format!("unexpected command: {:?}", cli.command));
         };
         assert_eq!(source, PathBuf::from("saved.jsonl"));
         assert!(output.is_none() && session_output.is_none() && !json && active);
-        assert!(branch.is_none() && !root);
+        assert!(branch.is_none() && !root && !allow_torn_tail);
 
         let cli = Cli::parse_from([
             "pi",
@@ -1403,10 +1404,12 @@ mod tests {
             "copy.jsonl",
             "--branch",
             "answer",
+            "--allow-torn-tail",
         ]);
         let Some(Commands::Recover {
             session_output,
             branch,
+            allow_torn_tail: true,
             ..
         }) = cli.command
         else {
@@ -3225,6 +3228,9 @@ pub enum Commands {
     Recover {
         /// Authoritative version-3 JSONL source.
         source: PathBuf,
+        /// Omit one incomplete final JSON object and report its line, byte offset, and size.
+        #[arg(long)]
+        allow_torn_tail: bool,
         /// Create a new report file. Existing destinations are never replaced.
         #[arg(long, conflicts_with = "session_output")]
         output: Option<PathBuf>,

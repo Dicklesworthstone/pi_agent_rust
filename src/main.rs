@@ -748,8 +748,22 @@ fn default_log_filter_for(rust_log: Option<&str>) -> EnvFilter {
     }
 }
 
-fn handle_recover_blocking(
+fn read_recovery_report(
     source: &Path,
+    allow_torn_tail: bool,
+) -> Result<pi::session_recovery::RecoveryReport> {
+    use pi::session_recovery::{RecoveryTailPolicy, recover_session_text_with_policy};
+
+    let policy = if allow_torn_tail {
+        RecoveryTailPolicy::AllowTornTail
+    } else {
+        RecoveryTailPolicy::RequireComplete
+    };
+    Ok(recover_session_text_with_policy(source, policy)?)
+}
+
+fn handle_recover_blocking(
+    report: &pi::session_recovery::RecoveryReport,
     output: Option<&Path>,
     session_output: Option<&Path>,
     json_output: bool,
@@ -759,7 +773,10 @@ fn handle_recover_blocking(
 ) -> Result<()> {
     if let Some(destination) = session_output {
         let selected = if root { Some("") } else { branch };
-        let id = Session::fork_recovered_text(source, destination, selected)?;
+        let id = report.fork_text_session(destination, selected)?;
+        if let Some(tail) = report.torn_tail() {
+            let _ = writeln!(std::io::stderr().lock(), "{tail}");
+        }
         let _ = writeln!(
             std::io::stderr().lock(),
             "Created text-only recovery session {id}. Resume it with pi --session."
@@ -767,7 +784,6 @@ fn handle_recover_blocking(
         return Ok(());
     }
 
-    let report = Session::recover_text(source)?;
     let selection = match branch {
         Some(id) => pi::session_recovery::RecoverySelection::Branch(id),
         None if active => pi::session_recovery::RecoverySelection::Active,
@@ -840,10 +856,12 @@ fn main_impl() -> Result<()> {
         active,
         branch,
         root,
+        allow_torn_tail,
     }) = &cli.command
     {
+        let report = read_recovery_report(source, *allow_torn_tail)?;
         handle_recover_blocking(
-            source,
+            &report,
             output.as_deref(),
             session_output.as_deref(),
             *json,
@@ -3992,9 +4010,11 @@ async fn handle_subcommand(
             active,
             branch,
             root,
+            allow_torn_tail,
         } => {
+            let report = read_recovery_report(&source, allow_torn_tail)?;
             handle_recover_blocking(
-                &source,
+                &report,
                 output.as_deref(),
                 session_output.as_deref(),
                 json,

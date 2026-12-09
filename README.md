@@ -1543,7 +1543,11 @@ pi doctor ./path/to/extension --policy safe --fix
 
 # Session recovery, import, handoff, garbage collection, and migration
 pi import --from-claude ~/.claude/projects/...
-pi recover <session-or-crash-bundle>
+pi recover saved.jsonl --active
+# After an interrupted append, create a new session from the intact records.
+# Reports the line, offset and size of one incomplete final JSON object.
+pi recover saved.jsonl --allow-torn-tail --session-output recovered.jsonl
+pi --session recovered.jsonl
 pi handoff --to "next agent" --print
 pi gc --older-than 30d --dry-run
 pi migrate ~/.pi/agent/sessions --dry-run
