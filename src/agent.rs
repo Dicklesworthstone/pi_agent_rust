@@ -1110,6 +1110,9 @@ impl QueuedAgentMessage {
 }
 
 /// Async fetcher for queued messages (steering or follow-up).
+///
+/// A cancelled turn drops a pending fetch. Keep messages owned by the source
+/// until the poll that returns its batch, when the agent takes ownership.
 pub type MessageFetcher =
     Arc<dyn Fn() -> BoxFuture<'static, Vec<QueuedAgentMessage>> + Send + Sync + 'static>;
 
@@ -1914,7 +1917,11 @@ struct TurnCancellation<'a> {
     abort: Option<&'a AbortSignal>,
 }
 
-impl TurnCancellation<'_> {
+impl<'a> TurnCancellation<'a> {
+    fn for_owner(owner: &'a crate::agent_cx::AgentCx) -> Self {
+        Self { owner, abort: None }
+    }
+
     fn reason(self) -> Option<&'static str> {
         if self.abort.is_some_and(AbortSignal::is_aborted) {
             Some("abort_signal")
@@ -1927,6 +1934,24 @@ impl TurnCancellation<'_> {
 
     async fn wait(self) {
         wait_for_agent_cancellation(self.owner, self.abort).await;
+    }
+
+    /// A queue callback transfers ownership when it returns, even if its final
+    /// poll also requests cancellation. Preserve that batch and stop pending work.
+    async fn await_queue_source<F: std::future::Future>(
+        self,
+        start: impl FnOnce() -> F,
+    ) -> Option<F::Output> {
+        if self.reason().is_some() {
+            return None;
+        }
+        let source = start();
+        let cancelled = self.wait();
+        futures::pin_mut!(source, cancelled);
+        match futures::future::select(source, cancelled).await {
+            futures::future::Either::Left((result, _)) => Some(result),
+            futures::future::Either::Right(_) => None,
+        }
     }
 }
 
@@ -4432,7 +4457,10 @@ impl Agent {
         // that the exact RPC batch which triggered this continuation was fetched.
         let mut follow_up_staged = false;
         if initial_follow_up {
-            self.fetch_initial_follow_up_messages().await;
+            self.fetch_initial_follow_up_messages(cancellation).await;
+            if cancellation.reason().is_some() {
+                return Err(Error::Aborted);
+            }
             follow_up_staged = self.message_queue.follow_up_batch_len() > 0;
             if !follow_up_staged {
                 return Err(Error::session(
@@ -4483,7 +4511,7 @@ impl Agent {
         let mut pending_messages = if initial_follow_up {
             Vec::new()
         } else {
-            self.drain_steering_messages().await
+            self.drain_steering_messages(cancellation).await
         };
         let mut turn_recovery =
             crate::turn_recovery::TurnRecoveryState::new(self.config.turn_recovery);
@@ -4558,8 +4586,9 @@ impl Agent {
 
                 let delivering_follow_up = follow_up_staged && !cancelled_at_boundary;
                 if delivering_follow_up {
-                    self.refresh_follow_up_session_ownership().await;
-                    if cancellation.reason().is_some() {
+                    if !self.refresh_follow_up_session_ownership(cancellation).await
+                        || cancellation.reason().is_some()
+                    {
                         continue;
                     }
                     let authored_follow_up =
@@ -4690,7 +4719,7 @@ impl Agent {
                     Ok(msg) => msg,
                     Err(err) => {
                         let err_string = err.to_string();
-                        let steering_to_add = self.drain_steering_messages().await;
+                        let steering_to_add = self.drain_steering_messages(cancellation).await;
                         for delivery in steering_to_add {
                             self.apply_magic_keywords_for_delivery(
                                 &delivery,
@@ -4753,7 +4782,7 @@ impl Agent {
                     assistant_arc.stop_reason,
                     StopReason::Error | StopReason::Aborted
                 ) {
-                    let steering_to_add = self.drain_steering_messages().await;
+                    let steering_to_add = self.drain_steering_messages(cancellation).await;
                     for delivery in steering_to_add {
                         self.apply_magic_keywords_for_delivery(&delivery, &mut turn_keyword_words);
                         let message = self.consume_queued_delivery(delivery);
@@ -4900,7 +4929,7 @@ impl Agent {
                             *last = stop_event_message.clone();
                         }
 
-                        let steering_to_add = self.drain_steering_messages().await;
+                        let steering_to_add = self.drain_steering_messages(cancellation).await;
                         for delivery in steering_to_add {
                             self.apply_magic_keywords_for_delivery(
                                 &delivery,
@@ -4953,7 +4982,7 @@ impl Agent {
                     {
                         Ok(outcome) => outcome,
                         Err(err) => {
-                            let steering_to_add = self.drain_steering_messages().await;
+                            let steering_to_add = self.drain_steering_messages(cancellation).await;
                             for delivery in steering_to_add {
                                 self.apply_magic_keywords_for_delivery(
                                     &delivery,
@@ -5069,7 +5098,7 @@ impl Agent {
                     pending_messages = steering;
                 } else {
                     // Delivery boundary: after assistant completion (no tool calls).
-                    pending_messages = self.drain_steering_messages().await;
+                    pending_messages = self.drain_steering_messages(cancellation).await;
                 }
                 if cancellation.reason().is_some() {
                     // A source can cancel the turn while handing over input.
@@ -5131,7 +5160,7 @@ impl Agent {
                 last_assistant = Some(assistant);
                 break;
             }
-            follow_up_staged = self.stage_follow_up_messages().await;
+            follow_up_staged = self.stage_follow_up_messages(cancellation).await;
             if cancellation.reason().is_some() {
                 continue;
             }
@@ -5153,14 +5182,6 @@ impl Agent {
             .await;
         on_event(agent_end_event);
         Ok(Arc::unwrap_or_clone(final_arc))
-    }
-
-    async fn fetch_messages(&self, fetcher: Option<&MessageFetcher>) -> Vec<QueuedAgentMessage> {
-        if let Some(fetcher) = fetcher {
-            (fetcher)().await
-        } else {
-            Vec::new()
-        }
     }
 
     async fn dispatch_extension_lifecycle_event(&self, event: &AgentEvent) {
@@ -5308,14 +5329,22 @@ impl Agent {
         }
     }
 
-    async fn drain_steering_messages(&mut self) -> Vec<QueuedAgentMessage> {
+    async fn drain_steering_messages(
+        &mut self,
+        cancellation: TurnCancellation<'_>,
+    ) -> Vec<QueuedAgentMessage> {
         if !self.automatic_steering_dispatch {
             return Vec::new();
         }
         self.steering_fetchers
             .retain(RegisteredMessageFetcher::is_live);
         for registered in &self.steering_fetchers {
-            let fetched = self.fetch_messages(Some(&registered.fetcher)).await;
+            let Some(fetched) = cancellation
+                .await_queue_source(registered.fetcher.as_ref())
+                .await
+            else {
+                return Vec::new();
+            };
             for message in fetched {
                 // Fetchers own their admission and queue bounds. Preserve the
                 // complete accepted batch at the synchronous handoff instead
@@ -5324,10 +5353,13 @@ impl Agent {
                 self.message_queue.push_steering_lossless(message);
             }
         }
+        if cancellation.reason().is_some() {
+            return Vec::new();
+        }
         self.message_queue.pop_steering()
     }
 
-    async fn stage_follow_up_messages(&mut self) -> bool {
+    async fn stage_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) -> bool {
         if !self.automatic_follow_up_dispatch {
             return false;
         }
@@ -5340,17 +5372,8 @@ impl Agent {
             return owning_surface_ready;
         }
         if !owning_surface_ready {
-            let owning_surface = self
-                .fetch_messages(self.initial_follow_up_fetcher.as_ref())
-                .await;
-            owning_surface_ready = !owning_surface.is_empty();
-            for message in owning_surface {
-                // The owning surface already applied its queue mode and
-                // admission bound. Preserve its complete accepted batch until
-                // the owner-validated delivery point immediately before
-                // TurnStart.
-                self.message_queue.push_follow_up_lossless(message);
-            }
+            self.fetch_initial_follow_up_messages(cancellation).await;
+            owning_surface_ready = self.message_queue.follow_up_batch_len() > 0;
         }
 
         if owning_surface_ready {
@@ -5359,23 +5382,28 @@ impl Agent {
             // continuously replenished RPC queue cannot starve the notice
             // registry until its oldest completions are evicted.
             if !self.ordered_yield_requested() {
-                self.fetch_job_follow_up_messages().await;
+                self.fetch_job_follow_up_messages(cancellation).await;
             }
             return self.message_queue.follow_up_batch_len() > 0;
         }
 
-        self.fetch_additive_follow_up_messages().await;
+        self.fetch_additive_follow_up_messages(cancellation).await;
         self.message_queue.follow_up_batch_len() > 0
     }
 
-    async fn fetch_additive_follow_up_messages(&mut self) {
+    async fn fetch_additive_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) {
         self.follow_up_fetchers
             .retain(RegisteredMessageFetcher::is_live);
         for registered in &self.follow_up_fetchers {
             if self.ordered_yield_requested() {
                 break;
             }
-            let fetched = self.fetch_messages(Some(&registered.fetcher)).await;
+            let Some(fetched) = cancellation
+                .await_queue_source(registered.fetcher.as_ref())
+                .await
+            else {
+                return;
+            };
             for message in fetched {
                 // Each source already owns admission and bounds. As with
                 // steering, this handoff must not evict accepted input that
@@ -5384,12 +5412,21 @@ impl Agent {
             }
         }
         if !self.ordered_yield_requested() {
-            self.fetch_job_follow_up_messages().await;
+            self.fetch_job_follow_up_messages(cancellation).await;
         }
     }
 
-    async fn fetch_job_follow_up_messages(&mut self) {
-        let Ok(owner_session_id) = self.job_session_scope.session_id().await else {
+    async fn fetch_job_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) {
+        let Some(owner) = cancellation
+            .await_queue_source(|| self.job_session_scope.session_id())
+            .await
+        else {
+            return;
+        };
+        if cancellation.reason().is_some() {
+            return;
+        }
+        let Ok(owner_session_id) = owner else {
             self.restore_job_follow_ups_except(None);
             return;
         };
@@ -5419,13 +5456,33 @@ impl Agent {
     }
 
     async fn pop_follow_up_for_current_session(&mut self) -> Vec<QueuedAgentMessage> {
-        self.refresh_follow_up_session_ownership().await;
-        self.message_queue.pop_follow_up()
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        if self
+            .refresh_follow_up_session_ownership(TurnCancellation::for_owner(&owner))
+            .await
+        {
+            self.message_queue.pop_follow_up()
+        } else {
+            Vec::new()
+        }
     }
 
-    async fn refresh_follow_up_session_ownership(&mut self) {
-        let owner_session_id = self.job_session_scope.session_id().await.ok();
-        self.restore_job_follow_ups_except(owner_session_id.as_deref());
+    async fn refresh_follow_up_session_ownership(&mut self, cancellation: TurnCancellation<'_>) -> bool {
+        if !self.message_queue.has_job_follow_up() {
+            return cancellation.reason().is_none();
+        }
+        let Some(owner) =
+            cancellation
+            .await_queue_source(|| self.job_session_scope.session_id())
+            .await
+        else {
+            return false;
+        };
+        if cancellation.reason().is_some() {
+            return false;
+        }
+        self.restore_job_follow_ups_except(owner.ok().as_deref());
+        true
     }
 
     fn restore_job_follow_ups_except(&mut self, owner_session_id: Option<&str>) {
@@ -5443,10 +5500,13 @@ impl Agent {
         );
     }
 
-    async fn fetch_initial_follow_up_messages(&mut self) {
-        let fetched = self
-            .fetch_messages(self.initial_follow_up_fetcher.as_ref())
-            .await;
+    async fn fetch_initial_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) {
+        let Some(fetcher) = self.initial_follow_up_fetcher.as_ref() else {
+            return;
+        };
+        let Some(fetched) = cancellation.await_queue_source(fetcher.as_ref()).await else {
+            return;
+        };
         for message in fetched {
             // The owning surface has already admitted and bounded this batch.
             // Preserve it across the handoff even when that source permits a
@@ -6739,7 +6799,7 @@ impl Agent {
                 break;
             }
 
-            let steering = self.drain_steering_messages().await;
+            let steering = self.drain_steering_messages(cancellation).await;
             if cancellation.reason().is_some() {
                 self.message_queue.restore_steering_front_lossless(steering);
                 break;
@@ -6794,7 +6854,7 @@ impl Agent {
             // Check for new steering if we haven't already found some.
             // This catches steering messages that arrived during the *last* tool's execution.
             if steering_messages.is_none() && cancellation.reason().is_none() {
-                let steering = self.drain_steering_messages().await;
+                let steering = self.drain_steering_messages(cancellation).await;
                 if cancellation.reason().is_some() {
                     self.message_queue.restore_steering_front_lossless(steering);
                 } else if !steering.is_empty() {
@@ -13998,6 +14058,8 @@ mod extensions_integration_tests {
     fn extension_activation_failure_preserves_installed_queues() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(Box::pin(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let temp = tempfile::tempdir().expect("tempdir");
             let installed = temp.path().join("installed.native.json");
             std::fs::write(&installed, "{}").expect("write installed extension");
@@ -14078,10 +14140,10 @@ mod extensions_integration_tests {
             ));
             assert_eq!(session.agent.steering_fetchers.len(), 1);
             assert_eq!(session.agent.follow_up_fetchers.len(), 1);
-            let steering = session.agent.drain_steering_messages().await;
+            let steering = session.agent.drain_steering_messages(cancellation).await;
             assert_eq!(steering.len(), 1);
             assert_eq!(steering[0].text_for_display(), Some("installed steering"));
-            session.agent.fetch_additive_follow_up_messages().await;
+            session.agent.fetch_additive_follow_up_messages(cancellation).await;
             let follow_up = session.agent.message_queue.pop_follow_up();
             assert_eq!(follow_up.len(), 1);
             assert_eq!(follow_up[0].text_for_display(), Some("installed follow-up"));
@@ -14111,6 +14173,8 @@ mod extensions_integration_tests {
     fn extension_replacement_and_disable_retire_only_their_sources() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(Box::pin(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let temp = tempfile::tempdir().expect("tempdir");
             let entry = temp.path().join("queues.native.json");
             std::fs::write(&entry, "{}").expect("write extension");
@@ -14200,7 +14264,7 @@ mod extensions_integration_tests {
                     expected_steering.push("active steering");
                     expected_follow_up.push("active follow-up");
                 }
-                let steering = session.agent.drain_steering_messages().await;
+                let steering = session.agent.drain_steering_messages(cancellation).await;
                 assert_eq!(
                     steering
                         .iter()
@@ -14208,7 +14272,7 @@ mod extensions_integration_tests {
                         .collect::<Vec<_>>(),
                     expected_steering
                 );
-                session.agent.fetch_additive_follow_up_messages().await;
+                session.agent.fetch_additive_follow_up_messages(cancellation).await;
                 let follow_up = session.agent.message_queue.pop_follow_up();
                 assert_eq!(
                     follow_up
@@ -17629,6 +17693,8 @@ mod extensions_integration_tests {
             .build()
             .expect("runtime build");
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             for scoped_first in [false, true] {
                 for mode in [QueueMode::All, QueueMode::OneAtATime] {
                     let mut agent = Agent::new(
@@ -17674,7 +17740,7 @@ mod extensions_integration_tests {
                     }
 
                     let mut delivered = Vec::new();
-                    while agent.stage_follow_up_messages().await {
+                    while agent.stage_follow_up_messages(cancellation).await {
                         let batch = agent.pop_follow_up_for_current_session().await;
                         if mode == QueueMode::OneAtATime {
                             assert_eq!(batch.len(), 1);
@@ -29942,11 +30008,16 @@ impl AgentSession {
     /// print run has work to do. Staged notices keep their session ownership
     /// until the existing durable follow-up boundary accepts them.
     pub async fn stage_pending_job_follow_up(&mut self) -> bool {
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        self.stage_owned_job_follow_up(TurnCancellation::for_owner(&owner)).await
+    }
+
+    async fn stage_owned_job_follow_up(&mut self, cancellation: TurnCancellation<'_>) -> bool {
         if !self.agent.automatic_follow_up_dispatch {
             return false;
         }
-        self.agent.fetch_job_follow_up_messages().await;
-        self.agent.message_queue.has_job_follow_up()
+        self.agent.fetch_job_follow_up_messages(cancellation).await;
+        cancellation.reason().is_none() && self.agent.message_queue.has_job_follow_up()
     }
 
     /// Continue from a pending owned job result, with no synthetic authored
@@ -29974,12 +30045,30 @@ impl AgentSession {
             .into_iter()
             .flatten()
             .min();
-        if abort.as_ref().is_some_and(AbortSignal::is_aborted)
-            || max_time.is_some_and(|remaining| remaining.is_zero())
-        {
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        let cancellation = TurnCancellation {
+            owner: &owner,
+            abort: abort.as_ref(),
+        };
+        if cancellation.reason().is_some() || max_time.is_some_and(|cap| started.elapsed() >= cap) {
             return Err(Error::Aborted);
         }
-        if !self.stage_pending_job_follow_up().await {
+        let stage = self.stage_owned_job_follow_up(cancellation);
+        let staged = if let Some(cap) = max_time {
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                cap.saturating_sub(started.elapsed()),
+                stage,
+            )
+            .await
+            .map_err(|_| Error::Aborted)?
+        } else {
+            stage.await
+        };
+        if cancellation.reason().is_some() || max_time.is_some_and(|cap| started.elapsed() >= cap) {
+            return Err(Error::Aborted);
+        }
+        if !staged {
             return Err(Error::session(
                 "no owned background completion is pending for this session",
             ));

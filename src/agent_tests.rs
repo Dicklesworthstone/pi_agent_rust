@@ -341,6 +341,235 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_queue_fetch_drops_a_stalled_source_and_retains_earlier_deliveries() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for follow_up in [false, true] {
+                for explicit_abort in [false, true] {
+                    let calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let mut agent = Agent::new(
+                        Arc::new(CountingStopProvider { stream_calls: Arc::clone(&calls) }),
+                        ToolRegistry::from_tools(Vec::new()),
+                        AgentConfig::default(),
+                    );
+                    let owner = AgentCx::for_testing();
+                    let (abort, signal) = AbortHandle::new();
+                    let (release, wait) = futures::channel::oneshot::channel::<()>();
+                    let wait = StdTestMutex::new(Some(wait));
+                    let fetch_owner = owner.clone();
+                    let ready: MessageFetcher =
+                        Arc::new(|| Box::pin(async { vec![queued_user_message("accepted")] }));
+                    let stalled: MessageFetcher = Arc::new(move || {
+                        let wait = wait.lock().unwrap().take().expect("only one fetch");
+                        let abort = abort.clone();
+                        let owner = fetch_owner.clone();
+                        Box::pin(async move {
+                            if explicit_abort {
+                                abort.abort();
+                            } else {
+                                owner.set_cancel_requested(true);
+                            }
+                            let _ = wait.await;
+                            Vec::new()
+                        })
+                    });
+                    let later: MessageFetcher =
+                        Arc::new(|| panic!("a cancelled turn started another queue source"));
+                    for source in [ready, stalled, later] {
+                        if follow_up {
+                            agent.register_message_fetchers(None, Some(source));
+                        } else {
+                            agent.register_message_fetchers(Some(source), None);
+                        }
+                    }
+                    let result = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        owner.with_current(agent.run_loop_inner(
+                            Vec::new(), false, None, Arc::new(|_| {}), Some(signal),
+                        )),
+                    )
+                    .await
+                    .expect("source must release the cancelled turn")
+                    .expect("aborted assistant");
+                    assert_eq!(result.stop_reason, StopReason::Aborted);
+                    assert!(release.send(()).is_err(), "source future was dropped");
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(follow_up));
+                    assert_eq!(agent.queued_message_count(), 1);
+                    let batch = if follow_up {
+                        agent.take_queued_follow_up_batch().await
+                    } else {
+                        agent.take_queued_steering_batch()
+                    };
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(batch[0].keyword_scan_source(), Some("accepted"));
+                    assert_eq!(agent.queued_message_count(), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn aborted_terminal_drain_preserves_the_provider_failure_and_ends_the_turn() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let mut partial = assistant_message("partial response");
+            partial.error_message = Some("provider failed".to_string());
+            let provider = Arc::new(TerminalBatchProvider {
+                events: vec![StreamEvent::Error { reason: StopReason::Error, error: partial }],
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut agent = Agent::new(
+                provider,
+                ToolRegistry::from_tools(Vec::new()),
+                AgentConfig::default(),
+            );
+            let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = Arc::clone(&fetches);
+            agent.register_message_fetchers(
+                Some(Arc::new(move || {
+                    let initial = observed.fetch_add(1, Ordering::SeqCst) == 0;
+                    Box::pin(async move {
+                        if initial { Vec::new() } else { futures::future::pending().await }
+                    })
+                })),
+                None,
+            );
+            let (abort, signal) = AbortHandle::new();
+            let ended = Arc::new(AtomicBool::new(false));
+            let saw_end = Arc::clone(&ended);
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                agent.run_with_message_with_abort(user_message("start"), Some(signal), move |event| {
+                    match event {
+                        AgentEvent::MessageEnd { message: Message::Assistant(_) } => abort.abort(),
+                        AgentEvent::AgentEnd { .. } => saw_end.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                }),
+            )
+            .await
+            .expect("cancelled terminal drain must finish")
+            .unwrap();
+            assert_eq!(result.stop_reason, StopReason::Error);
+            assert_eq!(result.error_message.as_deref(), Some("provider failed"));
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+            assert!(ended.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn cancelled_initial_follow_up_does_not_open_a_turn_or_lose_accepted_input() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for completed in [false, true] {
+                let mut agent = Agent::new(
+                    Arc::new(SilentProvider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig::default(),
+                );
+                agent.queue_follow_up(user_message("previously staged"));
+                agent.set_queue_modes(QueueMode::All, QueueMode::All);
+                let (abort, signal) = AbortHandle::new();
+                agent.register_initial_follow_up_fetcher(Arc::new(move || {
+                    let abort = abort.clone();
+                    Box::pin(async move {
+                        abort.abort();
+                        if completed {
+                            vec![queued_user_message("just accepted")]
+                        } else {
+                            futures::future::pending().await
+                        }
+                    })
+                }));
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    agent.run_loop_inner(
+                        Vec::new(),
+                        true,
+                        Some(Box::new(|| panic!("cancelled continuation became ready"))),
+                        Arc::new(|_| panic!("cancelled continuation emitted a lifecycle event")),
+                        Some(signal),
+                    ),
+                )
+                .await
+                .expect("owning source must release the cancelled continuation");
+                assert!(matches!(result, Err(Error::Aborted)));
+                assert!(agent.messages().is_empty());
+                let batch = agent.take_queued_follow_up_batch().await;
+                assert_eq!(batch.len(), 1 + usize::from(completed));
+                assert_eq!(batch[0].keyword_scan_source(), Some("previously staged"));
+                if completed {
+                    assert_eq!(batch[1].keyword_scan_source(), Some("just accepted"));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn stalled_job_owner_releases_a_cancelled_or_expired_wake_and_its_notice_can_resume() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for cause in ["explicit", "owner", "deadline"] {
+                let saved = Session::in_memory();
+                let session_id = saved.header.id.clone();
+                let provider = CapturingProvider::new("test-api");
+                let calls = provider.calls();
+                let agent = Agent::new(
+                    Arc::new(provider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig::default(),
+                );
+                let mut session = AgentSession::new(
+                    agent, Arc::new(Mutex::new(saved)), false, ResolvedCompactionSettings::default(),
+                );
+                let scope = session.agent.job_session_scope.clone();
+                let (release, wait) = futures::channel::oneshot::channel::<()>();
+                let wait = StdTestMutex::new(Some(wait));
+                scope.bind(Arc::new(move || {
+                    let wait = wait.lock().unwrap().take().expect("one owner lookup");
+                    Box::pin(async move {
+                        let _ = wait.await;
+                        None
+                    })
+                }));
+                crate::jobs::push_completion_notice(&session_id, "result to resume").unwrap();
+                let owner = AgentCx::for_testing();
+                let (abort, signal) = AbortHandle::new();
+                let budget = (cause == "deadline").then_some(Duration::from_millis(150));
+                let mut wake = Box::pin(owner.with_current(
+                    session.run_pending_job_follow_up_with_abort(budget, Some(signal), |_| {}),
+                ));
+                assert!(futures::poll!(wake.as_mut()).is_pending());
+                match cause {
+                    "explicit" => abort.abort(),
+                    "owner" => owner.set_cancel_requested(true),
+                    _ => {}
+                }
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    wake,
+                )
+                .await
+                .expect("stalled lookup must finish");
+                assert!(matches!(result, Err(Error::Aborted)), "{cause}");
+                assert!(release.send(()).is_err(), "resolver was dropped");
+                assert!(!session.agent.message_queue.has_job_follow_up());
+                assert!(calls.lock().unwrap().is_empty());
+                scope.bind(Arc::new(move || Box::pin(futures::future::ready(Some(session_id.clone())))));
+                session.run_pending_job_follow_up_with_abort(None, None, |_| {}).await.unwrap();
+                let captured = calls.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                assert_eq!(captured[0].messages.len(), 1);
+                assert_user_text(&captured[0].messages[0], "result to resume");
+            }
+        });
+    }
+
+    #[test]
     fn idle_job_wake_refuses_empty_cancelled_and_expired_admission() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
@@ -554,6 +783,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let first_session = Session::in_memory();
             let first_id = first_session.header.id.clone();
             let second_id = format!("session-b-{}", uuid::Uuid::new_v4().simple());
@@ -576,7 +807,7 @@ mod tests {
                 .expect("second notice");
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             assert!(
                 agent_session.agent.has_staged_follow_up(),
@@ -598,7 +829,7 @@ mod tests {
             );
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             let second_delivery = agent_session
                 .agent
@@ -623,7 +854,7 @@ mod tests {
             }
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             let restored_first_delivery = agent_session
                 .agent
@@ -858,6 +1089,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let session_state = Session::in_memory();
             let session_id = session_state.header.id.clone();
             let session = Arc::new(Mutex::new(session_state));
@@ -887,7 +1120,7 @@ mod tests {
                 .expect("job notice");
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             let deliveries = agent_session.agent.message_queue.pop_follow_up();
             assert_eq!(deliveries.len(), MAX_FOLLOW_UP_QUEUE_SIZE + 1);
@@ -908,6 +1141,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let session_state = Session::in_memory();
             let session_id = session_state.header.id.clone();
             let session = Arc::new(Mutex::new(session_state));
@@ -931,7 +1166,7 @@ mod tests {
 
             crate::jobs::push_completion_notice(&session_id, "non-starved-job-notice")
                 .expect("job notice");
-            assert!(agent_session.agent.stage_follow_up_messages().await);
+            assert!(agent_session.agent.stage_follow_up_messages(cancellation).await);
             let deliveries = agent_session.agent.message_queue.pop_follow_up();
             assert_eq!(deliveries.len(), 2);
             assert_user_text(deliveries[0].message(), "owning-follow-up");
@@ -947,6 +1182,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let session_state = Session::in_memory();
             let session_id = session_state.header.id.clone();
             let session = Arc::new(Mutex::new(session_state));
@@ -968,7 +1205,7 @@ mod tests {
                     .expect("job notice");
                 }
 
-                assert!(agent_session.agent.stage_follow_up_messages().await);
+                assert!(agent_session.agent.stage_follow_up_messages(cancellation).await);
                 let staged_jobs = agent_session
                     .agent
                     .message_queue
