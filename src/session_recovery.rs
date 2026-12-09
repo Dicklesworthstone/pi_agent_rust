@@ -476,12 +476,57 @@ fn graph(entries: &[RecoveredEntry], leaf: Option<&str>, owner: &AgentCx) -> Res
     Ok(path)
 }
 
+fn starts_unicode_escape(bytes: &[u8], at: usize) -> bool {
+    bytes[at..].starts_with(br"\u")
+        && bytes[..at]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count()
+            .is_multiple_of(2)
+}
+
+// serde_json's slice reader reports EOF before validating any of the last
+// 0..3 digits of a Unicode escape. Check that the digits actually admit
+// a completion. A high surrogate must be followed by a low surrogate;
+// a low surrogate cannot stand alone. Completed escapes were parsed already.
+fn can_complete_final_escape(row: &[u8]) -> bool {
+    let Some(at) = (row.len().saturating_sub(5)..row.len())
+        .find(|&offset| starts_unicode_escape(row, offset))
+    else {
+        return true;
+    };
+    let digits = &row[at + 2..];
+    let mut prefix = 0_u32;
+    for &byte in digits {
+        let Some(nibble) = char::from(byte).to_digit(16) else {
+            return false;
+        };
+        prefix = (prefix << 4) | nibble;
+    }
+    let needs_low = at.checked_sub(6).is_some_and(|previous| {
+        starts_unicode_escape(row, previous)
+            && std::str::from_utf8(&row[previous + 2..at])
+                .ok()
+                .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                .is_some_and(|unit| (0xd800..=0xdbff).contains(&unit))
+    });
+    let free_bits = (4 - digits.len()) * 4;
+    let min = prefix << free_bits;
+    let max = min | ((1_u32 << free_bits) - 1);
+    if needs_low {
+        min <= 0xdfff && max >= 0xdc00
+    } else {
+        min < 0xdc00 || max > 0xdfff
+    }
+}
+
 // The strict parser has already classified this object as incomplete at EOF.
 // It can reach EOF in an unfinished string before validating its raw bytes.
 // Refuse invalid UTF-8, except for a final, interrupted Unicode scalar in
 // a string. Outside a string that scalar could never complete a JSON token.
 fn recoverable_tail_bytes(row: &[u8]) -> bool {
-    if !row.trim_ascii_start().starts_with(b"{") {
+    if !row.trim_ascii_start().starts_with(b"{") || !can_complete_final_escape(row) {
         return false;
     }
     let Err(error) = std::str::from_utf8(row) else {

@@ -314,6 +314,52 @@ fn torn_tail_policy_omits_only_an_incomplete_final_object() {
 }
 
 #[test]
+fn incomplete_unicode_escapes_must_admit_a_valid_scalar_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unicode.jsonl");
+    let saved = transcript(&path, &header(None), &[user("one", None, json!("saved"))]);
+    for (ending, accepted) in [
+        // Ordinary incomplete escapes may still finish with valid hex digits.
+        (r"\u", true),
+        (r"\uaF1", true),
+        (r"\uZ", false),
+        (r"\u1Z", false),
+        (r"\u00!", false),
+        // A partial scalar escape cannot complete as an unpaired low surrogate.
+        (r"\uD", true),
+        (r"\uD8", true),
+        (r"\udbF", true),
+        (r"\uDC", false),
+        (r"\udf0", false),
+        // A high surrogate needs a low surrogate on the other side.
+        (r"\uD800", true),
+        (r"\uD800\", true),
+        (r"\uD800\u", true),
+        (r"\uD800\ud", true),
+        (r"\uD800\uDc0", true),
+        (r"\uDBff\u0", false),
+        (r"\uD800\uDB", false),
+        (r"\uD800\uDZ", false),
+        // A literal escaped backslash introduces no Unicode escape.
+        (r"\\uZ", true),
+        (r"\\uD800\uDB", true),
+        (r"\\uD800\uDC", false),
+        (r"\\\u0Z", false),
+    ] {
+        let mut bytes = saved.clone();
+        bytes.extend_from_slice(br#"{"text":""#);
+        bytes.extend_from_slice(ending.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let result = recover_session_text_with_policy(&path, AllowTornTail);
+        assert_eq!(result.is_ok(), accepted, "suffix {ending:?}");
+        if let Ok(report) = result {
+            assert_eq!(report.selected_leaf(), Some("one"));
+            assert_eq!(report.torn_tail().unwrap().byte_offset, saved.len() as u64);
+        }
+    }
+}
+
+#[test]
 fn torn_tail_recovery_keeps_graph_limits_and_whole_file_verification() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("partial.jsonl");
