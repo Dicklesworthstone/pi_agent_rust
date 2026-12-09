@@ -1915,11 +1915,22 @@ impl AbortSignal {
 struct TurnCancellation<'a> {
     owner: &'a crate::agent_cx::AgentCx,
     abort: Option<&'a AbortSignal>,
+    // The run cap bounds queue handoffs. It never cancels a provider or tool
+    // already admitted to the current turn.
+    queue_deadline: Option<Instant>,
 }
 
 impl<'a> TurnCancellation<'a> {
-    fn for_owner(owner: &'a crate::agent_cx::AgentCx) -> Self {
-        Self { owner, abort: None }
+    const fn new(owner: &'a crate::agent_cx::AgentCx, abort: Option<&'a AbortSignal>) -> Self {
+        Self { owner, abort, queue_deadline: None }
+    }
+
+    const fn for_owner(owner: &'a crate::agent_cx::AgentCx) -> Self {
+        Self::new(owner, None)
+    }
+
+    fn queue_time_expired(self) -> bool {
+        self.queue_deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     fn reason(self) -> Option<&'static str> {
@@ -1946,9 +1957,25 @@ impl<'a> TurnCancellation<'a> {
             return None;
         }
         let source = start();
-        let cancelled = self.wait();
-        futures::pin_mut!(source, cancelled);
-        match futures::future::select(source, cancelled).await {
+        let stop = async {
+            if let Some(deadline) = self.queue_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let _ = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        remaining,
+                        self.wait(),
+                    )
+                    .await;
+                }
+            } else {
+                self.wait().await;
+            }
+        };
+        // An immediately ready lease must still transfer on a zero-cap turn.
+        // A source that stays pending past the deadline retains its messages.
+        futures::pin_mut!(source, stop);
+        match futures::future::select(source, stop).await {
             futures::future::Either::Left((result, _)) => Some(result),
             futures::future::Either::Right(_) => None,
         }
@@ -4409,10 +4436,7 @@ impl Agent {
         abort: Option<AbortSignal>,
     ) -> Result<AssistantMessage> {
         let loop_cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let cancellation = TurnCancellation {
-            owner: &loop_cx,
-            abort: abort.as_ref(),
-        };
+        let cancellation = TurnCancellation::new(&loop_cx, abort.as_ref());
         let session_id: Arc<str> = self
             .config
             .stream_options
@@ -4476,6 +4500,14 @@ impl Agent {
             }
         }
 
+        // The required owner handshake above validates this continuation before
+        // its lifecycle can open. Ordinary queue waits share the run clock.
+        let run_started = budget.map_or_else(Instant::now, |budget| budget.started);
+        let max_time = budget.map_or(self.config.max_time, |budget| budget.max_time);
+        let cancellation = TurnCancellation {
+            queue_deadline: max_time.and_then(|cap| run_started.checked_add(cap)),
+            ..cancellation
+        };
         let agent_start_event = AgentEvent::AgentStart {
             session_id: session_id.clone(),
         };
@@ -4515,12 +4547,6 @@ impl Agent {
         };
         let mut turn_recovery =
             crate::turn_recovery::TurnRecoveryState::new(self.config.turn_recovery);
-
-        // Wall-clock run cap (bd-cv653.3.7, --max-time): checked at turn
-        // boundaries — never mid-tool-call. On expiry the run stops with a
-        // marker instead of starting another turn.
-        let run_started = budget.map_or_else(std::time::Instant::now, |budget| budget.started);
-        let max_time = budget.map_or(self.config.max_time, |budget| budget.max_time);
 
         'agent: loop {
             let mut has_more_tool_calls = true;
@@ -5100,10 +5126,9 @@ impl Agent {
                     // Delivery boundary: after assistant completion (no tool calls).
                     pending_messages = self.drain_steering_messages(cancellation).await;
                 }
-                if cancellation.reason().is_some() {
-                    // A source can cancel the turn while handing over input.
-                    // Restore that input at the next boundary before recovery
-                    // or idle follow-up dispatch can consume another turn.
+                if cancellation.reason().is_some() || cancellation.queue_time_expired() {
+                    // A source can hand over input as the turn stops. Restore
+                    // it at the next boundary before recovery or idle dispatch.
                     has_more_tool_calls = true;
                     continue;
                 }
@@ -5161,7 +5186,7 @@ impl Agent {
                 break;
             }
             follow_up_staged = self.stage_follow_up_messages(cancellation).await;
-            if cancellation.reason().is_some() {
+            if cancellation.reason().is_some() || cancellation.queue_time_expired() {
                 continue;
             }
             if !follow_up_staged {
@@ -5343,7 +5368,7 @@ impl Agent {
                 .await_queue_source(registered.fetcher.as_ref())
                 .await
             else {
-                return Vec::new();
+                break;
             };
             for message in fetched {
                 // Fetchers own their admission and queue bounds. Preserve the
@@ -5351,6 +5376,9 @@ impl Agent {
                 // of applying the smaller direct-input queue limit a second
                 // time (RPC legally admits up to MAX_RPC_PENDING_MESSAGES).
                 self.message_queue.push_steering_lossless(message);
+            }
+            if cancellation.queue_time_expired() {
+                break;
             }
         }
         if cancellation.reason().is_some() {
@@ -5376,6 +5404,9 @@ impl Agent {
             owning_surface_ready = self.message_queue.follow_up_batch_len() > 0;
         }
 
+        if cancellation.queue_time_expired() {
+            return owning_surface_ready;
+        }
         if owning_surface_ready {
             // Completion notices are already bounded per session by the jobs
             // registry. Poll them even while the owning source stays busy so a
@@ -5410,6 +5441,9 @@ impl Agent {
                 // has already been removed from another source's queue.
                 self.message_queue.push_follow_up_lossless(message);
             }
+            if cancellation.queue_time_expired() {
+                return;
+            }
         }
         if !self.ordered_yield_requested() {
             self.fetch_job_follow_up_messages(cancellation).await;
@@ -5423,7 +5457,7 @@ impl Agent {
         else {
             return;
         };
-        if cancellation.reason().is_some() {
+        if cancellation.reason().is_some() || cancellation.queue_time_expired() {
             return;
         }
         let Ok(owner_session_id) = owner else {
@@ -5469,16 +5503,15 @@ impl Agent {
 
     async fn refresh_follow_up_session_ownership(&mut self, cancellation: TurnCancellation<'_>) -> bool {
         if !self.message_queue.has_job_follow_up() {
-            return cancellation.reason().is_none();
+            return cancellation.reason().is_none() && !cancellation.queue_time_expired();
         }
-        let Some(owner) =
-            cancellation
+        let Some(owner) = cancellation
             .await_queue_source(|| self.job_session_scope.session_id())
             .await
         else {
             return false;
         };
-        if cancellation.reason().is_some() {
+        if cancellation.reason().is_some() || cancellation.queue_time_expired() {
             return false;
         }
         self.restore_job_follow_ups_except(owner.ok().as_deref());
@@ -11826,10 +11859,7 @@ mod extensions_integration_tests {
                         .with_current(agent.execute_tool_batch(
                             vec![(0, call)],
                             Arc::new(|_| {}),
-                            TurnCancellation {
-                                owner: &owner,
-                                abort: (!cancel_owner).then_some(&signal),
-                            },
+                            TurnCancellation::new(&owner, (!cancel_owner).then_some(&signal)),
                             test_turn_latency(),
                             1,
                         ))
@@ -11968,10 +11998,7 @@ mod extensions_integration_tests {
                         &tool_calls,
                         on_event,
                         &mut new_messages,
-                        TurnCancellation {
-                            owner: &owner,
-                            abort: None,
-                        },
+                        TurnCancellation::for_owner(&owner),
                         test_turn_latency(),
                         parallelism,
                     ));
@@ -12107,10 +12134,7 @@ mod extensions_integration_tests {
                         &tool_calls,
                         Arc::new(|_| {}),
                         &mut new_messages,
-                        TurnCancellation {
-                            owner: &owner,
-                            abort: None,
-                        },
+                        TurnCancellation::for_owner(&owner),
                         test_turn_latency(),
                         2,
                     )
@@ -18046,7 +18070,7 @@ mod extensions_integration_tests {
             let owner = crate::agent_cx::AgentCx::for_current_or_request();
             let mut execution = Box::pin(agent.execute_tool_calls(
                 &calls, on_event, &mut new_messages,
-                TurnCancellation { owner: &owner, abort: None }, test_turn_latency(),
+                TurnCancellation::for_owner(&owner), test_turn_latency(),
                 compatible_tool_parallelism_limit(),
             ));
             assert!(futures::poll!(execution.as_mut()).is_pending());
@@ -21547,10 +21571,7 @@ mod abort_tests {
                             &tool_calls,
                             Arc::new(|_| {}),
                             &mut messages,
-                            TurnCancellation {
-                                owner: &owner,
-                                abort: with_abort_signal.then_some(&signal),
-                            },
+                            TurnCancellation::new(&owner, with_abort_signal.then_some(&signal)),
                             Arc::new(StdMutex::new(TurnLatencyAccumulator::started())),
                             2,
                         )),
@@ -21648,10 +21669,7 @@ mod abort_tests {
                         &tool_calls,
                         on_event,
                         &mut messages,
-                        TurnCancellation {
-                            owner: &owner,
-                            abort: None,
-                        },
+                        TurnCancellation::for_owner(&owner),
                         Arc::new(StdMutex::new(TurnLatencyAccumulator::started())),
                         2,
                     )),
@@ -30046,10 +30064,7 @@ impl AgentSession {
             .flatten()
             .min();
         let owner = crate::agent_cx::AgentCx::for_current_or_request();
-        let cancellation = TurnCancellation {
-            owner: &owner,
-            abort: abort.as_ref(),
-        };
+        let cancellation = TurnCancellation::new(&owner, abort.as_ref());
         if cancellation.reason().is_some() || max_time.is_some_and(|cap| started.elapsed() >= cap) {
             return Err(Error::Aborted);
         }

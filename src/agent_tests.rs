@@ -4135,6 +4135,138 @@ mod tests {
     }
 
     #[test]
+    fn max_time_releases_stalled_queue_sources_and_resumes_both_delivery_owners() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for follow_up in [false, true] {
+                let provider = CapturingProvider::new("openai-responses");
+                let calls = provider.calls();
+                let mut agent = Agent::new(
+                    Arc::new(provider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig {
+                        max_time: Some(Duration::from_millis(400)),
+                        ..AgentConfig::default()
+                    },
+                );
+                agent.set_queue_modes(QueueMode::All, QueueMode::All);
+                let accepted = StdTestMutex::new(Some(queued_user_message("already accepted")));
+                let ready: MessageFetcher = Arc::new(move || {
+                    let batch = accepted.lock().unwrap().take().into_iter().collect();
+                    Box::pin(futures::future::ready(batch))
+                });
+                let (release, wait) = futures::channel::oneshot::channel::<()>();
+                let wait = StdTestMutex::new(Some(wait));
+                let pending = Arc::new(StdTestMutex::new(Some(queued_user_message("still owned"))));
+                let to_fetch = Arc::clone(&pending);
+                let stalled: MessageFetcher = Arc::new(move || {
+                    let wait = wait.lock().unwrap().take();
+                    let pending = Arc::clone(&to_fetch);
+                    Box::pin(async move {
+                        if let Some(wait) = wait {
+                            let _ = wait.await;
+                        }
+                        pending.lock().unwrap().take().into_iter().collect()
+                    })
+                });
+                for source in [ready, stalled] {
+                    if follow_up {
+                        agent.register_message_fetchers(None, Some(source));
+                    } else {
+                        agent.register_message_fetchers(Some(source), None);
+                    }
+                }
+                let capped = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    agent.run("initial prompt", |_| {}),
+                )
+                .await
+                .expect("a pending queue source must respect the turn cap")
+                .unwrap();
+                assert!(time_cap_marker(&capped).is_some());
+                assert_eq!(calls.lock().unwrap().len(), usize::from(follow_up));
+                assert!(release.send(()).is_err());
+                assert_eq!(agent.queued_message_count(), 1);
+                assert!(pending.lock().unwrap().is_some());
+
+                agent.config.max_time = None;
+                agent.run("resume", |_| {}).await.unwrap();
+                let captured = calls.lock().unwrap();
+                let delivered: Vec<_> = captured.last().unwrap().messages.iter().filter_map(|m| {
+                    if let Message::User(UserMessage { content: UserContent::Text(text), .. }) = m
+                        && matches!(text.as_str(), "already accepted" | "still owned")
+                    {
+                        Some(text.as_str())
+                    } else {
+                        None
+                    }
+                }).collect();
+                assert_eq!(delivered, ["already accepted", "still owned"]);
+                assert_eq!(agent.queued_message_count(), 0);
+                assert!(pending.lock().unwrap().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn max_time_during_a_tool_tail_queue_wait_keeps_the_completed_effect_and_result() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("finished.txt");
+            let mut message = assistant_message("Applying the edit");
+            message.content.push(ContentBlock::ToolCall(batch_write_call(
+                "finished", "finished.txt", "kept",
+            )));
+            let provider = Arc::new(TerminalBatchProvider {
+                events: vec![StreamEvent::Done { reason: StopReason::ToolUse, message }],
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut agent = Agent::new(
+                provider.clone(),
+                ToolRegistry::new(&["write"], temp.path(), None),
+                AgentConfig {
+                    max_time: Some(Duration::from_millis(500)),
+                    ..AgentConfig::default()
+                },
+            );
+            let (release, wait) = futures::channel::oneshot::channel::<()>();
+            let wait = StdTestMutex::new(Some(wait));
+            let effect = target.clone();
+            agent.register_message_fetchers(
+                Some(Arc::new(move || {
+                    let wait = if effect.exists() { wait.lock().unwrap().take() } else { None };
+                    Box::pin(async move {
+                        if let Some(wait) = wait {
+                            let _ = wait.await;
+                        }
+                        Vec::new()
+                    })
+                })),
+                None,
+            );
+            let capped = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                agent.run("apply edit", |_| {}),
+            )
+            .await
+            .expect("tool tail must respect the cap")
+            .unwrap();
+            assert!(time_cap_marker(&capped).is_some());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert!(release.send(()).is_err(), "pending post-effect fetch was dropped");
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "kept");
+            let results: Vec<_> = agent.messages().iter().filter_map(|message| match message {
+                Message::ToolResult(result) => Some((result.tool_call_id.as_str(), result.is_error)),
+                _ => None,
+            }).collect();
+            assert_eq!(results, [("finished", false)]);
+        });
+    }
+
+    #[test]
     fn max_time_restores_undelivered_steering_for_next_production_run() {
         let runtime = RuntimeBuilder::current_thread()
             .build()
