@@ -1373,10 +1373,12 @@ const RPC_MAX_LINE_BYTES: usize = 128 * 1024 * 1024;
 const RPC_MAX_PRE_ACK_EVENTS: usize = 256;
 const RPC_MAX_PRE_ACK_BYTES: usize = 256 * 1024 * 1024;
 const RPC_PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const RPC_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_CLEANUP_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct RpcTransportClient {
     owner: Arc<RpcSubprocessOwner>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     stdout: futures::channel::mpsc::Receiver<Result<Value>>,
     reader_worker: Option<std::thread::JoinHandle<()>>,
     writer_worker: Option<std::thread::JoinHandle<()>>,
@@ -1392,6 +1394,8 @@ struct RpcWriteRequest {
 /// client is dropped. Closing it revokes writes before stopping the subprocess.
 struct RpcSubprocessOwner {
     process: Mutex<RpcProcessCleanup>,
+    // Seal new input while the server drains stdout and performs EOF cleanup.
+    input_sealed: AtomicBool,
     closed: Arc<AtomicBool>,
     writer: Mutex<Option<std::sync::mpsc::SyncSender<RpcWriteRequest>>>,
     reader_abort: futures::future::AbortHandle,
@@ -1409,7 +1413,7 @@ struct RpcProcessReaper {
 
 impl RpcSubprocessOwner {
     fn ensure_open(&self) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.input_sealed.load(Ordering::Acquire) {
             Err(Error::api("RPC subprocess transport is closed"))
         } else {
             Ok(())
@@ -1532,7 +1536,7 @@ impl Drop for RpcOperation {
 #[derive(Clone)]
 pub struct RpcControlHandle {
     owner: Arc<RpcSubprocessOwner>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     next_request_id: Arc<AtomicU64>,
 }
 
@@ -1551,10 +1555,7 @@ impl RpcControlHandle {
         frame.insert("id".to_string(), Value::String(request_id.clone()));
         frame.extend(payload);
         let encoded = encode_rpc_json_line(&Value::Object(frame))?;
-        if let Err(error) = write_rpc_bytes(&self.stdin, &self.owner.closed, &encoded) {
-            let _ = self.owner.close(false);
-            return Err(error);
-        }
+        write_rpc_bytes(&self.stdin, &self.owner, &encoded)?;
         Ok(request_id)
     }
 
@@ -1718,7 +1719,8 @@ impl SessionTransport {
     ///
     /// In-process sessions await [`AgentSessionHandle::shutdown_owned_resources`],
     /// including owned jobs, hub services, extensions, and MCP transports. RPC
-    /// sessions stop their owned subprocess and pipe workers. Cleanup errors
+    /// sessions close stdin, drain server output and await the child's exit.
+    /// An unsuccessful exit or expired grace period returns an error. Cleanup errors
     /// are returned after the independent resource families have been attempted.
     ///
     /// The transport becomes closed before the first cleanup await, even if
@@ -1746,8 +1748,9 @@ impl SessionTransport {
                     )
                 })
             }
-            Self::RpcSubprocess(mut client) => client
-                .shutdown()
+            Self::RpcSubprocess(client) => client
+                .shutdown_gracefully(RPC_GRACEFUL_SHUTDOWN_TIMEOUT)
+                .await
                 .err()
                 .map(|error| format!("RPC subprocess shutdown failed: {error}")),
             Self::Closed { failure } => failure,
@@ -1809,7 +1812,7 @@ impl RpcTransportClient {
                 return Err(error);
             }
         };
-        let stdin = Arc::new(Mutex::new(stdin));
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
         let closed = Arc::new(AtomicBool::new(false));
         let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<RpcWriteRequest>(1);
         // A zero-capacity futures channel gives its sole sender one reserved
@@ -1821,11 +1824,13 @@ impl RpcTransportClient {
                 child: Some(child),
                 reaper: None,
             }),
+            input_sealed: AtomicBool::new(false),
             closed: Arc::clone(&closed),
             writer: Mutex::new(Some(writer_tx)),
             reader_abort,
         });
 
+        let read_owner = Arc::clone(&owner);
         let read_closed = Arc::clone(&closed);
         let reader_worker = std::thread::Builder::new()
             .name("pi-sdk-rpc-reader".to_string())
@@ -1835,6 +1840,11 @@ impl RpcTransportClient {
                     while !read_closed.load(Ordering::Acquire) {
                         let frame = read_rpc_json_line(&mut stdout, &read_closed);
                         let terminal = frame.is_err();
+                        if !terminal && read_owner.input_sealed.load(Ordering::Acquire) {
+                            // Graceful shutdown consumes final output without
+                            // pacing the child's EOF cleanup on the SDK queue.
+                            continue;
+                        }
                         if reader_tx.send(frame).await.is_err() || terminal {
                             break;
                         }
@@ -1855,15 +1865,12 @@ impl RpcTransportClient {
             }
         };
         let write_stdin = Arc::clone(&stdin);
-        let write_closed = Arc::clone(&closed);
+        let write_owner = Arc::clone(&owner);
         let writer_worker = std::thread::Builder::new()
             .name("pi-sdk-rpc-writer".to_string())
             .spawn(move || {
                 while let Ok(request) = writer_rx.recv() {
-                    if write_closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let result = write_rpc_bytes(&write_stdin, &write_closed, &request.encoded);
+                    let result = write_rpc_bytes(&write_stdin, &write_owner, &request.encoded);
                     let terminal = result.is_err();
                     let _ = request.completed.send(result);
                     if terminal {
@@ -2721,6 +2728,140 @@ impl RpcTransportClient {
         }
     }
 
+    /// Close stdin, drain remaining output, and wait for the subprocess to
+    /// finish RPC session persistence and resource cleanup. A successful exit
+    /// is required. If the grace period expires, stop the owned process tree
+    /// and report the timeout even when forced cleanup succeeds.
+    ///
+    /// Retained controls are revoked before the first await. Dropping the
+    /// future requests forced cleanup, and a worker retains the child and pipes
+    /// through reap. This method consumes the client.
+    pub async fn shutdown_gracefully(mut self, timeout: Duration) -> Result<()> {
+        let mut operation = RpcOperation::new(&self.owner)?;
+        self.owner.input_sealed.store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        let (completed, completion) = futures::channel::oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("pi-sdk-rpc-shutdown".to_string())
+            .spawn(move || {
+                let graceful = self.wait_for_eof_exit(started, timeout);
+                // Also retire descendants after a natural root exit, including
+                // descendants still holding stdout. Do not wait for pipe EOF.
+                let cleanup = self.confirm_rpc_cleanup();
+                let result = match (graceful, cleanup) {
+                    (Err(error), Err(cleanup)) => Err(Error::api(format!(
+                        "{error}; RPC subprocess cleanup also failed: {cleanup}"
+                    ))),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                    (Ok(()), Ok(())) => Ok(()),
+                };
+                let _ = completed.send(result);
+            })?;
+        // The completion carries the cleanup outcome. On future cancellation,
+        // the worker still owns and reaps the process without blocking Drop.
+        drop(worker);
+        let result = completion
+            .await
+            .map_err(|_| Error::api("RPC subprocess shutdown worker stopped unexpectedly"))?;
+        operation.finish();
+        result
+    }
+
+    fn wait_for_eof_exit(&mut self, started: std::time::Instant, timeout: Duration) -> Result<()> {
+        use futures::FutureExt as _;
+
+        let mut stdin_closed = false;
+        loop {
+            if self.owner.closed.load(Ordering::Acquire) {
+                return Err(Error::api(
+                    "RPC subprocess graceful shutdown was interrupted",
+                ));
+            }
+            if !stdin_closed {
+                // A control already writing a frame owns the pipe until the
+                // whole frame is sent. Never block the shutdown deadline on it.
+                match self.stdin.try_lock() {
+                    Ok(mut stdin) => {
+                        drop(stdin.take());
+                        stdin_closed = true;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(Error::api("RPC subprocess stdin writer lock poisoned"));
+                    }
+                }
+            }
+            let status = {
+                let mut process = self
+                    .owner
+                    .process
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                process
+                    .child
+                    .as_mut()
+                    .ok_or_else(|| Error::api("RPC subprocess was stopped before graceful exit"))?
+                    .try_wait_child()?
+            };
+            if let Some(status) = status {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(Error::api(format!(
+                        "RPC subprocess exited with {status} during shutdown"
+                    )))
+                };
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(Error::api("RPC subprocess graceful shutdown timed out"));
+            }
+            // The reader has a bounded queue. A child may need to write many
+            // final frames before it can finish saving and exit. Poll the exit
+            // between frames so an inherited stdout descriptor cannot pin us.
+            if !matches!(self.stdout.next().now_or_never(), Some(Some(_))) {
+                std::thread::sleep(RPC_PIPE_POLL_INTERVAL.min(remaining));
+            }
+        }
+    }
+
+    fn confirm_rpc_cleanup(&mut self) -> Result<()> {
+        self.owner.close(false)?;
+        self.stdout.close();
+        let started = std::time::Instant::now();
+        loop {
+            let reaped = self
+                .owner
+                .process
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reaper
+                .as_ref()
+                .is_none_or(|reaper| reaper.worker.is_finished());
+            let pipes_finished = self
+                .reader_worker
+                .iter()
+                .chain(&self.writer_worker)
+                .all(std::thread::JoinHandle::is_finished);
+            if reaped && pipes_finished {
+                // Collect every worker's actual outcome, including panics.
+                return self.shutdown();
+            }
+            let remaining = RPC_CLEANUP_CONFIRMATION_TIMEOUT.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                // A Windows pipe can still be blocked on a handle duplicated
+                // outside our Job. The shutdown worker sends this failure, then
+                // its client Drop retains the reaper and joins both workers.
+                return Err(Error::api(
+                    "RPC subprocess or pipe cleanup remains unconfirmed after forced shutdown",
+                ));
+            }
+            std::thread::sleep(RPC_PIPE_POLL_INTERVAL.min(remaining));
+        }
+    }
+
+    /// Stop and reap immediately. Use `shutdown_gracefully` to let the server
+    /// finish its stdin-EOF persistence and resource cleanup first.
     pub fn shutdown(&mut self) -> Result<()> {
         let result = self.owner.close(true);
         self.stdout.close();
@@ -2842,13 +2983,28 @@ fn encode_rpc_json_line(payload: &Value) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-fn write_rpc_bytes(stdin: &Mutex<ChildStdin>, closed: &AtomicBool, encoded: &[u8]) -> Result<()> {
-    if closed.load(Ordering::Acquire) {
-        return Err(Error::api("RPC subprocess transport is closed"));
-    }
+fn write_rpc_bytes(
+    stdin: &Mutex<Option<ChildStdin>>,
+    owner: &RpcSubprocessOwner,
+    encoded: &[u8],
+) -> Result<()> {
     let mut stdin = stdin
         .lock()
         .map_err(|_| Error::api("RPC subprocess stdin writer lock poisoned"))?;
+    // Admission is checked under the same lock as taking stdin for EOF.
+    // A late control cannot reopen or force-stop a gracefully draining child.
+    owner.ensure_open()?;
+    let stdin = stdin
+        .as_mut()
+        .ok_or_else(|| Error::api("RPC subprocess stdin is closed"))?;
+    let result = write_open_rpc_bytes(stdin, &owner.closed, encoded);
+    if result.is_err() {
+        let _ = owner.close(false);
+    }
+    result
+}
+
+fn write_open_rpc_bytes(stdin: &mut ChildStdin, closed: &AtomicBool, encoded: &[u8]) -> Result<()> {
     let mut written = 0;
     while written < encoded.len() {
         if closed.load(Ordering::Acquire) {

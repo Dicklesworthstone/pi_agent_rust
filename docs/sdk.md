@@ -803,10 +803,13 @@ fn main() -> pi::sdk::Result<()> {
 
 `SessionTransport::shutdown()` is asynchronous for both backends. Await it to
 flush pending in-process session writes and stop that session's background jobs,
-hub services, extensions, and MCP transports. Subprocess transports stop and reap
-their owned process and join its pipe workers. Cleanup continues across independent
-resource families after a persistence or resource error, and the final result
-reports those failures.
+hub services, extensions, and MCP transports. Subprocess transports close stdin so
+Pi can finish accepted work, save pending session state, and stop its services.
+The SDK continues draining stdout and waits up to 30 seconds for a successful
+process exit. A nonzero exit or expired grace period returns an error. The SDK
+then stops remaining owned descendants and joins its pipe workers. If it cannot
+confirm process and pipe cleanup within another five seconds, it returns an error
+and keeps a background worker responsible for the outstanding cleanup.
 
 Once shutdown starts, the adapter becomes `SessionTransport::Closed`; prompt,
 state, and model methods reject further use, and `as_in_process_mut()` /
@@ -814,7 +817,9 @@ state, and model methods reject further use, and `as_in_process_mut()` /
 without repeating cleanup. Keep polling the first shutdown future: dropping it
 leaves the adapter closed and records that completion is unconfirmed, so a later
 shutdown cannot silently turn an interrupted cleanup into success. Direct
-`RpcTransportClient::shutdown()` remains synchronous.
+subprocess clients can select their grace period with
+`client.shutdown_gracefully(timeout).await`, which consumes the client.
+`RpcTransportClient::shutdown()` remains the synchronous immediate-stop method.
 
 ## Native Project Memory Synchronization
 

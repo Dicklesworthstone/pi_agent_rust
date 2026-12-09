@@ -954,6 +954,132 @@ fn rpc_fixture_process_status(pid: u32) -> Option<sysinfo::ProcessStatus> {
 
 #[cfg(unix)]
 #[test]
+fn sdk_unified_rpc_shutdown_closes_stdin_drains_output_and_waits_for_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = r#"
+IFS= read -r change || exit 1
+printf '{"type":"response","id":"rpc-1","command":"set_session_name","success":true}\n'
+while IFS= read -r extra; do exit 2; done
+# Greater than the pipe and SDK reader queue. A host waiting on the child
+# without consuming stdout cannot reach the save.
+i=0
+while [ "$i" -lt 6000 ]; do
+  printf '{"type":"final_update","sequence":%s,"message":"flushing pending work"}\n' "$i"
+  i=$((i+1))
+done
+printf '%s\n' "$change" > saved.json
+# Root exit is the shutdown receipt. This descendant retains stdout.
+sleep 60 </dev/null &
+printf '%s\n' "$!" > descendant
+exit 0
+"#;
+    let mut client = rpc_pipe_fixture(script, Some(directory.path().to_path_buf()));
+    let control = client.control_handle();
+    futures::executor::block_on(client.set_session_name("pending save")).unwrap();
+    let mut transport = sdk::SessionTransport::RpcSubprocess(client);
+    futures::executor::block_on(transport.shutdown()).expect("successful EOF cleanup");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("saved.json")).expect("child completed its save"),
+    )
+    .unwrap();
+    assert_eq!(
+        saved,
+        json!({"type":"set_session_name","id":"rpc-1","name":"pending save"})
+    );
+    assert!(control.abort().is_err());
+    let descendant: u32 = std::fs::read_to_string(directory.path().join("descendant"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_for_rpc_fixture_exit(descendant);
+    futures::executor::block_on(transport.shutdown()).expect("retained success");
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_unified_rpc_shutdown_retains_unsuccessful_eof_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = rpc_pipe_fixture(
+        "while IFS= read -r input; do :; done; printf 'attempt\\n' >> attempts; exit 23",
+        Some(directory.path().to_path_buf()),
+    );
+    let mut transport = sdk::SessionTransport::RpcSubprocess(client);
+    let error = futures::executor::block_on(transport.shutdown())
+        .expect_err("failed EOF cleanup must be visible")
+        .to_string();
+    assert!(error.contains("23"), "{error}");
+    assert_eq!(
+        futures::executor::block_on(transport.shutdown())
+            .unwrap_err()
+            .to_string(),
+        error
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("attempts")).unwrap(),
+        "attempt\n"
+    );
+}
+
+#[cfg(unix)]
+fn wait_for_rpc_fixture_exit(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rpc_fixture_process_status(pid).is_some_and(|status| {
+        !matches!(
+            status,
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        )
+    }) {
+        assert!(std::time::Instant::now() < deadline, "PID {pid} survived");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_rpc_shutdown_forces_cleanup_on_timeout_or_abandoned_future() {
+    for abandon in [false, true] {
+        let script = r#"
+IFS= read -r probe || exit 1
+printf '{"type":"response","id":"rpc-1","command":"probe","success":true,"data":%s}\n' "$$"
+while IFS= read -r input; do :; done
+exec sleep 60
+"#;
+        let mut client = rpc_pipe_fixture(script, None);
+        let pid = futures::executor::block_on(client.request("probe", serde_json::Map::new()))
+            .unwrap()
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .unwrap();
+        let control = client.control_handle();
+        if abandon {
+            let mut transport = sdk::SessionTransport::RpcSubprocess(client);
+            let shutdown = Box::pin(transport.shutdown());
+            match futures::executor::block_on(futures::future::select(
+                shutdown,
+                futures::future::ready(()),
+            )) {
+                futures::future::Either::Right(((), pending)) => drop(pending),
+                futures::future::Either::Left((result, _)) => {
+                    panic!("shutdown did not yield while the child was live: {result:?}");
+                }
+            }
+            let error = futures::executor::block_on(transport.shutdown()).unwrap_err();
+            assert!(error.to_string().contains("unconfirmed"), "{error}");
+        } else {
+            let error = futures::executor::block_on(
+                client.shutdown_gracefully(std::time::Duration::ZERO),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{error}");
+        }
+        assert!(control.abort().is_err());
+        wait_for_rpc_fixture_exit(pid);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn sdk_rpc_shutdown_and_drop_stop_live_and_reaped_root_descendants() {
     for root_exits in [false, true] {
         for explicit_shutdown in [false, true] {
