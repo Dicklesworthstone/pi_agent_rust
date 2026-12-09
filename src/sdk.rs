@@ -2737,7 +2737,13 @@ impl RpcTransportClient {
     /// future requests forced cleanup, and a worker retains the child and pipes
     /// through reap. This method consumes the client.
     pub async fn shutdown_gracefully(mut self, timeout: Duration) -> Result<()> {
-        let mut operation = RpcOperation::new(&self.owner)?;
+        // Terminal cleanup also owns a transport already closed by a dropped
+        // request. Skipping its worker would run the client's blocking Drop
+        // on the caller's executor while the previous reap is still pending.
+        let mut operation = RpcOperation {
+            owner: Arc::clone(&self.owner),
+            finished: false,
+        };
         self.owner.input_sealed.store(true, Ordering::Release);
         let started = std::time::Instant::now();
         let (completed, completion) = futures::channel::oneshot::channel();
@@ -6133,6 +6139,41 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
                 cwd,
             })
             .expect("spawn Bash protocol fixture")
+        }
+
+        #[test]
+        fn shutdown_after_interrupted_request_yields_until_pipe_cleanup() {
+            let mut client = bridge("IFS= read -r frame; exec sleep 60", None);
+            let control = client.control_handle();
+            run_async(async {
+                let mut request = Box::pin(client.request("probe", Map::new()));
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                drop(request);
+            });
+            assert!(control.abort().is_err());
+
+            // Keep the real reader join pending until our executor can run
+            // its next step, like a pipe whose final handle is held elsewhere.
+            // The timeout ensures a synchronous-join regression fails cleanly.
+            let reader = client.reader_worker.take().unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            client.reader_worker = Some(std::thread::spawn(move || {
+                reader.join().expect("real subprocess reader");
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+            }));
+            let mut transport = SessionTransport::RpcSubprocess(client);
+            let error = run_async(async {
+                let mut shutdown = Box::pin(transport.shutdown());
+                assert!(
+                    futures::poll!(shutdown.as_mut()).is_pending(),
+                    "the executor must remain available to release the pipe"
+                );
+                release.send(()).expect("pipe cleanup still pending");
+                shutdown.await.unwrap_err().to_string()
+            });
+            assert!(error.contains("graceful shutdown was interrupted"), "{error}");
+            let repeated = run_async(transport.shutdown()).unwrap_err();
+            assert_eq!(repeated.to_string(), error);
         }
 
         #[test]
