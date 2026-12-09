@@ -354,9 +354,10 @@ impl LspClient {
         Self::lock(&self.diagnostics).clone()
     }
 
-    pub(in crate::lsp) async fn push_code_action_diagnostics(
+    pub(in crate::lsp) async fn cached_code_action_diagnostics(
         &self,
         uri: &str,
+        wait_for_replacement: bool,
         timeout: Duration,
     ) -> Result<Vec<Value>> {
         let budget = request::RequestBudget::new(timeout);
@@ -380,7 +381,7 @@ impl LspClient {
                 if let Some(report) = Self::lock(&self.diagnostics).get(uri) {
                     return Ok(report.clone());
                 }
-                if !document.has_pushed_diagnostics {
+                if !wait_for_replacement || !document.has_pushed_diagnostics {
                     return Ok(Vec::new());
                 }
             }

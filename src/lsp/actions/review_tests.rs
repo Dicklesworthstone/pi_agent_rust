@@ -543,6 +543,16 @@ fn action_review_explicit_empty_and_unchanged_diagnostic_reports_remain_valid() 
                 usize::from(mode == "review-pull")
             );
         }
+        let cached = run(
+            &tool,
+            &runtime,
+            json!({"action":"code_actions","file":"source.lspfixture","only":["refactor.inline"]}),
+        )
+        .unwrap()
+        .details
+        .unwrap();
+        assert_eq!(cached["diagnosticsSource"], "cache");
+        assert_eq!(cached["diagnosticCount"], usize::from(mode == "review-pull"));
         let calls = requests(temp.path());
         let pulls: Vec<_> = calls
             .iter()
@@ -704,6 +714,109 @@ fn action_review_waits_for_replacement_push_after_a_dependency_changes() {
         !methods(temp.path())
             .iter()
             .any(|method| method == "textDocument/diagnostic")
+    );
+}
+
+#[test]
+fn refactoring_only_actions_reach_a_server_that_does_not_repeat_its_push() {
+    let temp = tempfile::tempdir().unwrap();
+    let Some(tool) = fixture(temp.path(), "review-push-once") else {
+        return;
+    };
+    let runtime = runtime();
+    let sibling = temp
+        .path()
+        .join("sibling.lspfixture")
+        .canonicalize()
+        .unwrap();
+    runtime.block_on(tool.synced(&sibling)).unwrap();
+    let initial = run(
+        &tool,
+        &runtime,
+        json!({"action":"diagnostics","file":"source.lspfixture","timeout":5}),
+    )
+    .unwrap()
+    .details
+    .unwrap();
+    assert_eq!(initial["diagnostics"][0]["message"], "old");
+    let fresh = run(
+        &tool,
+        &runtime,
+        json!({"action":"code_actions","file":"source.lspfixture","timeout":5,
+            "only":["refactor.extract"]}),
+    )
+    .unwrap()
+    .details
+    .unwrap();
+    assert_eq!(fresh["diagnosticCount"], 1);
+    assert_eq!(fresh["count"], 1);
+
+    std::fs::write(sibling, "changed\n").unwrap();
+
+    let listing = run(
+        &tool,
+        &runtime,
+        json!({"action":"code_actions","file":"source.lspfixture","timeout":5,
+            "only":["refactor","source.organizeImports"]}),
+    )
+    .unwrap()
+    .details
+    .unwrap();
+    assert_eq!(listing["diagnosticCount"], 0);
+    assert_eq!(listing["actions"][0]["title"], "Extract selection");
+    assert_eq!(listing["actions"][1]["title"], "Organize imports");
+
+    // The independent listing did not turn the missing report into a known
+    // empty one. A mixed request must still wait, never dispatch a stale fix.
+    let missing = run(
+        &tool,
+        &runtime,
+        json!({"action":"code_actions","file":"source.lspfixture","timeout":1,
+            "only":["refactor.extract","quickfix"]}),
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("LSP_TIMEOUT"), "{missing}");
+    assert_eq!(
+        methods(temp.path())
+            .iter()
+            .filter(|method| *method == "textDocument/codeAction")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_failing_pull_provider_can_still_compute_an_independent_refactor() {
+    let temp = tempfile::tempdir().unwrap();
+    let Some(tool) = fixture(temp.path(), "review-pull-refactor") else {
+        return;
+    };
+    let runtime = runtime();
+    let request = |only: &str| {
+        run(
+            &tool,
+            &runtime,
+            json!({"action":"code_actions","file":"source.lspfixture","timeout":5,"only":[only]}),
+        )
+    };
+    let failure = request("quickfix").unwrap_err();
+    assert!(failure.to_string().contains("diagnostic computation failed"));
+    let listing = request("refactor.rewrite").unwrap().details.unwrap();
+    assert_eq!(listing["diagnosticsSource"], "cache");
+    assert_eq!(listing["diagnosticCount"], 0);
+    assert_eq!(listing["actions"][0]["title"], "Rewrite selection");
+    let calls = methods(temp.path());
+    assert_eq!(
+        calls.iter()
+            .filter(|m| *m == "textDocument/diagnostic")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls.iter()
+            .filter(|m| *m == "textDocument/codeAction")
+            .count(),
+        1
     );
 }
 
