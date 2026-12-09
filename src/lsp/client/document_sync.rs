@@ -440,6 +440,7 @@ impl LspClient {
                 opened: policy.open_close,
                 push_generation: 0,
                 diagnostic_context_stale: false,
+                has_pushed_diagnostics: false,
             },
             evicted,
             notifications: JsonRpcClient::prepare_notifications(notifications),
@@ -519,7 +520,12 @@ impl LspClient {
         }
         // Once admission succeeds, publish before checking cancellation again:
         // the server may receive this transaction even if its owner is dropped.
-        let plan = prepared.take().expect("admitted document transaction");
+        let mut plan = prepared.take().expect("admitted document transaction");
+        // Look at the live document after admission. A push may have been
+        // accepted while the prepared notifications waited for queue space.
+        plan.document.has_pushed_diagnostics = docs.get(&uri).is_some_and(|prior| {
+            prior.language_id == plan.document.language_id && prior.has_pushed_diagnostics
+        });
         if let Some(retained) = retained {
             retained.insert(uri.clone(), plan.document.clone());
         }
@@ -727,6 +733,7 @@ impl LspClient {
             }
         }
         if let Some(doc) = docs.get_mut(&uri) {
+            doc.has_pushed_diagnostics = true;
             doc.push_generation = doc.push_generation.saturating_add(1);
         }
         Self::lock(&self.diagnostics).insert(uri, diagnostics.clone());

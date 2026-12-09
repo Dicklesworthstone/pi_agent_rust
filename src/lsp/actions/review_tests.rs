@@ -669,6 +669,45 @@ fn action_review_push_only_servers_keep_cached_context_without_pulling() {
 }
 
 #[test]
+fn action_review_waits_for_replacement_push_after_a_dependency_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let Some(tool) = fixture(temp.path(), "review-push-refresh") else {
+        return;
+    };
+    let runtime = runtime();
+    let sibling = temp
+        .path()
+        .join("sibling.lspfixture")
+        .canonicalize()
+        .unwrap();
+    runtime.block_on(tool.synced(&sibling)).unwrap();
+    let initial = run(
+        &tool,
+        &runtime,
+        json!({"action":"diagnostics","file":"source.lspfixture","timeout":5}),
+    )
+    .unwrap()
+    .details
+    .unwrap();
+    assert_eq!(initial["diagnostics"][0]["message"], "old");
+
+    std::fs::write(&sibling, "changed\n").unwrap();
+    let listing = review_listing(&tool, &runtime);
+    assert_eq!(listing["diagnosticCount"], 1);
+    assert_eq!(listing["actions"][0]["title"], "changed");
+
+    std::fs::write(&sibling, "clean\n").unwrap();
+    let clean = review_listing(&tool, &runtime);
+    assert_eq!(clean["diagnosticCount"], 0);
+    assert_eq!(clean["count"], 0);
+    assert!(
+        !methods(temp.path())
+            .iter()
+            .any(|method| method == "textDocument/diagnostic")
+    );
+}
+
+#[test]
 fn action_review_failed_refresh_never_reuses_cached_diagnostics_or_action_handles() {
     for mode in ["review-pull-error-after", "review-pull-malformed-after"] {
         let temp = tempfile::tempdir().unwrap();

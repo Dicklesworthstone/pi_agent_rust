@@ -660,12 +660,12 @@ impl LspTool {
                     .document_diagnostics(&uri, std::time::Duration::ZERO)
                     .await?
             } else {
-                entry
+                let report = entry
                     .client
-                    .diagnostics_snapshot()
-                    .get(&uri)
-                    .cloned()
-                    .unwrap_or_default()
+                    .push_code_action_diagnostics(&uri, budget.remaining()?)
+                    .await?;
+                snapshot.verify_request_source(&entry)?;
+                report
             };
             let diagnostic_count = diagnostics.len();
             let mut context = json!({"diagnostics":diagnostics,"triggerKind":1});
