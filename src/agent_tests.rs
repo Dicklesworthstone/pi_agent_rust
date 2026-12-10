@@ -2621,6 +2621,154 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_stream_rule_reload_errors_preserve_input_and_allow_continuation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for save_enabled in [false, true] {
+                for entry in [
+                    NativeEffectEntry::Text,
+                    NativeEffectEntry::Content,
+                    NativeEffectEntry::Custom,
+                ] {
+                    let directory = tempfile::tempdir().expect("session directory");
+                    let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                    session.save_enabled = save_enabled;
+                    session
+                        .session
+                        .try_lock()
+                        .expect("session")
+                        .set_autosave_durability_mode(
+                            crate::session::AutosaveDurabilityMode::Strict,
+                        );
+                    let global = directory.path().join("global");
+                    std::fs::create_dir_all(&global).expect("global directory");
+                    session
+                        .agent
+                        .set_stream_rule_source(crate::stream_rules::StreamRuleSource::new(
+                            directory.path().to_path_buf(),
+                            global.clone(),
+                            false,
+                        ))
+                        .expect("valid initial rule source");
+                    let before = session.agent.messages().to_vec();
+                    let file = global.join("stream-rules.json");
+                    std::fs::write(&file, "{ broken").expect("invalid rule replacement");
+                    let original_error = session
+                        .agent
+                        .stream_rule_source
+                        .as_ref()
+                        .expect("configured rule source")
+                        .load()
+                        .expect_err("malformed replacement must be refused")
+                        .to_string();
+
+                    let error =
+                        run_native_effect_turn(&mut session, entry, None, Arc::new(|_| {}))
+                            .await
+                            .expect_err("native finalization must return the rule error");
+                    assert_eq!(
+                        error.to_string(),
+                        original_error,
+                        "{entry:?}, {save_enabled}"
+                    );
+                    assert!(provider.calls().lock().expect("calls").is_empty());
+                    session
+                        .ensure_provider_reentry_allowed()
+                        .expect("configuration refusal is not uncertain persistence");
+                    assert!(session.agent.turn_checkpoint.is_none());
+                    assert_eq!(
+                        serde_json::to_value(session.agent.messages()).expect("live history"),
+                        serde_json::to_value(&before).expect("original history")
+                    );
+                    let (accepted, path) = {
+                        let stored = session.session.try_lock().expect("saved input");
+                        (stored.to_messages_for_current_path(), stored.path.clone())
+                    };
+                    assert_eq!(accepted.len(), before.len() + 1);
+                    assert_eq!(
+                        serde_json::to_value(&accepted[..before.len()]).expect("retained history"),
+                        serde_json::to_value(&before).expect("original history")
+                    );
+                    let prompt = accepted.last().expect("admitted prompt");
+                    match entry {
+                        NativeEffectEntry::Text => assert_user_text(prompt, "Write the file"),
+                        NativeEffectEntry::Content => assert!(matches!(
+                            prompt,
+                            Message::User(UserMessage {
+                                content: UserContent::Blocks(blocks),
+                                ..
+                            }) if matches!(blocks.as_slice(), [ContentBlock::Text(text)]
+                                if text.text == "Write the file")
+                        )),
+                        NativeEffectEntry::Custom => assert!(matches!(
+                            prompt,
+                            Message::Custom(custom) if custom.content == "Write the file"
+                        )),
+                        NativeEffectEntry::Continue => unreachable!("only initial entries"),
+                    }
+                    let prompt = serde_json::to_value(prompt).expect("admitted prompt");
+                    if save_enabled {
+                        let path = path.as_ref().expect("saved session path");
+                        let reopened = Session::open(path.to_string_lossy().as_ref())
+                            .await
+                            .expect("reopen after rule refusal");
+                        assert_eq!(
+                            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                            serde_json::to_value(&accepted).unwrap()
+                        );
+                    }
+
+                    std::fs::write(&file, r#"{"version":1,"rules":[]}"#)
+                        .expect("repair the configuration");
+                    session
+                        .run_continue_with_abort(None, |_| {})
+                        .await
+                        .expect("continue the already-admitted input after repairing rules");
+                    {
+                        let calls = provider.calls();
+                        let calls = calls.lock().expect("calls");
+                        assert_eq!(calls.len(), 1);
+                        assert_eq!(
+                            calls[0]
+                                .messages
+                                .iter()
+                                .filter(|message| serde_json::to_value(message).unwrap() == prompt)
+                                .count(),
+                            1,
+                            "recovery must send the admitted input exactly once"
+                        );
+                    }
+                    let completed = session
+                        .session
+                        .try_lock()
+                        .expect("completed session")
+                        .to_messages_for_current_path();
+                    assert_eq!(completed.len(), accepted.len() + 1);
+                    assert_eq!(
+                        serde_json::to_value(&completed[..accepted.len()]).unwrap(),
+                        serde_json::to_value(&accepted).unwrap()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(session.agent.messages()).unwrap(),
+                        serde_json::to_value(&completed).unwrap()
+                    );
+                    if save_enabled {
+                        let path = path.as_ref().expect("saved session path");
+                        let reopened = Session::open(path.to_string_lossy().as_ref())
+                            .await
+                            .expect("reopen after successful continuation");
+                        assert_eq!(
+                            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                            serde_json::to_value(&completed).unwrap()
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn stream_rule_source_reloads_at_authored_follow_up_boundaries() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {

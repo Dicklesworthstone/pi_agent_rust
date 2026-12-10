@@ -30452,13 +30452,14 @@ impl AgentSession {
         run_failed: bool,
         run_incomplete: bool,
     ) -> Result<()> {
-        // Turns a mid-run checkpoint saved are already in the session.
+        // Mid-run checkpoints have already accepted messages below their cursor.
+        // Input persistence can precede a loop-entry validation failure, so its
+        // reserved boundary may exceed the still-unmodified live history.
         let start_len = self
             .agent
             .disarm_turn_checkpoint()
-            .map_or(start_len, |cursor| {
-                cursor.clamp(start_len, self.agent.messages().len().max(start_len))
-            });
+            .map_or(start_len, |cursor| cursor.max(start_len))
+            .min(self.agent.messages().len());
         let mut new_messages = self.agent.messages()[start_len..]
             .iter()
             .cloned()
