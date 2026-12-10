@@ -1225,12 +1225,7 @@ pub(super) fn install(
                     }
                     mutate(&op, &resolved, &args, target.as_deref())
                 };
-                run().map_err(|error| {
-                    rquickjs::Error::new_loading_message(
-                        &path,
-                        format!("persistent storage {op}: {error}"),
-                    )
-                })
+                run().map_err(|error| filesystem_error(&ctx, &path, &op, &error))
             }
         }),
     )?;

@@ -13471,6 +13471,9 @@ export const constants = Object.freeze({
   W_OK: 2,
   X_OK: 1,
   F_OK: 0,
+  COPYFILE_EXCL: 1,
+  COPYFILE_FICLONE: 2,
+  COPYFILE_FICLONE_FORCE: 4,
   O_RDONLY: 0,
   O_WRONLY: 1,
   O_RDWR: 2,
@@ -14982,8 +14985,33 @@ export function rmSync(path, opts) {
   }
   throw new Error(`ENOENT: no such file or directory, rm '${String(path ?? "")}'`);
 }
-export function copyFileSync(src, dest, _mode) {
-  writeFileSync(dest, readFileSync(src));
+function copyFileFlags(mode) {
+  const flags = mode ?? 0;
+  if (typeof flags !== "number") {
+    const error = new TypeError("copyFile mode must be an integer flag mask");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+  if (!Number.isInteger(flags) || flags < 0 || flags > 7) {
+    const error = new RangeError("copyFile mode must contain only COPYFILE flags");
+    error.code = "ERR_OUT_OF_RANGE";
+    throw error;
+  }
+  if ((flags & constants.COPYFILE_FICLONE_FORCE) !== 0) {
+    const error = new Error("copyFile forced reflinks are unavailable in PiJS");
+    error.code = "ENOTSUP";
+    throw error;
+  }
+  return flags;
+}
+export function copyFileSync(src, dest, mode = 0) {
+  const flags = copyFileFlags(mode);
+  // Optional FICLONE permits this byte-copy fallback. EXCL must reach the
+  // existing exclusive open directly: checking existence first would race
+  // persistent storage writers and could follow a dangling destination link.
+  writeFileSync(dest, readFileSync(src), {
+    flag: (flags & constants.COPYFILE_EXCL) !== 0 ? "wx" : "w",
+  });
 }
 export function renameSync(oldPath, newPath) {
   const src = __pi_vfs.resolvePathForWrite(oldPath, false);
@@ -16188,6 +16216,7 @@ function makeFileHandle(fd) {
 }
 
 export const promises = {
+  constants,
   access: async (path, mode) => accessSync(path, mode),
   mkdir: async (path, opts) => mkdirSync(path, opts),
   mkdtemp: async (prefix, _opts) => {
@@ -16206,11 +16235,39 @@ export const promises = {
   rm: async (path, opts) => rmSync(path, opts),
   rename: async (oldPath, newPath) => renameSync(oldPath, newPath),
   copyFile: async (src, dest, mode) => copyFileSync(src, dest, mode),
-  cp: async (src, dest, opts) => {
-    if (opts && opts.recursive) {
+  cp: async (src, dest, opts = {}) => {
+    if (opts === null || typeof opts !== "object") {
+      const error = new TypeError("cp options must be an object");
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    if (opts.recursive) {
       throw new Error("node:fs.promises.cp recursive copy is not supported in PiJS");
     }
-    return copyFileSync(src, dest);
+    const flags = copyFileFlags(opts.mode);
+    const forceOption = opts.force, errorOnExistOption = opts.errorOnExist;
+    const force = forceOption === undefined ? true : forceOption;
+    const errorOnExist = errorOnExistOption === undefined ? false : errorOnExistOption;
+    if (typeof force !== "boolean" || typeof errorOnExist !== "boolean") {
+      const error = new TypeError("cp force and errorOnExist must be booleans");
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    try {
+      return copyFileSync(src, dest, flags | (force ? 0 : constants.COPYFILE_EXCL));
+    } catch (error) {
+      if (force || error?.code !== "EEXIST") throw error;
+      if (errorOnExist) {
+        const exists = new Error("cp destination already exists");
+        exists.code = "ERR_FS_CP_EEXIST";
+        exists.cause = error;
+        throw exists;
+      }
+      // This limited cp wrapper preserves an explicit no-overwrite mode even
+      // though Node's full cp gives force precedence over COPYFILE_EXCL.
+      if ((flags & constants.COPYFILE_EXCL) !== 0) throw error;
+      return undefined;
+    }
   },
   appendFile: async (path, data, opts) => appendFileSync(promiseFileTarget(path), data, opts),
   open: async (path, flags = "r", mode) => makeFileHandle(openSync(path, flags, mode)),
@@ -16230,6 +16287,7 @@ export default { constants, existsSync, readFileSync, appendFileSync, writeFileS
         compressed_js_literal!(r"
 import fs from 'node:fs';
 
+export const constants = fs.constants;
 export async function access(path, mode) { return fs.promises.access(path, mode); }
 export async function mkdir(path, opts) { return fs.promises.mkdir(path, opts); }
 export async function mkdtemp(prefix, opts) { return fs.promises.mkdtemp(prefix, opts); }
@@ -16244,15 +16302,9 @@ export async function realpath(path, opts) { return fs.promises.realpath(path, o
 export async function readdir(path, opts) { return fs.promises.readdir(path, opts); }
 export async function rm(path, opts) { return fs.promises.rm(path, opts); }
 export async function lstat(path) { return fs.promises.lstat(path); }
-export async function copyFile(src, dest) { return fs.promises.copyFile(src, dest); }
+export async function copyFile(src, dest, mode) { return fs.promises.copyFile(src, dest, mode); }
 export async function cp(src, dest, opts = {}) {
-  if (typeof fs.promises.cp === 'function') {
-    return fs.promises.cp(src, dest, opts);
-  }
-  if (opts && opts.recursive) {
-    throw new Error('node:fs/promises.cp recursive copy is not supported in PiJS');
-  }
-  return fs.promises.copyFile(src, dest);
+  return fs.promises.cp(src, dest, opts);
 }
 export async function rename(oldPath, newPath) { return fs.promises.rename(oldPath, newPath); }
 export async function chmod(path, mode) { return fs.promises.chmod(path, mode); }
@@ -16261,7 +16313,7 @@ export async function utimes(path, atime, mtime) { return fs.promises.utimes(pat
 export async function appendFile(path, data, opts) { return fs.promises.appendFile(path, data, opts); }
 export async function open(path, flags, mode) { return fs.promises.open(path, flags, mode); }
 export async function truncate(path, len) { return fs.promises.truncate(path, len); }
-export default { access, mkdir, mkdtemp, readFile, writeFile, unlink, readlink, symlink, rmdir, stat, lstat, realpath, readdir, rm, copyFile, cp, rename, chmod, chown, utimes, appendFile, open, truncate };
+export default { constants, access, mkdir, mkdtemp, readFile, writeFile, unlink, readlink, symlink, rmdir, stat, lstat, realpath, readdir, rm, copyFile, cp, rename, chmod, chown, utimes, appendFile, open, truncate };
 ")
         .trim()
         .to_string(),
@@ -55205,6 +55257,248 @@ globalThis.fsWriteProgress = { done: false };
             assert_eq!(result["failedOpenDenied"], json!(true));
             assert_eq!(result["failedOpenDidNotCreate"], json!(true));
             assert_eq!(result["failedOpenEvents"], json!(1));
+        });
+    }
+
+    #[test]
+    fn pijs_fs_copy_file_flags_preserve_destinations_across_apis() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+check(fs.constants.COPYFILE_EXCL === 1 && fs.constants.COPYFILE_FICLONE === 2 &&
+    fs.constants.COPYFILE_FICLONE_FORCE === 4, 'copy flags are available to extension callers');
+check(fs.promises.constants === fs.constants && promised.constants === fs.constants &&
+    promised.default.constants === fs.constants, 'both promise surfaces share the immutable file constants');
+for (const api of ['sync', 'callback', 'embedded', 'module']) {
+    const copy = (source, destination, mode) => api === 'sync'
+        ? Promise.resolve().then(() => fs.copyFileSync(source, destination, mode))
+        : api === 'callback' ? new Promise((resolve, reject) =>
+            fs.copyFile(source, destination, mode, error => error ? reject(error) : resolve()))
+        : api === 'embedded' ? fs.promises.copyFile(source, destination, mode)
+        : promised.copyFile(source, destination, mode);
+    const root = '/tmp/copy-file-' + api;
+    const source = root + '/source', destination = root + '/existing';
+    const bytes = new Uint8Array([0, 255, 10, 128, 65]);
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(source, bytes);
+    fs.writeFileSync(destination, 'retained caller data');
+    const exclusive = await settle(copy(source, destination, fs.constants.COPYFILE_EXCL), api + ' exclusive copy');
+    check(!exclusive.ok && exclusive.error.code === 'EEXIST' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' exclusive copy refuses to overwrite existing caller data');
+    check(fs.readFileSync(source, 'hex') === '00ff0a8041', api + ' failed copy preserves the source');
+    check(await success(copy(source, root + '/new', fs.constants.COPYFILE_EXCL), api + ' exclusive creation') === undefined &&
+        fs.readFileSync(root + '/new', 'hex') === '00ff0a8041', api + ' exclusive copy creates a missing binary destination');
+    check(await success(copy(source, root + '/clone', fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE),
+        api + ' optional reflink fallback') === undefined && fs.readFileSync(root + '/clone', 'hex') === '00ff0a8041',
+        api + ' optional reflink permits a byte-copy fallback with exclusive creation');
+    check(await success(copy(source, destination), api + ' normal overwrite') === undefined &&
+        fs.readFileSync(destination, 'hex') === '00ff0a8041', api + ' ordinary copying still replaces an existing destination');
+    const target = root + '/link-target', link = root + '/dangling';
+    fs.symlinkSync(target, link);
+    const dangling = await settle(copy(source, link, fs.constants.COPYFILE_EXCL), api + ' dangling destination');
+    check(!dangling.ok && dangling.error.code === 'EEXIST' && fs.lstatSync(link).isSymbolicLink() && !fs.existsSync(target),
+        api + ' exclusive copy refuses a dangling destination link without creating its target');
+    await success(copy(source, link), api + ' normal linked destination');
+    check(fs.lstatSync(link).isSymbolicLink() && fs.readFileSync(target, 'hex') === '00ff0a8041',
+        api + ' ordinary copying retains destination-link behavior');
+    fs.writeFileSync(destination, 'retained caller data');
+    const missing = await settle(copy(root + '/missing', destination), api + ' missing source');
+    check(!missing.ok && missing.error.code === 'ENOENT' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' source-read failure cannot truncate an existing destination');
+    let sourceReads = 0;
+    const observedSource = { toString() { sourceReads++; return source; } };
+    for (const mode of ['1', {}, -1, 8, 0.5]) {
+        const invalid = await settle(copy(observedSource, destination, mode), api + ' invalid copy flag');
+        const code = typeof mode === 'number' ? 'ERR_OUT_OF_RANGE' : 'ERR_INVALID_ARG_TYPE';
+        check(!invalid.ok && invalid.error.code === code && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid flags fail before path access or mutation');
+    }
+    for (const mode of [fs.constants.COPYFILE_FICLONE_FORCE, fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL]) {
+        const forced = await settle(copy(observedSource, destination, mode), api + ' forced reflink');
+        check(!forced.ok && forced.error.code === 'ENOTSUP' && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' an unavailable forced reflink cannot fabricate success or overwrite data');
+    }
+}
+return checks;
+",
+            62,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_nonrecursive_cp_preserves_requested_no_overwrite() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+for (const api of ['embedded', 'module']) {
+    const copy = (source, destination, options) => api === 'embedded'
+        ? fs.promises.cp(source, destination, options) : promised.cp(source, destination, options);
+    const root = '/tmp/cp-file-' + api, source = root + '/source', destination = root + '/existing';
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(source, new Uint8Array([0, 255, 10, 128, 65]));
+    fs.writeFileSync(destination, 'retained caller data');
+    check(await success(copy(source, destination, { force: false }), api + ' skip existing') === undefined &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' force false skips an existing destination without replacing it');
+    const exists = await settle(copy(source, destination, { force: false, errorOnExist: true }), api + ' report existing');
+    check(!exists.ok && exists.error.code === 'ERR_FS_CP_EEXIST' && exists.error.cause.code === 'EEXIST' &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' errorOnExist reports refusal and retains the underlying cause');
+    const exclusive = await settle(copy(source, destination, { mode: fs.constants.COPYFILE_EXCL }), api + ' explicit exclusive mode');
+    check(!exclusive.ok && exclusive.error.code === 'EEXIST' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' PiJS never discards an explicit no-overwrite copy mode');
+    const explicitSkip = await settle(copy(source, destination, { mode: fs.constants.COPYFILE_EXCL, force: false }), api + ' explicit refusal');
+    check(!explicitSkip.ok && explicitSkip.error.code === 'EEXIST' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' implicit skip behavior cannot hide an explicit exclusive-copy failure');
+    check(await success(copy(source, root + '/new', { force: false }), api + ' create missing') === undefined &&
+        fs.readFileSync(root + '/new', 'hex') === '00ff0a8041', api + ' force false still creates a missing destination');
+    check(await success(copy(source, destination), api + ' default overwrite') === undefined &&
+        fs.readFileSync(destination, 'hex') === '00ff0a8041', api + ' ordinary cp still overwrites by default');
+    check(await success(copy(source, root + '/clone', { force: false, mode: fs.constants.COPYFILE_FICLONE }), api + ' advisory clone') === undefined &&
+        fs.readFileSync(root + '/clone', 'hex') === '00ff0a8041', api + ' cp forwards optional clone mode with atomic creation');
+    fs.writeFileSync(destination, 'retained caller data');
+    const forced = await settle(copy(source, destination, { mode: fs.constants.COPYFILE_FICLONE_FORCE }), api + ' unavailable clone');
+    check(!forced.ok && forced.error.code === 'ENOTSUP' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' cp forwards required clone failure without changing the destination');
+    const missing = await settle(copy(root + '/missing', destination, { force: false }), api + ' unreadable source');
+    check(!missing.ok && missing.error.code === 'ENOENT' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' force false propagates a source failure instead of treating it as an existing destination');
+    let sourceReads = 0;
+    const observedSource = { toString() { sourceReads++; return source; } };
+    for (const mode of ['1', {}, -1, 8, 0.5]) {
+        const invalid = await settle(copy(observedSource, destination, { mode, force: false }), api + ' invalid cp mode');
+        const code = typeof mode === 'number' ? 'ERR_OUT_OF_RANGE' : 'ERR_INVALID_ARG_TYPE';
+        check(!invalid.ok && invalid.error.code === code && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' cp validates mode before combining flag bits');
+    }
+    for (const options of [null, { force: 'false' }, { errorOnExist: 1 }]) {
+        const invalid = await settle(copy(observedSource, destination, options), api + ' invalid cp options');
+        check(!invalid.ok && invalid.error.code === 'ERR_INVALID_ARG_TYPE' && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid cp options cannot start copying');
+    }
+    const recursive = await settle(copy(observedSource, destination, { recursive: true }), api + ' unsupported recursion');
+    check(!recursive.ok && String(recursive.error).includes('recursive copy is not supported') && sourceReads === 0 &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' recursive cp remains explicitly unsupported');
+}
+return checks;
+",
+            36,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_copy_file_exclusive_preserves_persistent_host_data() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            let bytes = [0_u8, 255, 10, 128, 65];
+            std::fs::write(root.join("source.bin"), bytes).expect("write source");
+            for api in ["sync", "callback", "embedded", "module"] {
+                std::fs::write(root.join(format!("{api}-existing")), b"retained caller data")
+                    .expect("write existing destination");
+                std::fs::write(root.join(format!("{api}-overwrite")), b"replace this data")
+                    .expect("write overwrite destination");
+                if matches!(api, "embedded" | "module") {
+                    std::fs::write(root.join(format!("{api}-cp-overwrite")), b"replace this data")
+                        .expect("write cp destination");
+                }
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.copy-file".to_string(),
+            )
+            .await
+            .expect("create owner runtime");
+            runtime
+                .add_persistent_storage_root(root.clone(), "ext.copy-file")
+                .expect("grant persistent data directory");
+            runtime
+                .eval(
+                    r"
+globalThis.persistentCopy = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const promised = await import('node:fs/promises');
+    const results = [], copies = [];
+    for (const api of ['sync', 'callback', 'embedded', 'module']) {
+        const copy = (destination, mode) => api === 'sync'
+            ? Promise.resolve().then(() => fs.copyFileSync('source.bin', destination, mode))
+            : api === 'callback' ? new Promise((resolve, reject) =>
+                fs.copyFile('source.bin', destination, mode, error => error ? reject(error) : resolve()))
+            : api === 'embedded' ? fs.promises.copyFile('source.bin', destination, mode)
+            : promised.copyFile('source.bin', destination, mode);
+        let refusalCode;
+        try { await copy(api + '-existing', fs.constants.COPYFILE_EXCL); }
+        catch (error) { refusalCode = error.code; }
+        const created = await copy(api + '-new', fs.constants.COPYFILE_EXCL);
+        const overwritten = await copy(api + '-overwrite');
+        results.push({ api, refusalCode, created: created === undefined, overwritten: overwritten === undefined });
+        if (api === 'embedded' || api === 'module') {
+            const cp = api === 'embedded' ? fs.promises.cp : promised.cp;
+            const skipped = await cp('source.bin', api + '-existing', { force: false });
+            let existingCode;
+            try { await cp('source.bin', api + '-existing', { force: false, errorOnExist: true }); }
+            catch (error) { existingCode = error.code; }
+            const created = await cp('source.bin', api + '-cp-new', { force: false });
+            const overwritten = await cp('source.bin', api + '-cp-overwrite');
+            copies.push({ api, existingCode, skipped: skipped === undefined,
+                created: created === undefined, overwritten: overwritten === undefined });
+        }
+    }
+    globalThis.persistentCopy = { done: true, results, copies };
+})().catch(error => { globalThis.persistentCopy.error = String(error); });
+",
+                )
+                .await
+                .expect("exercise persistent file copying");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "persistentCopy").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            for (index, api) in ["sync", "callback", "embedded", "module"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    result["results"][index],
+                    json!({ "api": api, "refusalCode": "EEXIST", "created": true, "overwritten": true }),
+                    "{result}"
+                );
+                assert_eq!(
+                    std::fs::read(root.join(format!("{api}-existing"))).expect("read retained data"),
+                    b"retained caller data"
+                );
+                for suffix in ["new", "overwrite"] {
+                    assert_eq!(
+                        std::fs::read(root.join(format!("{api}-{suffix}"))).expect("read copied data"),
+                        bytes
+                    );
+                }
+            }
+            for (index, api) in ["embedded", "module"].into_iter().enumerate() {
+                assert_eq!(
+                    result["copies"][index],
+                    json!({ "api": api, "existingCode": "ERR_FS_CP_EEXIST", "skipped": true, "created": true, "overwritten": true }),
+                    "{result}"
+                );
+                for suffix in ["new", "overwrite"] {
+                    assert_eq!(
+                        std::fs::read(root.join(format!("{api}-cp-{suffix}")))
+                            .expect("read cp data"),
+                        bytes
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(root.join("source.bin")).expect("read original source"),
+                bytes
+            );
         });
     }
 
