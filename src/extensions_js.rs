@@ -19448,7 +19448,7 @@ function pipeline(...args) {
   return __streamPipeline(args, callback);
 }
 
-function __streamPipeline(args, callback, signal, consumeFunctionOutput = false) {
+function __streamPipeline(args, callback, signal, consumeFunctionOutput = false, endDestination = true) {
   __streamValidateSignal(signal);
   const streams = args.length === 1 && Array.isArray(args[0]) ? args[0].slice() : args;
   if (streams.length < 2) throw new Error("pipeline requires at least two streams");
@@ -19478,7 +19478,8 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       if (writable && (typeof stream.write !== "function" || typeof stream.end !== "function")) {
         throw new TypeError(`pipeline destination at index ${index} is not writable`);
       }
-      stages.push({ node: stream, readable, writable, input: stream, output: stream });
+      stages.push({ node: stream, readable, writable, input: stream, output: stream,
+        borrowed: !endDestination && !readable });
       continue;
     }
     const webReadable = typeof stream?.getReader === "function" ? stream : stream?.readable;
@@ -19492,6 +19493,7 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       stages.push({
         webReadable: readable ? webPort(webReadable, webReaders, index) : null,
         webWritable: writable ? webPort(webWritable, webWriters, index) : null,
+        borrowed: !endDestination && !readable,
       });
       continue;
     }
@@ -19508,24 +19510,26 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
   let completionValue = functionDestination ? undefined : last;
   let pendingFunctions = 0;
   const records = [];
-  const recordFor = (stream, readable, writable) => {
+  const recordFor = (stream, readable, writable, borrowed = false) => {
     const record = {
-      stream, readable, writable,
-      complete: false, closed: stream.closed === true, waitClose: false,
-      observer: null, onError: null, onClose: null,
+      stream, readable, writable, borrowed,
+      complete: borrowed, closed: stream.closed === true, waitClose: false,
+      observer: null, onError: null, onClose: null, onFinish: null,
     };
     records.push(record);
     return record;
   };
   for (const stage of stages) {
-    if (stage.node) recordFor(stage.node, stage.readable, stage.writable);
+    if (stage.node) recordFor(stage.node, stage.readable, stage.writable, stage.borrowed);
   }
   if (functionDestination) recordFor(last, false, true);
   const connections = [];
   let failure = null;
   let settingUp = true;
   let destroying = false;
+  let completing = false;
   let settled = false;
+  let releaseDestination = null;
   const unpipe = () => {
     let error = null;
     while (connections.length) {
@@ -19541,16 +19545,55 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       record.observer?.();
       if (record.onError) record.stream.removeListener("error", record.onError);
       if (record.onClose) record.stream.removeListener("close", record.onClose);
+      if (record.onFinish) record.stream.removeListener("finish", record.onFinish);
     }
   };
   const maybeComplete = () => {
-    if (settled || settingUp || destroying || pendingFunctions > 0) return;
+    if (settled || settingUp || destroying || completing || pendingFunctions > 0) return;
     if (failure) {
       if (records.some(record => record.waitClose && !record.closed && record.stream.closed !== true)) return;
     } else {
       if (records.some(record => !record.complete)) return;
-      const error = unpipe();
-      if (error) { fail(error); return; }
+      let cleanupError = null;
+      // Foreign unpipe/release hooks can emit close and start asynchronous
+      // destruction before returning. Keep their nested completion checks
+      // behind the entire cleanup operation, even if fail() runs inside it.
+      completing = true;
+      try {
+        cleanupError = unpipe();
+        if (!cleanupError && !failure) {
+          const retired = records.find(record => record.borrowed && (record.stream.errored ||
+            record.stream.destroyed || record.stream.closed || record.stream.writableEnded ||
+            __streamWriteComplete(record.stream)));
+          if (retired) {
+            // An asynchronous destroy publishes its state before error/close.
+            // Do not acknowledge success while the borrowed owner is retiring.
+            cleanupError = retired.stream.errored || __streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination is no longer writable");
+          } else if (releaseDestination) {
+            // A borrowed Web writer stays locked until every upstream cleanup
+            // succeeds. Releasing it at input EOF would abandon late failures.
+            const release = releaseDestination;
+            releaseDestination = null;
+            // A foreign unpipe hook can synchronously error a Web stream;
+            // its writer.closed rejection is observed in the next microtask.
+            // Retain ownership until that already-queued failure can win.
+            __streamQueueMicrotask(() => {
+              let releaseError = null;
+              try { if (!failure) release(); }
+              catch (error) { releaseError = __streamToError(error); }
+              completing = false;
+              if (releaseError) fail(releaseError);
+              maybeComplete();
+            });
+            return;
+          }
+        }
+      } catch (error) {
+        cleanupError = __streamToError(error);
+      }
+      completing = false;
+      if (cleanupError) { fail(cleanupError); maybeComplete(); return; }
+      if (failure) { maybeComplete(); return; }
     }
     settled = true;
     // Function stages share one lifetime, including pipelines with no caller
@@ -19601,13 +19644,24 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
     record.onError = (error) => { if (!deferFunctionReturn(record, error)) fail(error); };
     record.onClose = () => {
       record.closed = true;
+      if (record.borrowed && !failure) {
+        fail(record.stream.errored || __streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination closed during pipeline"));
+        return;
+      }
       if (record.deferredError && record.consumerFunction.complete) finishFunction(record.consumerFunction);
       maybeComplete();
     };
     record.stream.on("error", record.onError);
     record.stream.on("close", record.onClose);
+    if (record.borrowed) {
+      record.onFinish = () => fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination ended during pipeline"));
+      record.stream.on("finish", record.onFinish);
+    }
   };
   const observe = (record) => {
+    // A forwarding writer below accounts for this pipeline's admitted
+    // writes. The caller's shared destination has no EOF obligation.
+    if (record.borrowed) return;
     record.observer = __observeStreamCompletion(record.stream, record, (error) => {
       if (error) {
         if (!deferFunctionReturn(record, error)) fail(error);
@@ -19667,6 +19721,96 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       catch (_) { record.waitClose = false; }
     }
     return stream;
+  };
+  const borrowNodeWritable = (destination) => {
+    let active = null;
+    const retire = () => {
+      if (!active) return;
+      const entry = active;
+      active = null;
+      destination.removeListener("drain", entry.onDrain);
+    };
+    // A non-ending pipe's EOF says nothing about an unpressured final
+    // write. This private endpoint finishes only after the real destination
+    // has acknowledged every callback and, when needed, its drain event.
+    return own(new Writable({
+      objectMode: true, highWaterMark: 1, decodeStrings: false,
+      write(chunk, _encoding, callback) {
+        const entry = { started: false, written: false, drained: false, needsDrain: false, onDrain: null };
+        active = entry;
+        const finish = () => {
+          if (active !== entry || !entry.started || !entry.written || entry.needsDrain) return;
+          retire();
+          callback(null);
+        };
+        entry.onDrain = () => {
+          if (active !== entry) return;
+          entry.drained = true;
+          entry.needsDrain = false;
+          finish();
+        };
+        try {
+          destination.on("drain", entry.onDrain);
+          const accepted = destination.write(chunk, (error) => {
+            if (active !== entry) return;
+            if (error) { retire(); callback(error); }
+            else { entry.written = true; finish(); }
+          });
+          if (active !== entry) return;
+          entry.started = true;
+          entry.needsDrain = accepted === false && !entry.drained;
+          finish();
+        } catch (error) {
+          if (active === entry) { retire(); callback(error); }
+        }
+      },
+      destroy(error, callback) {
+        retire();
+        // The original destination has its own pipeline ownership record;
+        // failure destroys it once and waits for its actual close there.
+        callback(error);
+      },
+    }), false, true);
+  };
+  const borrowWebWritable = (destination) => {
+    let writer, released = false;
+    const release = () => {
+      if (released) return;
+      writer.releaseLock();
+      released = true;
+    };
+    const adapter = new Writable({
+      objectMode: true, highWaterMark: 1, decodeStrings: false, autoDestroy: false,
+      write(chunk, _encoding, callback) {
+        Promise.resolve().then(() => writer.write(chunk))
+          .then(() => callback(null), error => callback(__streamToError(error)));
+      },
+      destroy(error, callback) {
+        if (released) { callback(error); return; }
+        const done = (failure) => {
+          try { release(); }
+          catch (cause) { failure = failure || __streamToError(cause); }
+          callback(failure);
+        };
+        // Start abort before awaiting cleanup; a Web writer can still own
+        // an in-flight write, and its abort promise owns that settlement.
+        Promise.resolve().then(() => writer.abort(error))
+          .then(() => done(null), failure => done(__streamToError(failure)));
+      },
+    });
+    writer = destination.getWriter();
+    releaseDestination = () => { release(); adapter.destroy(); };
+    own(adapter, false, true);
+    writer.closed?.then(() => {
+      if (!released && !adapter.destroyed) {
+        fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed Web destination closed during pipeline"));
+      }
+    }, error => {
+      // Mark failure before asynchronous abort: an already-finished adapter
+      // must not let the last source cleanup release its lock as success.
+      if (!released && !adapter.destroyed) fail(error);
+    });
+    return adapter;
   };
   const iterableSource = (iterable, producerFunction) => {
     // Raw pipeline iterables preserve iteration semantics; only the public
@@ -19784,19 +19928,27 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
         invokeFunction(stage, index);
       } else if (stage.iterable) {
         stage.output = iterableSource(stage.iterable);
+      } else if (stage.node && stage.borrowed) {
+        stage.input = borrowNodeWritable(stage.node);
       } else if (!stage.node) {
         // Object mode preserves Web values and typed-array views. Each
         // adapter still bounds its queue and pulls only under downstream
         // demand. The Web transform itself connects these two owned sides.
         if (stage.webReadable) stage.output = own(Readable.fromWeb(stage.webReadable, { objectMode: true }), true, false);
         if (failure || signal?.aborted) break;
-        if (stage.webWritable) stage.input = own(Writable.fromWeb(stage.webWritable, { objectMode: true, decodeStrings: false }), false, true);
+        if (stage.webWritable) stage.input = stage.borrowed ? borrowWebWritable(stage.webWritable)
+          : own(Writable.fromWeb(stage.webWritable, { objectMode: true, decodeStrings: false }), false, true);
       }
     }
     for (const record of records) {
       if (record.stream.errored) {
         if (deferFunctionReturn(record, record.stream.errored)) continue;
         fail(record.stream.errored);
+        break;
+      }
+      if (record.borrowed && (record.stream.destroyed || record.closed ||
+          record.stream.writableEnded || __streamWriteComplete(record.stream))) {
+        fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination is no longer writable"));
         break;
       }
       if ((record.stream.destroyed || record.closed) &&
@@ -19830,16 +19982,18 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
 const promises = {
   pipeline: (...args) => new Promise((resolve, reject) => {
     const tail = args[args.length - 1];
-    let signal;
-    if (tail && typeof tail === "object" && "signal" in tail &&
-        typeof tail.write !== "function" && !Array.isArray(tail)) {
-      if (tail.end === false) throw new TypeError("pipeline end: false is unsupported");
-      signal = args.pop().signal;
+    let options = {};
+    if (tail && typeof tail === "object" && !Array.isArray(tail) &&
+        typeof tail.on !== "function" && typeof tail.write !== "function" &&
+        typeof tail.getWriter !== "function" && typeof tail.getReader !== "function" &&
+        typeof tail.readable?.getReader !== "function" && typeof tail.writable?.getWriter !== "function" &&
+        typeof tail[Symbol.asyncIterator] !== "function" && typeof tail[Symbol.iterator] !== "function") {
+      options = args.pop();
     }
     __streamPipeline(args, (error, stream) => {
       if (error) reject(error);
       else resolve(stream);
-    }, signal, true);
+    }, options.signal, true, options.end !== false);
   }),
   finished: (stream, options) => new Promise((resolve, reject) => {
     __observeStreamCompletion(stream, options ?? {}, (error) => {
@@ -55958,6 +56112,337 @@ const defer = () => { let resolve, reject; const promise = new Promise((a,b) => 
                 "{result}",
             );
         });
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_preserves_node_writes_and_completion() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, Transform, promises } = await import('node:stream');
+const promised = await import('node:stream/promises');
+for (const [api, highWaterMark] of [['embedded', 64], ['module', 1]]) {
+    const writes = [], pending = [], errors = [];
+    let finals = 0, destroys = 0, flushes = 0, outcome = 'pending';
+    const destination = new Writable({ highWaterMark,
+        write(chunk, _encoding, callback) { writes.push(String(chunk)); pending.push(callback); },
+        final(callback) { finals++; callback(null); },
+        destroy(error, callback) { destroys++; callback(error); },
+    });
+    const onError = error => errors.push(error);
+    destination.on('error', onError);
+    const middle = new Transform({
+        transform(chunk, _encoding, callback) { callback(null, chunk); },
+        flush(callback) { flushes++; callback(null, 'flush'); },
+    });
+    const controller = new AbortController();
+    const source = Readable.from(['first', 'second']);
+    const work = api === 'embedded'
+        ? promises.pipeline(source, middle, destination, { end: false, signal: controller.signal })
+        : promised.pipeline([source, middle, destination], { end: false });
+    work.then(() => { outcome = 'success'; }, () => { outcome = 'failed'; });
+    await tick();
+    check(writes.join(',') === 'first' && pending.length === 1 && outcome === 'pending',
+        api + ' waits for the first actual destination write');
+    pending.shift()(null);
+    await tick();
+    check(writes.join(',') === 'first,second' && pending.length === 1 && outcome === 'pending',
+        api + ' acknowledges one write at a time');
+    pending.shift()(null);
+    await tick();
+    check(writes.join(',') === 'first,second,flush' && flushes === 1 && middle.writableFinished && middle.readableEnded,
+        api + ' ends and flushes intermediate transforms');
+    check(outcome === 'pending' && destination.writableNeedDrain === (highWaterMark === 1),
+        api + ' waits for the final callback even without backpressure');
+    pending.shift()(null);
+    check(await success(work, api + ' borrowed writer pipeline') === destination,
+        api + ' retains the existing destination return value');
+    check(!destination.writableEnded && !destination.destroyed && finals === 0 && destroys === 0,
+        api + ' success preserves the caller writable lifetime');
+    check(destination.listenerCount('drain') === 0 && destination.listenerCount('finish') === 0 &&
+        destination.listenerCount('close') === 0 && destination.listeners('error')[0] === onError &&
+        destination.listenerCount('error') === 1, api + ' success releases only pipeline observers');
+    const again = promised.pipeline(['repeat'], destination, { end: false });
+    await tick();
+    check(pending.length === 1 && writes.join(',') === 'first,second,flush,repeat',
+        api + ' permits a second pipeline into the same writer');
+    pending.shift()(null);
+    await success(again, 'reused borrowed writer');
+    check(!destination.writableEnded && !destination.destroyed && errors.length === 0,
+        api + ' reuse leaves the destination open and healthy');
+    controller.abort();
+    await tick();
+    check(!destination.destroyed, api + ' a retired pipeline signal cannot cancel the caller writer');
+    const finished = promises.finished(destination);
+    destination.end('manual');
+    await tick();
+    check(pending.length === 1 && finals === 0 && !destination.writableFinished,
+        api + ' only the caller can append a final chunk and end the writer');
+    pending.shift()(null);
+    await success(finished, 'caller-owned final completion');
+    check(destination.closed && finals === 1 && destroys === 1 && errors.length === 0,
+        api + ' the caller finalizes and releases its destination exactly once');
+}
+return checks;
+",
+            24,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_owns_node_failure_and_abort_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, promises } = await import('node:stream');
+for (const mode of ['write', 'source-cleanup', 'abort', 'caller']) {
+    const reason = new Error(mode), secondary = new Error('secondary cleanup failure');
+    const controller = new AbortController();
+    let releaseWrite, releaseSource, releaseDestination, outcome, sourceDestroys = 0, destinationDestroys = 0;
+    const source = new Readable({
+        read() { this.push('payload'); this.push(null); },
+        destroy(_error, callback) { sourceDestroys++; releaseSource = callback; },
+    });
+    const destination = new Writable({
+        write(_chunk, _encoding, callback) { releaseWrite = callback; },
+        destroy(_error, callback) { destinationDestroys++; releaseDestination = callback; },
+    });
+    const onError = () => {};
+    source.on('error', onError);
+    destination.on('error', onError);
+    const work = promises.pipeline(source, destination, { end: false, signal: controller.signal })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await tick(64);
+    check(typeof releaseWrite === 'function' && typeof releaseSource === 'function' && outcome === undefined,
+        mode + ' owns the final write and asynchronous source cleanup');
+    if (mode === 'write') releaseWrite(reason);
+    else if (mode === 'abort') controller.abort(reason);
+    else {
+        releaseWrite(null);
+        await tick();
+        if (mode === 'caller') destination.destroy(reason);
+    }
+    releaseSource(mode === 'source-cleanup' ? reason : null);
+    await tick(64);
+    check(outcome === undefined && destinationDestroys === 1 && typeof releaseDestination === 'function',
+        mode + ' cannot acknowledge failure before destination destruction settles');
+    releaseDestination(secondary);
+    await success(work, mode + ' cleanup settlement');
+    check(outcome?.ok === false && (mode === 'abort'
+        ? outcome.error.name === 'AbortError' && outcome.error.code === 'ABORT_ERR' && outcome.error.cause === reason
+        : outcome.error === reason), mode + ' preserves the first failure through secondary cleanup errors');
+    check(source.closed && destination.closed && sourceDestroys === 1 && destinationDestroys === 1,
+        mode + ' releases each admitted owner exactly once');
+    check(source.listenerCount('close') === 0 && destination.listenerCount('close') === 0 &&
+        destination.listenerCount('finish') === 0 && destination.listenerCount('drain') === 0 &&
+        source.listenerCount('error') === 1 && destination.listenerCount('error') === 1,
+        mode + ' retires pipeline observers after close');
+    const completed = outcome;
+    releaseWrite(null);
+    controller.abort(secondary);
+    await tick();
+    check(outcome === completed && sourceDestroys === 1 && destinationDestroys === 1,
+        mode + ' late callbacks and signals cannot resettle or destroy again');
+}
+for (const mode of ['destroy', 'throw']) {
+    const reason = new Error('unpipe ' + mode);
+    let releaseDestination, outcome, unpipes = 0;
+    const destination = new Writable({
+        write(_chunk, _encoding, callback) { callback(null); },
+        destroy(_error, callback) { releaseDestination = callback; },
+    });
+    destination.on('error', () => {});
+    const source = Readable.from(['payload'], { autoDestroy: false });
+    const unpipe = source.unpipe.bind(source);
+    source.unpipe = (...args) => {
+        const value = unpipe(...args);
+        unpipes++;
+        // This close reenters completion before the rest of the hook runs.
+        source.destroy();
+        if (mode === 'throw') throw reason;
+        destination.destroy(reason);
+        return value;
+    };
+    const work = promises.pipeline(source, destination, { end: false })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await tick(64);
+    check(outcome === undefined && unpipes === 1 && typeof releaseDestination === 'function',
+        mode + ' a reentrant unpipe hook cannot publish premature success');
+    releaseDestination(reason);
+    await success(work, 'unpipe failure cleanup');
+    check(outcome?.ok === false && outcome.error === reason, mode + ' unpipe failure survives teardown');
+    check(source.closed && destination.closed, mode + ' unpipe failure releases source and destination');
+    check(destination.listenerCount('close') === 0 && destination.listenerCount('drain') === 0,
+        mode + ' unpipe failure retires its pipeline observers');
+}
+return checks;
+",
+            32,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_reuses_web_writer_after_source_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, promises } = await import('node:stream');
+const promised = await import('node:stream/promises');
+const writes = [], pending = [];
+let releaseSource, closes = 0, aborts = 0, outcome;
+const destination = new WritableStream({
+    write(value) { writes.push(value); const held = defer(); pending.push(held); return held.promise; },
+    close() { closes++; },
+    abort() { aborts++; },
+});
+const object = { payload: 'first' };
+const source = new Readable({ objectMode: true,
+    read() { this.push(object); this.push(null); },
+    destroy(_error, callback) { releaseSource = callback; },
+});
+const work = promised.pipeline([source, destination], { end: false })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await tick(64);
+check(writes.length === 1 && writes[0] === object && destination.locked && outcome === undefined,
+    'a borrowed Web writer preserves values and waits for admitted writes');
+pending.shift().resolve();
+await tick(64);
+check(typeof releaseSource === 'function' && outcome === undefined && destination.locked && closes === 0 && aborts === 0,
+    'finished input retains the writer lock through source cleanup');
+releaseSource(null);
+await success(work, 'Web source cleanup');
+check(outcome?.ok === true && outcome.value === destination && !destination.locked && closes === 0 && aborts === 0,
+    'successful cleanup releases the caller writer without closing or aborting it');
+const control = new AbortController();
+const again = promises.pipeline(['second'], destination, { end: false, signal: control.signal });
+await tick(64);
+check(destination.locked && writes.length === 2 && writes[1] === 'second' && pending.length === 1,
+    'a second pipeline can acquire and write the same Web destination');
+pending.shift().resolve();
+check(await success(again, 'second Web pipeline') === destination && !destination.locked && closes === 0 && aborts === 0,
+    'sequential Web pipelines preserve caller ownership');
+control.abort();
+await tick();
+check(!destination.locked && aborts === 0, 'a retired pipeline signal cannot abort the caller Web writer');
+const writer = destination.getWriter();
+const manual = writer.write('manual');
+await tick();
+check(writes.join(',') === '[object Object],second,manual' && pending.length === 1,
+    'the caller can append data after both pipelines complete');
+pending.shift().resolve();
+await success(manual, 'caller Web write');
+await success(writer.close(), 'caller Web close');
+writer.releaseLock();
+check(closes === 1 && aborts === 0 && !destination.locked, 'only the caller closes its shared Web destination');
+return checks;
+",
+            8,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_awaits_web_abort_and_late_failure() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, promises } = await import('node:stream');
+for (const mode of ['source-cleanup', 'abort']) {
+    const reason = new Error(mode), write = defer(), aborted = defer();
+    const controller = new AbortController();
+    let releaseSource, outcome, abortReason, writes = 0, aborts = 0, closes = 0;
+    const source = new Readable({
+        read() { this.push('payload'); this.push(null); },
+        destroy(_error, callback) { releaseSource = callback; },
+    });
+    const destination = new WritableStream({
+        write() { writes++; return write.promise; },
+        abort(error) { aborts++; abortReason = error; return aborted.promise; },
+        close() { closes++; },
+    });
+    const work = promises.pipeline(source, destination, { end: false, signal: controller.signal })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await tick(64);
+    check(writes === 1 && typeof releaseSource === 'function' && destination.locked && outcome === undefined,
+        mode + ' owns the actual Web write and source cleanup');
+    if (mode === 'abort') {
+        controller.abort(reason);
+        releaseSource(null);
+        await tick(64);
+        check(destination.locked && outcome === undefined && aborts === 0,
+            'abort retains ownership while the Web stream finishes its in-flight write');
+    } else {
+        write.resolve();
+        await tick(64);
+        check(destination.locked && outcome === undefined && aborts === 0,
+            'a finished adapter retains ownership for a late source cleanup failure');
+        releaseSource(reason);
+    }
+    write.resolve();
+    await tick(64);
+    check(destination.locked && outcome === undefined && aborts === 1 && closes === 0,
+        mode + ' does not release the writer or acknowledge failure while abort is pending');
+    aborted.resolve();
+    await success(work, mode + ' Web abort cleanup');
+    check(outcome?.ok === false && (mode === 'abort'
+        ? outcome.error.name === 'AbortError' && outcome.error.cause === reason && abortReason === outcome.error
+        : outcome.error === reason && abortReason === reason), mode + ' preserves the originating failure');
+    check(!destination.locked && source.closed && aborts === 1 && closes === 0,
+        mode + ' releases the reader and writer only after abort settles');
+}
+
+// A controlled writer exposes a closed rejection independently of abort so
+// the finished-adapter race does not depend on a host Web Streams scheduler.
+const closed = defer(), aborted = defer(), reason = new Error('late writer failure');
+let releaseSource, outcome, aborts = 0, releases = 0;
+const destination = {
+    locked: false,
+    getWriter() {
+        this.locked = true;
+        return {
+            closed: closed.promise,
+            write() { return Promise.resolve(); },
+            abort(error) { check(error === reason, 'writer rejection initiates abort with its original error'); aborts++; return aborted.promise; },
+            releaseLock() { releases++; destination.locked = false; },
+        };
+    },
+};
+const source = new Readable({
+    read() { this.push('payload'); this.push(null); },
+    destroy(_error, callback) { releaseSource = callback; },
+});
+const work = promises.pipeline(source, destination, { end: false })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await tick(64);
+closed.reject(reason);
+await tick(64);
+releaseSource(null);
+await tick(64);
+check(outcome === undefined && destination.locked && aborts === 1 && releases === 0,
+    'writer.closed failure is latched before the last source cleanup can publish success');
+aborted.resolve();
+await success(work, 'late writer abort cleanup');
+check(outcome?.ok === false && outcome.error === reason && !destination.locked && releases === 1,
+    'late writer failure rejects once after its abort releases the lock');
+
+const unpipeReason = new Error('Web destination failed during unpipe');
+let webController, unpipes = 0;
+const webDestination = new WritableStream({
+    start(controller) { webController = controller; },
+    write() {},
+});
+const input = Readable.from(['payload'], { autoDestroy: false });
+const unpipe = input.unpipe.bind(input);
+input.unpipe = (...args) => {
+    const value = unpipe(...args);
+    unpipes++;
+    input.destroy();
+    webController.error(unpipeReason);
+    return value;
+};
+await rejectsWith(promises.pipeline(input, webDestination, { end: false }), unpipeReason,
+    'a Web error from unpipe wins before the queued writer.closed observer releases ownership');
+check(unpipes === 1 && input.closed && !webDestination.locked,
+    'a Web unpipe failure cleans up once and releases its writer after rejection');
+return checks;
+",
+            15,
+        );
     }
 
     #[test]
