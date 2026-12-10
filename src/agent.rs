@@ -25199,16 +25199,34 @@ impl AgentSession {
     }
 
     pub(crate) async fn sync_runtime_selection_from_session_header(&mut self) -> Result<()> {
+        self.sync_runtime_selection_from_session_header_with_abort(None)
+            .await
+    }
+
+    /// Preparation may wait on another provider or session owner. Abort only
+    /// those waits; once a candidate starts saving, its durable selection and
+    /// runtime installation must settle together before cancellation returns.
+    async fn sync_runtime_selection_from_session_header_with_abort(
+        &mut self,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
-        let authority = admission.acquire_transition_authority(cx.cx()).await?;
+        let authority =
+            await_session_preparation(abort, admission.acquire_transition_authority(cx.cx()))
+                .await?
+                .with_abort(abort);
         let session_actions = self.session_action_admission.clone();
-        let _session_action = session_actions.acquire(cx.cx()).await?;
+        let _session_action =
+            await_session_preparation(abort, session_actions.acquire(cx.cx())).await?;
         let session_store = Arc::clone(&self.session);
-        let mut session = OwnedMutexGuard::lock(session_store, cx.cx())
-            .await
-            .map_err(|e| Error::session(e.to_string()))?;
+        let mut session = await_session_preparation(abort, async {
+            OwnedMutexGuard::lock(session_store, cx.cx())
+                .await
+                .map_err(|e| Error::session(e.to_string()))
+        })
+        .await?;
         let mut candidate = session.clone();
         let session_model = candidate.effective_model_for_current_path();
         let session_thinking = candidate.effective_thinking_level_for_current_path();
@@ -25281,9 +25299,6 @@ impl AgentSession {
 
         let persist_needed = model_changed || thinking_changed || header_changed;
         let save_enabled = self.save_enabled;
-        if runtime_model_changed {
-            self.invalidate_background_compaction();
-        }
         let _provider_transition = ProviderSwapAdmission::Held(&authority)
             .begin_transition(
                 "Session-header synchronization persistence was interrupted before live installation completed"
@@ -25291,6 +25306,9 @@ impl AgentSession {
                 cx.cx(),
             )
             .await?;
+        if runtime_model_changed {
+            self.invalidate_background_compaction();
+        }
         if save_enabled
             && persist_needed
             && let Err(first_err) = candidate.save().await
@@ -25320,7 +25338,11 @@ impl AgentSession {
             self.agent.disarm_prewalk();
         }
         self.clear_provider_reentry_quarantine();
-        Ok(())
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     pub const fn save_enabled(&self) -> bool {
@@ -26779,7 +26801,7 @@ impl AgentSession {
             .map(ExtensionRegion::manager)
             .ok_or_else(|| Error::extension("Extensions are disabled"))?
             .clone();
-        self.initialize_cost_journal().await?;
+        self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
         let on_event: AgentEventHandler = Arc::new(on_event);
 
         self.run_pending_idle_actions_with_abort(abort.clone(), Arc::clone(&on_event))
@@ -27785,7 +27807,7 @@ impl AgentSession {
         if abort.is_some_and(AbortSignal::is_aborted) {
             return Err(Error::Aborted);
         }
-        self.initialize_cost_journal().await?;
+        self.initialize_cost_journal_with_abort(abort).await?;
         let overflow = overflow_abort.is_some();
 
         let (entries, preparation, source_snapshot, install_guard) = {
@@ -28600,6 +28622,16 @@ impl AgentSession {
     /// their initial checkpoint; a failed or interrupted save fences re-entry.
     /// Later calls for the same account and saved Session are read-only.
     pub async fn initialize_cost_journal(&mut self) -> Result<()> {
+        self.initialize_cost_journal_with_abort(None).await
+    }
+
+    async fn initialize_cost_journal_with_abort(
+        &mut self,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
         if !self.save_enabled {
             return Ok(());
         }
@@ -28608,9 +28640,12 @@ impl AgentSession {
         };
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_request();
-        let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-            .await
-            .map_err(|error| Error::session(error.to_string()))?;
+        let mut session = await_session_preparation(abort, async {
+            OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                .await
+                .map_err(|error| Error::session(error.to_string()))
+        })
+        .await?;
         self.ensure_provider_reentry_allowed()?;
         let account_id = budget.account_id();
         if self
@@ -28634,7 +28669,14 @@ impl AgentSession {
         finish_turn_persistence(&self.provider_admission, Ok(()), persist_result)?;
         self.ensure_provider_reentry_allowed()?;
         self.remember_initialized_cost_journal(&session);
-        Ok(())
+        // The save has been acknowledged, including its registration receipt.
+        // Cancellation now prevents hooks/input admission without abandoning
+        // that write or quarantining a successfully initialized account.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     fn remember_initialized_cost_journal(&mut self, session: &Session) {
@@ -28862,6 +28904,7 @@ impl AgentSession {
                 if !should_continue || !turn.may_continue(&self.agent, abort) {
                     break;
                 }
+                let mut attempt_admitted = false;
                 message = self
                     .run_continuation_attempt(
                         false,
@@ -28869,6 +28912,7 @@ impl AgentSession {
                         || true,
                         turn.event_handler(),
                         Some(&turn),
+                        &mut attempt_admitted,
                     )
                     .await?;
             }
@@ -28960,7 +29004,7 @@ impl AgentSession {
         handoff_input: impl FnOnce(&mut Agent) + Send,
     ) -> Result<AssistantMessage> {
         self.ensure_provider_reentry_allowed()?;
-        self.initialize_cost_journal().await?;
+        self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
         let _turn_active = AtomicBoolGuard::activate(&self.extensions_turn_active);
         async {
             handoff_input(&mut self.agent);
@@ -29074,7 +29118,7 @@ impl AgentSession {
                 self.agent.set_magic_keyword_scan_override(None);
                 return Err(error);
             }
-            self.initialize_cost_journal().await?;
+            self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
             handoff_input(&mut self.agent);
             // See the text path above: provenance is one-shot even when an
             // input extension blocks before the Agent loop starts.
@@ -29736,17 +29780,20 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
-        self.sync_runtime_selection_from_session_header().await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
         self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
             .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
@@ -29758,9 +29805,12 @@ impl AgentSession {
 
         {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort.as_ref(), async {
+                OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             // Extension custom messages do not start a new authored request.
             session.append_model_message(prompt_message.clone());
             if self.save_enabled {
@@ -29822,17 +29872,20 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
-        self.sync_runtime_selection_from_session_header().await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
         self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
             .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
@@ -29861,9 +29914,12 @@ impl AgentSession {
             // Owned guard: `MutexGuard` is `!Send` (asupersync 0.3.9); this future
             // is reachable from `RuntimeHandle::spawn` (the ACP prompt task in
             // src/acp.rs), which requires the whole future to be `Send`.
-            let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort.as_ref(), async {
+                OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             let input_id = session.append_model_message(user_message.clone());
             if self.input_source != InputSource::Extension
                 && self.agent.magic_keyword_scan_override.as_deref() != Some("")
@@ -29929,17 +29985,20 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
-        self.sync_runtime_selection_from_session_header().await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
         self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
             .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
@@ -29968,9 +30027,12 @@ impl AgentSession {
             // Owned guard: `MutexGuard` is `!Send` (asupersync 0.3.9); this future
             // is reachable from `RuntimeHandle::spawn` (the ACP prompt task in
             // src/acp.rs), which requires the whole future to be `Send`.
-            let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort.as_ref(), async {
+                OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             let input_id = session.append_model_message(user_message.clone());
             if self.input_source != InputSource::Extension
                 && self.agent.magic_keyword_scan_override.as_deref() != Some("")
@@ -30179,6 +30241,7 @@ impl AgentSession {
         self.ensure_provider_reentry_allowed()?;
         let _turn_active = AtomicBoolGuard::activate(&self.extensions_turn_active);
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
+        let mut attempt_admitted = false;
         let result = self
             .run_continuation_attempt(
                 follow_up_first,
@@ -30186,8 +30249,15 @@ impl AgentSession {
                 on_ready,
                 turn.event_handler(),
                 None,
+                &mut attempt_admitted,
             )
             .await;
+        if !attempt_admitted {
+            // Preparation either did not start writing or drained its own
+            // journal/model save. There is no native turn or advisory bill
+            // to flush, and another save could wait on the cancelled lock.
+            return turn.finish(result);
+        }
         self.finish_turn_with_advice(result, abort.as_ref(), turn)
             .await
     }
@@ -30202,20 +30272,24 @@ impl AgentSession {
         on_ready: impl FnOnce() -> bool + Send + 'static,
         on_event: AgentEventHandler,
         advisor_turn: Option<&AdvisorTurn>,
+        attempt_admitted: &mut bool,
     ) -> Result<AssistantMessage> {
         self.ensure_provider_reentry_allowed()?;
-        self.initialize_cost_journal().await?;
-        self.sync_runtime_selection_from_session_header().await?;
+        self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
         // Rehydrate the agent transcript from the (already reverted) session
         // path so the resume streams from the last completed state.
         let mut history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         let start_len = history.len();
@@ -30235,6 +30309,10 @@ impl AgentSession {
             // Some(ZERO) is the native stop boundary, never an unlimited run.
             prompt_scope.session.agent.config.max_time = turn.remaining_time();
         }
+        // From here the native loop can accept queued input, dispatch work,
+        // and accrue cost. Its outcome still needs the ordinary final flush,
+        // including aborted and failed attempts under coalesced autosave.
+        *attempt_admitted = true;
         prompt_scope.session.arm_turn_checkpoint(start_len);
         let result = if follow_up_first {
             prompt_scope

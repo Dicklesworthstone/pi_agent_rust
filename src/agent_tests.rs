@@ -1833,14 +1833,30 @@ mod tests {
     fn awaited_native_tool_abort_persists_results_and_allows_reentry() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
-            for save_enabled in [false, true] {
+            for (save_enabled, coalesced_budget) in [(false, false), (true, false), (true, true)] {
                 let temp = tempfile::tempdir().expect("workspace");
                 let (mut session, provider, started) =
                     native_effect_session(temp.path(), save_enabled);
+                if coalesced_budget {
+                    session.agent.set_cost_budget(Some(
+                        crate::cost::CostBudget::new(None, Some(10.0), 0.0).expect("cost budget"),
+                    ));
+                    session
+                        .session
+                        .try_lock()
+                        .unwrap()
+                        .set_autosave_durability_mode(
+                            crate::session::AutosaveDurabilityMode::Throughput,
+                        );
+                }
                 let (handle, signal) = AbortHandle::new();
                 let mut run = Box::pin(run_native_effect_turn(
                     &mut session,
-                    NativeEffectEntry::Text,
+                    if coalesced_budget {
+                        NativeEffectEntry::Continue
+                    } else {
+                        NativeEffectEntry::Text
+                    },
                     Some(signal),
                     Arc::new(|_| {}),
                 ));
@@ -1862,6 +1878,18 @@ mod tests {
                         Message::ToolResult(result)
                             if result.tool_call_id == "pending-tool" && result.is_error
                     )));
+                    if coalesced_budget {
+                        let path = saved.path.clone().expect("saved cost-bearing session");
+                        drop(saved);
+                        let reopened = Session::open(path.to_string_lossy().as_ref())
+                            .await
+                            .expect("reopen immediately after abort");
+                        assert_eq!(
+                            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                            serde_json::to_value(messages).unwrap(),
+                            "an admitted aborted continuation still needs its final manual flush"
+                        );
+                    }
                 }
                 session
                     .run_text("Continue".to_string(), |_| {})
@@ -8228,6 +8256,283 @@ mod tests {
         Model,
         Thinking,
         Synchronize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NativePreparationWait {
+        Provider,
+        SessionAction,
+        Store,
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_turn_preparation_abort_releases_every_admission_wait_without_mutation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+                NativeEffectEntry::Custom,
+            ] {
+                for with_budget in [false, true] {
+                    for boundary in [
+                        NativePreparationWait::Provider,
+                        NativePreparationWait::SessionAction,
+                        NativePreparationWait::Store,
+                    ] {
+                        let directory = tempfile::tempdir().expect("session directory");
+                        let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                        if with_budget {
+                            session.agent.set_cost_budget(Some(
+                                crate::cost::CostBudget::new(None, Some(10.0), 0.0)
+                                    .expect("cost budget"),
+                            ));
+                        }
+                        session
+                            .save_and_index()
+                            .await
+                            .expect("save original session");
+                        let store = Arc::clone(&session.session);
+                        let (before, path) = {
+                            let stored = store.try_lock().expect("original session");
+                            (
+                                SessionEditSnapshot::capture(&stored).expect("snapshot"),
+                                stored.path.clone().expect("saved path"),
+                            )
+                        };
+                        let disk_before = std::fs::read(&path).expect("original transcript");
+                        let messages_before = serde_json::to_value(session.agent.messages())
+                            .expect("original live messages");
+                        let gate = session.provider_admission_gate();
+                        let actions = session.session_action_admission_gate();
+                        let cx = AgentCx::for_current_or_request();
+                        let held_permit = match boundary {
+                            NativePreparationWait::Provider => {
+                                Some(gate.acquire(cx.cx()).await.expect("active provider"))
+                            }
+                            NativePreparationWait::SessionAction => {
+                                Some(actions.acquire(cx.cx()).await.expect("active callback"))
+                            }
+                            NativePreparationWait::Store => None,
+                        };
+                        let held_store = if matches!(boundary, NativePreparationWait::Store) {
+                            Some(
+                                OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                                    .await
+                                    .expect("active session owner"),
+                            )
+                        } else {
+                            None
+                        };
+                        let (abort, signal) = AbortHandle::new();
+                        let mut pending = Box::pin(run_native_effect_turn(
+                            &mut session,
+                            entry,
+                            Some(signal),
+                            Arc::new(|_| {}),
+                        ));
+                        assert!(futures::poll!(pending.as_mut()).is_pending());
+                        abort.abort();
+                        let result = asupersync::time::timeout(
+                            asupersync::time::wall_now(),
+                            Duration::from_secs(5),
+                            pending.as_mut(),
+                        )
+                        .await
+                        .expect("abort must settle while the other owner still holds its lock");
+                        assert!(
+                            matches!(result, Err(Error::Aborted)),
+                            "{entry:?}, {boundary:?}, budget={with_budget}: {result:?}"
+                        );
+                        drop(pending);
+                        gate.ensure_allowed().expect("no uncertain persistence");
+                        assert!(provider.calls().lock().expect("calls").is_empty());
+                        drop(held_store);
+                        drop(held_permit);
+                        assert_eq!(
+                            SessionEditSnapshot::capture(&store.try_lock().expect("released store"))
+                                .expect("unchanged session"),
+                            before
+                        );
+                        assert_eq!(
+                            std::fs::read(&path).expect("unchanged transcript"),
+                            disk_before
+                        );
+                        assert_eq!(
+                            serde_json::to_value(session.agent.messages()).expect("live messages"),
+                            messages_before
+                        );
+                        session
+                            .run_text("resume after cancelled preparation".to_string(), |_| {})
+                            .await
+                            .expect("cancelled admission leaves the native session reusable");
+                        assert_eq!(provider.calls().lock().expect("calls").len(), 1);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cancelled_initial_cost_journal_wait_does_not_register_or_quarantine_the_account() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+            ] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                session
+                    .save_and_index()
+                    .await
+                    .expect("save before adding budget");
+                let budget = crate::cost::CostBudget::new(None, Some(10.0), 0.0)
+                    .expect("unregistered cost budget");
+                session.agent.set_cost_budget(Some(budget.clone()));
+                let cx = AgentCx::for_current_or_request();
+                let store = Arc::clone(&session.session);
+                let held = OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                    .await
+                    .expect("hold store before registration");
+                let before = SessionEditSnapshot::capture(&held).expect("original snapshot");
+                let (abort, signal) = AbortHandle::new();
+                let mut pending = Box::pin(run_native_effect_turn(
+                    &mut session,
+                    entry,
+                    Some(signal),
+                    Arc::new(|_| {}),
+                ));
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                abort.abort();
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    pending.as_mut(),
+                )
+                .await
+                .expect("initial account admission must observe abort");
+                assert!(matches!(result, Err(Error::Aborted)), "{entry:?}: {result:?}");
+                drop(pending);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&held).expect("held snapshot"),
+                    before
+                );
+                assert!(session.initialized_cost_journal.is_none());
+                session
+                    .ensure_provider_reentry_allowed()
+                    .expect("no save started");
+                budget
+                    .admit()
+                    .expect("unstarted registration must not quarantine the budget");
+                assert!(provider.calls().lock().expect("calls").is_empty());
+                drop(held);
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn late_preparation_abort_drains_admitted_model_and_cost_journal_saves() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(1, 1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+            ] {
+                for with_budget in [false, true] {
+                    let directory = tempfile::tempdir().expect("session directory");
+                    let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                    session
+                        .save_and_index()
+                        .await
+                        .expect("save original session");
+                    let store = Arc::clone(&session.session);
+                    let (path, original_messages) = {
+                        let mut stored = store.try_lock().expect("session");
+                        stored.set_autosave_durability_mode(
+                            crate::session::AutosaveDurabilityMode::Strict,
+                        );
+                        (
+                            stored.path.clone().expect("saved path"),
+                            serde_json::to_value(stored.to_messages_for_current_path())
+                                .expect("original messages"),
+                        )
+                    };
+                    let disk_before = std::fs::read(&path).expect("original transcript");
+                    let budget = with_budget.then(|| {
+                        crate::cost::CostBudget::new(None, Some(10.0), 0.0).expect("cost budget")
+                    });
+                    session.agent.set_cost_budget(budget.clone());
+                    // Hold the real persistence lock, not a timer. The native
+                    // save cannot settle until this test explicitly releases it.
+                    let disk_lock = crate::session::lock_session_persistence(&path)
+                        .expect("hold actual writer");
+                    let (abort, signal) = AbortHandle::new();
+                    let mut pending = Box::pin(run_native_effect_turn(
+                        &mut session,
+                        entry,
+                        Some(signal),
+                        Arc::new(|_| {}),
+                    ));
+                    assert!(futures::poll!(pending.as_mut()).is_pending());
+                    assert!(store.try_lock().is_err(), "the save owns the session");
+                    abort.abort();
+                    assert!(
+                        futures::poll!(pending.as_mut()).is_pending(),
+                        "{entry:?}, budget={with_budget}: abort cannot abandon an admitted save"
+                    );
+                    assert!(provider.calls().lock().expect("calls").is_empty());
+                    drop(disk_lock);
+                    let result = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        pending.as_mut(),
+                    )
+                    .await
+                    .expect("admitted persistence must drain after the writer is released");
+                    assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
+                    drop(pending);
+                    session
+                        .ensure_provider_reentry_allowed()
+                        .expect("acknowledged save");
+                    if let Some(budget) = &budget {
+                        budget.admit().expect("acknowledged account registration");
+                        assert!(session.initialized_cost_journal.is_some());
+                    }
+                    let reopened = Session::open(path.to_string_lossy().as_ref())
+                        .await
+                        .expect("reopen acknowledged save");
+                    assert_eq!(
+                        serde_json::to_value(reopened.to_messages_for_current_path())
+                            .expect("reopened messages"),
+                        original_messages,
+                        "aborted preparation must not admit the pending user message"
+                    );
+                    assert_ne!(std::fs::read(&path).expect("saved transcript"), disk_before);
+                    assert_eq!(
+                        reopened.effective_model_for_current_path(),
+                        store
+                            .try_lock()
+                            .expect("installed selection")
+                            .effective_model_for_current_path()
+                    );
+                    assert!(provider.calls().lock().expect("calls").is_empty());
+                    session
+                        .run_text("resume after drained preparation".to_string(), |_| {})
+                        .await
+                        .expect("successful save keeps the session reusable");
+                    assert_eq!(provider.calls().lock().expect("calls").len(), 1);
+                }
+            }
+        });
     }
 
     async fn invoke_native_selection(
