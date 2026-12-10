@@ -18088,10 +18088,11 @@ class Readable extends Stream {
     return super.destroy(error);
   }
 
-  pipe(dest) {
+  pipe(dest, options = {}) {
     if (!dest || typeof dest.write !== "function") {
       throw new Error("stream.pipe destination must implement write()");
     }
+    const endDestination = options?.end !== false;
 
     let active = true;
     let attached = true;
@@ -18128,6 +18129,13 @@ class Readable extends Stream {
     };
     const onEnd = () => {
       if (!active || !attached) return;
+      if (!endDestination) {
+        // EOF releases this connection, not the caller's writable lifetime.
+        // Pending writes and any later failure belong to the destination's
+        // owner; do not retain pipe listeners until its eventual finish.
+        cleanup();
+        return;
+      }
       detachSource();
       try {
         if (typeof dest.end === "function") dest.end();
@@ -19154,11 +19162,14 @@ class Writable extends Stream {
               if (err) {
                 onError(err);
               } else {
-                // Auto-destroy can own asynchronous resource cleanup. Keep
-                // its observers and Web close pending until that owner closes.
-                const expectsClose = (nodeWritable._autoDestroy ??
-                  nodeWritable._writableState?.autoDestroy) === true &&
-                  nodeWritable._writableState?.emitClose !== false;
+                // A Duplex's readable side can outlive this writable adapter.
+                // Its finish does not start auto-destruction until that side
+                // also ends; waiting for close here would strand its reader.
+                // Already-started destruction still owns asynchronous cleanup.
+                const allSidesComplete = !__streamHasReadable(nodeWritable) ||
+                  __streamReadComplete(nodeWritable);
+                const expectsClose = __streamEmitsClose(nodeWritable) &&
+                  (nodeWritable.destroyed || (__streamAutoDestroys(nodeWritable) && allSidesComplete));
                 if (nodeWritable.closed) onClose();
                 else if (!expectsClose) finishClose();
               }
@@ -51608,6 +51619,155 @@ return checks;
     }
 
     #[test]
+    fn pijs_readable_pipe_keeps_shared_destinations_open_across_sources() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+globalThis.sharedPipeDestination = { done: false, checks: 0 };
+(async () => {
+    const { Readable, Writable, promises } = await import('node:stream');
+    const result = globalThis.sharedPipeDestination;
+    const check = (condition, message) => {
+        if (!condition) throw new Error(message);
+        result.checks++;
+    };
+    const settle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+    const chunks = [], pending = [], errors = [];
+    let finals = 0, destroys = 0;
+    const destination = new Writable({
+        highWaterMark: 1,
+        write(chunk, encoding, done) { chunks.push(String(chunk)); pending.push(done); },
+        final(done) { finals++; done(); },
+        destroy(error, done) { destroys++; done(error); },
+    });
+    const onError = error => errors.push(error);
+    destination.on('error', onError);
+    const first = new Readable();
+    check(first.pipe(destination, { end: false }) === destination, 'pipe returns the shared destination');
+    first.push('one');
+    first.push('two');
+    first.push(null);
+    await settle();
+    check(chunks.join('|') === 'one' && pending.length === 1 && !first.readableEnded,
+        'shared destination still applies backpressure');
+    pending.shift()();
+    await settle();
+    check(chunks.join('|') === 'one|two' && first.readableEnded && pending.length === 1,
+        'source EOF may precede its final write callback');
+    check(!destination.writableEnded && !destination.destroyed && finals === 0 && destroys === 0,
+        'source EOF must not end or destroy a borrowed destination');
+    check(first._pipeConnections.size === 0 && first._pipeBlocked.size === 0 &&
+        destination.listenerCount('drain') === 0 && destination.listenerCount('finish') === 0 &&
+        destination.listenerCount('close') === 0 && destination.listeners('error')[0] === onError &&
+        destination.listenerCount('error') === 1, 'EOF releases only the pipe observers');
+    pending.shift()();
+    await settle();
+    const second = Readable.from(['three']);
+    second.pipe(destination, { end: false });
+    await settle();
+    check(chunks.join('|') === 'one|two|three' && pending.length === 1,
+        'a second source can write through the same destination');
+    pending.shift()();
+    await settle();
+    check(second.readableEnded && !destination.writableEnded && !destination.destroyed,
+        'second EOF leaves the writer usable');
+    const finished = promises.finished(destination);
+    destination.end('tail');
+    await settle();
+    check(chunks.join('|') === 'one|two|three|tail' && finals === 0 && !destination.writableFinished,
+        'the owner can append a tail and finish waits for that write');
+    pending.shift()();
+    await finished;
+    check(finals === 1 && destroys === 1 && destination.closed && errors.length === 0,
+        'only the explicit owner end finalizes the destination once');
+    result.done = true;
+})().catch(error => { globalThis.sharedPipeDestination.error = String(error); });
+"#,
+                )
+                .await
+                .expect("exercise borrowed writable lifetime");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "sharedPipeDestination").await;
+            assert_eq!(result, json!({"done": true, "checks": 9}));
+        });
+    }
+
+    #[test]
+    fn pijs_readable_pipe_end_policy_is_local_and_preserves_failures() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+globalThis.pipeEndPolicy = { done: false, checks: 0 };
+(async () => {
+    const { Readable, Writable } = await import('node:stream');
+    const result = globalThis.pipeEndPolicy;
+    const check = (condition, message) => {
+        if (!condition) throw new Error(message);
+        result.checks++;
+    };
+    const settle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+    const source = new Readable();
+    const kept = [], ended = [];
+    const shared = new Writable({ write(chunk, encoding, done) { kept.push(String(chunk)); done(); } });
+    const owned = new Writable({ write(chunk, encoding, done) { ended.push(String(chunk)); done(); } });
+    source.pipe(shared, { end: false });
+    source.pipe(owned);
+    source.push('both');
+    source.push(null);
+    await settle();
+    check(kept.join('') === 'both' && ended.join('') === 'both', 'both destinations receive the bytes');
+    check(!shared.writableEnded && !shared.destroyed && owned.writableFinished && owned.closed,
+        'one borrowed destination must not change another connection end policy');
+    check(source._pipeConnections.size === 0 && shared.eventNames().length === 0,
+        'both completed connections release their observers');
+    shared.end();
+    await settle();
+
+    const failed = new Readable();
+    const sink = new Writable();
+    const errors = [];
+    sink.on('error', error => errors.push(error));
+    failed.pipe(sink, { end: false });
+    const reason = new Error('producer failed');
+    failed.destroy(reason);
+    await settle();
+    check(sink.closed && errors.length === 1 && errors[0] === reason,
+        'end false must not hide an existing producer failure');
+    check(failed._pipeConnections.size === 0 && sink.listenerCount('drain') === 0,
+        'failure releases the borrowed connection');
+
+    const empty = new Readable();
+    empty.push(null);
+    await settle();
+    const late = new Writable();
+    empty.pipe(late, { end: false });
+    await settle();
+    check(!late.writableEnded && !late.destroyed && late.eventNames().length === 0,
+        'attaching to an already-ended source preserves destination ownership');
+    late.end();
+    result.done = true;
+})().catch(error => { globalThis.pipeEndPolicy.error = String(error); });
+"#,
+                )
+                .await
+                .expect("exercise per-connection pipe end policy");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "pipeEndPolicy").await;
+            assert_eq!(result, json!({"done": true, "checks": 6}));
+        });
+    }
+
+    #[test]
     fn pijs_readable_flowing_delivery_releases_bytes_and_respects_pipe_backpressure() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -52628,6 +52788,70 @@ for (const event of ['error', 'close']) {
 return checks;
 ",
             6,
+        );
+    }
+
+    #[test]
+    fn pijs_writable_to_web_duplex_close_preserves_readable_ownership() {
+        assert_web_stream_fixture(
+            r"
+const { Duplex, PassThrough, Writable } = await import('node:stream');
+for (const buffered of [false, true]) {
+    let destroys = 0;
+    const destroy = (_error, callback) => { destroys++; callback(null); };
+    const duplex = buffered ? new PassThrough({ destroy }) : new Duplex({
+        read() {}, write(_chunk, _encoding, callback) { callback(null); }, destroy,
+    });
+    const writer = Writable.toWeb(duplex).getWriter();
+    writer.closed.catch(() => {});
+    await success(writer.write('request'), 'write before independent readable completion');
+    await success(writer.close(), 'close only the writable half of a Duplex');
+    check(duplex.writableFinished && !duplex.readableEnded && !duplex.destroyed,
+        'Web close completes without destroying an open or buffered readable half');
+    check(duplex.listenerCount('error') === 0 && duplex.listenerCount('drain') === 0 &&
+        duplex.listenerCount('close') === 0, 'completed writable adapter retires its own observers');
+    if (!buffered) duplex.push('response');
+    check(String(duplex.read()) === (buffered ? 'request' : 'response'),
+        'the caller can consume the independent readable half after writer.close');
+    if (!buffered) duplex.push(null);
+    await tick();
+    check(duplex.readableEnded && duplex.closed && destroys === 1,
+        'the readable owner triggers exactly one cleanup after it consumes EOF');
+    writer.releaseLock();
+}
+for (const alreadyDestroying of [false, true]) for (const failCleanup of [false, true]) {
+    let finishDestroy, destroys = 0, outcome = 'pending';
+    const duplex = new Duplex({
+        read() {},
+        destroy(_error, callback) { destroys++; finishDestroy = callback; },
+    });
+    if (alreadyDestroying) {
+        duplex.end();
+        await tick();
+        duplex.destroy();
+    } else {
+        duplex.push(null);
+        await tick();
+    }
+    const writer = Writable.toWeb(duplex).getWriter();
+    writer.closed.catch(() => {});
+    const close = writer.close();
+    close.then(() => { outcome = 'closed'; }, () => { outcome = 'failed'; });
+    await tick();
+    check(outcome === 'pending' && destroys === 1 && duplex.destroyed && !duplex.closed,
+        'full completion and prior destruction retain their outstanding cleanup owner');
+    const reason = new Error('Duplex cleanup failed');
+    finishDestroy(failCleanup ? reason : null);
+    const result = await settle(close, 'owned Duplex close');
+    check(failCleanup ? !result.ok && result.error === reason : result.ok,
+        'owned Duplex cleanup reports its actual success or late failure');
+    check(duplex.closed && destroys === 1 && duplex.listenerCount('error') === 0 &&
+        duplex.listenerCount('drain') === 0, 'settled Duplex cleanup releases writable observers');
+    writer.releaseLock();
+}
+return checks;
+",
+            20,
         );
     }
 
