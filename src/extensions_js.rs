@@ -15013,6 +15013,266 @@ export function copyFileSync(src, dest, mode = 0) {
     flag: (flags & constants.COPYFILE_EXCL) !== 0 ? "wx" : "w",
   });
 }
+
+function copyError(code, message, path, dest, cause) {
+  const error = code === "ERR_INVALID_ARG_TYPE" ? new TypeError(message) : new Error(message);
+  error.code = code;
+  error.syscall = "cp";
+  error.path = path;
+  error.dest = dest;
+  if (cause !== undefined) error.cause = cause;
+  return error;
+}
+
+function copyStat(path, follow = false) {
+  try { return follow ? statSync(path) : lstatSync(path); }
+  catch (error) { if (error?.code === "ENOENT") return undefined; throw error; }
+}
+
+function copyPathKey(path) {
+  const normalized = __pi_vfs.normalizePath(path);
+  return globalThis.process?.platform === "win32" || /^[A-Za-z]:\//.test(normalized)
+    ? normalized.toLowerCase() : normalized;
+}
+
+function copyIdentity(stat) {
+  return stat && Number.isSafeInteger(stat.ino) && stat.ino > 0
+    ? String(stat.dev) + ":" + String(stat.ino) : null;
+}
+
+function copyKind(stat) {
+  return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
+}
+
+// Resolve an absent destination through its nearest existing ancestor, too:
+// a missing leaf below a native or virtual alias must not hide tree overlap.
+function copyCanonicalPath(path, entryOnly = false) {
+  let current = __pi_vfs.resolvePathForRead(path, !entryOnly);
+  const suffix = [];
+  if (entryOnly) {
+    const parent = __pi_vfs.dirname(current);
+    suffix.push(current.slice(__pi_vfs.childPrefix(parent).length));
+    current = parent;
+  }
+  for (;;) {
+    const stat = copyStat(current, true);
+    if (stat) {
+      if (suffix.length && !stat.isDirectory()) {
+        throw copyError("ENOTDIR", "cp destination parent is not a directory", path);
+      }
+      const canonical = String(realpathSync(current));
+      return copyPathKey(suffix.length
+        ? __pi_vfs.childPrefix(canonical) + suffix.reverse().join("/") : canonical);
+    }
+    if (copyStat(current)?.isSymbolicLink()) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp cannot traverse a dangling destination link", path);
+    }
+    const parent = __pi_vfs.dirname(current);
+    if (parent === current) throw copyError("ENOENT", "cp ancestor does not exist", path);
+    suffix.push(current.slice(__pi_vfs.childPrefix(parent).length));
+    current = parent;
+  }
+}
+
+function copyDirectoryEntries(path) {
+  try { return readDirectory(path, { withFileTypes: true }, 4096); }
+  catch (error) {
+    if (error?.code === "ERR_FS_WATCHER_LIMIT") {
+      throw copyError("ERR_FS_CP_LIMIT", "cp directory entry limit is 4096", path, undefined, error);
+    }
+    throw error;
+  }
+}
+
+async function copyTree(src, dest, opts = {}) {
+  const scope = globalThis.__pi_fs_watch_runtime;
+  if (!scope) throw new Error("node:fs operation scope unavailable");
+  const owner = scope.owner(), generation = scope.generation();
+  const assertScope = () => {
+    if (scope.owner() !== owner || scope.generation() !== generation) {
+      throw copyError("EACCES", "cp extension scope changed or runtime was reset");
+    }
+  };
+  if (opts === null || typeof opts !== "object") {
+    throw copyError("ERR_INVALID_ARG_TYPE", "cp options must be an object");
+  }
+  // Capture and validate caller options before any path access or filter call.
+  const flags = copyFileFlags(opts.mode);
+  const options = {};
+  for (const name of ["recursive", "dereference", "force", "errorOnExist", "preserveTimestamps", "verbatimSymlinks"]) {
+    const value = opts[name];
+    options[name] = value === undefined ? name === "force" : value;
+    if (typeof options[name] !== "boolean") {
+      throw copyError("ERR_INVALID_ARG_TYPE", "cp " + name + " must be a boolean");
+    }
+  }
+  const filter = opts.filter;
+  if (filter !== undefined && typeof filter !== "function") {
+    throw copyError("ERR_INVALID_ARG_TYPE", "cp filter must be a function");
+  }
+  assertScope();
+  const source = String(src ?? ""), destination = String(dest ?? "");
+  assertScope();
+  const plan = [], pending = [{ src: source, dest: destination, depth: 0, ancestors: [] }];
+  let visited = 0;
+  const inspect = entry => {
+    assertScope();
+    const resolvedSource = __pi_vfs.resolvePathForRead(entry.src, options.dereference);
+    const resolvedDestination = __pi_vfs.resolvePathForWrite(entry.dest, false);
+    const stat = options.dereference ? statSync(entry.src) : lstatSync(entry.src);
+    const kind = copyKind(stat);
+    if (kind === "other") throw copyError("ERR_FS_CP_EINVAL", "cp requires regular files, directories or virtual symlinks", entry.src, entry.dest);
+    if (kind === "dir" && !options.recursive) {
+      throw copyError("ERR_FS_EISDIR", "cp requires recursive: true to copy a directory", entry.src, entry.dest);
+    }
+    const existing = copyStat(entry.dest);
+    if (existing && (kind === "dir") !== existing.isDirectory()) {
+      throw copyError(kind === "dir" ? "ERR_FS_CP_DIR_TO_NON_DIR" : "ERR_FS_CP_NON_DIR_TO_DIR",
+        "cp cannot replace a directory with a non-directory or vice versa", entry.src, entry.dest);
+    }
+    let skip = false;
+    if (existing && kind !== "dir" && (!options.force || (flags & constants.COPYFILE_EXCL) !== 0)) {
+      const exists = copyError("EEXIST", "cp destination already exists", entry.src, entry.dest);
+      if (!options.force && options.errorOnExist) {
+        throw copyError("ERR_FS_CP_EEXIST", "cp destination already exists", entry.src, entry.dest, exists);
+      }
+      // Preserve explicitly requested exclusive creation even when force is
+      // false. An implicit skip must not hide an explicit EXCL failure.
+      if ((flags & constants.COPYFILE_EXCL) !== 0) throw exists;
+      skip = true;
+    }
+    if (!skip && existing?.isSymbolicLink()) {
+      throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp cannot replace a destination symlink", entry.src, entry.dest);
+    }
+    let link;
+    if (kind === "link" && !skip) {
+      if (!__pi_vfs.symlinks.has(resolvedSource) || __pi_vfs.isPersistentPath(resolvedDestination)) {
+        throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp symlink creation requires virtual source and destination entries; use dereference for admitted targets", entry.src, entry.dest);
+      }
+      if (existing && !__pi_vfs.files.has(resolvedDestination)) {
+        throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp cannot replace a native entry with a virtual symlink", entry.src, entry.dest);
+      }
+      link = readlinkSync(entry.src);
+      if (!options.verbatimSymlinks) {
+        const absolute = /^(?:\/|[A-Za-z]:[\\/])/.test(link);
+        link = __pi_vfs.normalizePath(absolute ? link : __pi_vfs.childPrefix(__pi_vfs.dirname(entry.src)) + link);
+      }
+    }
+    if (!skip && options.preserveTimestamps && kind !== "link" && __pi_vfs.isPersistentPath(resolvedDestination)) {
+      throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp cannot preserve timestamps in persistent storage", entry.src, entry.dest);
+    }
+    return { kind, stat, identity: copyIdentity(stat), skip, link,
+      sourceKey: copyCanonicalPath(entry.src, kind === "link"),
+      destinationKey: copyCanonicalPath(entry.dest, existing?.isSymbolicLink()),
+      destinationIdentity: copyIdentity(existing) };
+  };
+  // Bound metadata and plan memory, avoid call-stack recursion, and finish
+  // every async filter and unsupported-operation check before creating files.
+  while (pending.length) {
+    const entry = pending.pop();
+    if (++visited > 16384 || entry.depth > 64) {
+      throw copyError("ERR_FS_CP_LIMIT", "cp traversal limit is 16384 entries and 64 directory levels", entry.src, entry.dest);
+    }
+    if (filter) {
+      assertScope();
+      const accepted = await filter(entry.src, entry.dest);
+      assertScope();
+      if (!accepted) continue;
+    }
+    Object.assign(entry, inspect(entry));
+    if (entry.sourceKey === entry.destinationKey ||
+        (entry.identity !== null && entry.identity === entry.destinationIdentity) ||
+        (entry.kind === "dir" && (entry.destinationKey.startsWith(__pi_vfs.childPrefix(entry.sourceKey)) ||
+          entry.sourceKey.startsWith(__pi_vfs.childPrefix(entry.destinationKey))))) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp source and destination overlap", entry.src, entry.dest);
+    }
+    if (entry.kind === "dir") {
+      const identity = entry.identity === null ? null : "inode:" + entry.identity;
+      if (entry.ancestors.includes(entry.sourceKey) || (identity && entry.ancestors.includes(identity))) {
+        throw copyError("ELOOP", "cp detected a directory symlink cycle", entry.src, entry.dest);
+      }
+      const ancestors = entry.ancestors.concat(entry.sourceKey, identity === null ? [] : [identity]);
+      const children = copyDirectoryEntries(entry.src);
+      if (visited + pending.length + children.length > 16384) {
+        throw copyError("ERR_FS_CP_LIMIT", "cp traversal entry limit is 16384", entry.src, entry.dest);
+      }
+      for (let index = children.length - 1; index >= 0; index--) {
+        const name = children[index].name;
+        pending.push({ src: __pi_vfs.childPrefix(entry.src) + name,
+          dest: __pi_vfs.childPrefix(entry.dest) + name, depth: entry.depth + 1, ancestors });
+      }
+    }
+    plan.push(entry);
+  }
+  if (!plan.length) return;
+  const sourceNames = new Set(plan.map(entry => entry.sourceKey));
+  const sourceIdentities = new Set(plan.map(entry => entry.identity).filter(value => value !== null));
+  const sourceDirectories = new Set(plan.filter(entry => entry.kind === "dir").map(entry => entry.sourceKey));
+  const sortedDirectories = Array.from(sourceDirectories).sort();
+  const containsSourceDirectory = path => {
+    const prefix = __pi_vfs.childPrefix(path);
+    let low = 0, high = sortedDirectories.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (sortedDirectories[middle] < prefix) low = middle + 1; else high = middle;
+    }
+    return low < sortedDirectories.length && sortedDirectories[low].startsWith(prefix);
+  };
+  const validate = entry => {
+    const current = inspect(entry);
+    if (current.kind !== entry.kind || current.sourceKey !== entry.sourceKey || current.identity !== entry.identity ||
+        current.destinationKey !== entry.destinationKey) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp paths changed while preparing the copy", entry.src, entry.dest);
+    }
+    if (sourceNames.has(current.destinationKey) ||
+        (current.destinationIdentity !== null && sourceIdentities.has(current.destinationIdentity)) ||
+        (current.kind === "dir" && containsSourceDirectory(current.destinationKey))) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp source and destination overlap", entry.src, entry.dest);
+    }
+    let ancestor = current.destinationKey;
+    for (;;) {
+      if (sourceDirectories.has(ancestor)) throw copyError("ERR_FS_CP_EINVAL", "cp destination is inside the source tree", entry.src, entry.dest);
+      const parent = __pi_vfs.dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
+    }
+    return current;
+  };
+  // Later filters can rewrite earlier paths. Revalidate the complete plan
+  // before the first write, then every entry at its actual mutation boundary.
+  for (const entry of plan) validate(entry);
+  for (const entry of plan) {
+    const current = validate(entry);
+    if (current.skip) continue;
+    if (entry.kind === "dir") {
+      mkdirSync(entry.dest, { recursive: true });
+    } else if (entry.kind === "link") {
+      if (copyStat(entry.dest)) unlinkSync(entry.dest);
+      mkdirSync(__pi_vfs.dirname(entry.dest), { recursive: true });
+      symlinkSync(current.link, entry.dest);
+    } else {
+      mkdirSync(__pi_vfs.dirname(entry.dest), { recursive: true });
+      try { copyFileSync(entry.src, entry.dest, flags | (options.force ? 0 : constants.COPYFILE_EXCL)); }
+      catch (error) {
+        if (options.force || error?.code !== "EEXIST") throw error;
+        if (options.errorOnExist) throw copyError("ERR_FS_CP_EEXIST", "cp destination already exists", entry.src, entry.dest, error);
+        if ((flags & constants.COPYFILE_EXCL) !== 0) throw error;
+        continue;
+      }
+    }
+    entry.copied = true;
+  }
+  // Directory timestamps must be applied after their children are created.
+  if (options.preserveTimestamps) {
+    for (let index = plan.length - 1; index >= 0; index--) {
+      const entry = plan[index];
+      if (entry.copied && entry.kind !== "link") {
+        assertScope();
+        utimesSync(entry.dest, entry.stat.atimeMs / 1000, entry.stat.mtimeMs / 1000);
+      }
+    }
+  }
+}
 export function renameSync(oldPath, newPath) {
   const src = __pi_vfs.resolvePathForWrite(oldPath, false);
   const dst = __pi_vfs.resolvePathForWrite(newPath, false);
@@ -16235,40 +16495,7 @@ export const promises = {
   rm: async (path, opts) => rmSync(path, opts),
   rename: async (oldPath, newPath) => renameSync(oldPath, newPath),
   copyFile: async (src, dest, mode) => copyFileSync(src, dest, mode),
-  cp: async (src, dest, opts = {}) => {
-    if (opts === null || typeof opts !== "object") {
-      const error = new TypeError("cp options must be an object");
-      error.code = "ERR_INVALID_ARG_TYPE";
-      throw error;
-    }
-    if (opts.recursive) {
-      throw new Error("node:fs.promises.cp recursive copy is not supported in PiJS");
-    }
-    const flags = copyFileFlags(opts.mode);
-    const forceOption = opts.force, errorOnExistOption = opts.errorOnExist;
-    const force = forceOption === undefined ? true : forceOption;
-    const errorOnExist = errorOnExistOption === undefined ? false : errorOnExistOption;
-    if (typeof force !== "boolean" || typeof errorOnExist !== "boolean") {
-      const error = new TypeError("cp force and errorOnExist must be booleans");
-      error.code = "ERR_INVALID_ARG_TYPE";
-      throw error;
-    }
-    try {
-      return copyFileSync(src, dest, flags | (force ? 0 : constants.COPYFILE_EXCL));
-    } catch (error) {
-      if (force || error?.code !== "EEXIST") throw error;
-      if (errorOnExist) {
-        const exists = new Error("cp destination already exists");
-        exists.code = "ERR_FS_CP_EEXIST";
-        exists.cause = error;
-        throw exists;
-      }
-      // This limited cp wrapper preserves an explicit no-overwrite mode even
-      // though Node's full cp gives force precedence over COPYFILE_EXCL.
-      if ((flags & constants.COPYFILE_EXCL) !== 0) throw error;
-      return undefined;
-    }
-  },
+  cp: copyTree,
   appendFile: async (path, data, opts) => appendFileSync(promiseFileTarget(path), data, opts),
   open: async (path, flags = "r", mode) => makeFileHandle(openSync(path, flags, mode)),
   truncate: async (path, len = 0) => truncateSync(path, len),
@@ -55376,14 +55603,420 @@ for (const api of ['embedded', 'module']) {
         check(!invalid.ok && invalid.error.code === 'ERR_INVALID_ARG_TYPE' && sourceReads === 0 &&
             fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid cp options cannot start copying');
     }
-    const recursive = await settle(copy(observedSource, destination, { recursive: true }), api + ' unsupported recursion');
-    check(!recursive.ok && String(recursive.error).includes('recursive copy is not supported') && sourceReads === 0 &&
-        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' recursive cp remains explicitly unsupported');
+    const recursive = await settle(copy(observedSource, destination, { recursive: 'true' }), api + ' invalid recursion option');
+    check(!recursive.ok && recursive.error.code === 'ERR_INVALID_ARG_TYPE' && sourceReads === 0 &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid recursion fails before path access or mutation');
 }
 return checks;
 ",
             36,
         );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_copies_filtered_trees_and_preserves_skipped_data() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+for (const api of ['embedded', 'module']) {
+    const copy = (source, destination, options) =>
+        (api === 'embedded' ? fs.promises.cp : promised.cp)(source, destination, options);
+    const root = '/tmp/recursive-copy-' + api, source = root + '/source', destination = root + '/destination';
+    fs.mkdirSync(source + '/nested/empty', { recursive: true });
+    fs.mkdirSync(source + '/excluded', { recursive: true });
+    fs.writeFileSync(source + '/existing', 'source replacement');
+    fs.writeFileSync(source + '/nested/data', new Uint8Array([0, 255, 128, 65]));
+    fs.writeFileSync(source + '/excluded/secret', 'filtered out');
+    fs.utimesSync(source + '/nested/data', 100, 200);
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(destination + '/existing', 'keep destination');
+    fs.utimesSync(destination + '/existing', 300, 400);
+    fs.writeFileSync(destination + '/unrelated', 'keep unrelated');
+    const seen = [];
+    const result = await success(copy(source, destination, { recursive: true, force: false, preserveTimestamps: true,
+        async filter(from, to) { await tick(2); seen.push([from, to]); return !from.endsWith('/excluded'); },
+    }), api + ' directory copy');
+    check(result === undefined, api + ' recursive copy resolves without a fabricated result');
+    check(fs.readFileSync(destination + '/nested/data', 'hex') === '00ff8041', api + ' nested binary bytes are copied');
+    check(fs.statSync(destination + '/nested/empty').isDirectory(), api + ' empty directories are copied');
+    check(!fs.existsSync(destination + '/excluded') && !seen.some(([from]) => from.endsWith('/secret')),
+        api + ' excluding a directory prunes traversal and creation');
+    check(seen.every(([from, to]) => to === destination + from.slice(source.length)) && seen[0][0] === source,
+        api + ' async filters receive paired root and nested paths');
+    const retained = fs.statSync(destination + '/existing');
+    check(retained.atimeMs === 300000 && retained.mtimeMs === 400000 &&
+        fs.readFileSync(destination + '/existing', 'utf8') === 'keep destination', api + ' force false preserves existing bytes and timestamps');
+    const copied = fs.statSync(destination + '/nested/data');
+    check(copied.mtimeMs === 200000, api + ' copied file timestamps are preserved');
+    check(fs.readFileSync(destination + '/unrelated', 'utf8') === 'keep unrelated', api + ' existing directories merge without deleting unrelated data');
+    await success(copy(source + '/existing', destination + '/existing', { recursive: true }), api + ' recursive option on file');
+    check(fs.readFileSync(destination + '/existing', 'utf8') === 'source replacement', api + ' recursive option also supports regular files');
+    const filtered = root + '/filtered';
+    await success(copy(source, filtered, { recursive: true, filter: async () => false }), api + ' rejected root');
+    check(!fs.existsSync(filtered), api + ' rejected root creates nothing');
+}
+return checks;
+",
+            20,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_handles_links_and_rejects_overlap_before_writes() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const root = '/tmp/copy-links', source = root + '/source';
+fs.mkdirSync(source + '/nested', { recursive: true });
+fs.writeFileSync(source + '/data', 'source bytes');
+fs.writeFileSync(source + '/nested/value', 'nested bytes');
+fs.symlinkSync('data', source + '/relative');
+fs.symlinkSync('nested', source + '/directory-link');
+await success(fs.promises.cp(source, root + '/verbatim', { recursive: true, verbatimSymlinks: true }), 'verbatim symlinks');
+check(fs.lstatSync(root + '/verbatim/relative').isSymbolicLink() && fs.readlinkSync(root + '/verbatim/relative') === 'data',
+    'verbatim symlinks retain authored targets');
+check(fs.readFileSync(root + '/verbatim/relative', 'utf8') === 'source bytes', 'relative links resolve within the copied tree');
+check(fs.lstatSync(root + '/verbatim/directory-link').isSymbolicLink(), 'default traversal preserves directory links instead of descending');
+await success(fs.promises.cp(source + '/relative', root + '/resolved-link'), 'resolved symlink');
+check(fs.readlinkSync(root + '/resolved-link') === source + '/data', 'ordinary copied relative links retain their source target');
+await success(fs.promises.cp(source, root + '/dereferenced', { recursive: true, dereference: true }), 'dereferenced tree');
+check(fs.lstatSync(root + '/dereferenced/relative').isFile() &&
+    fs.readFileSync(root + '/dereferenced/relative', 'utf8') === 'source bytes', 'dereference copies linked file data');
+check(fs.lstatSync(root + '/dereferenced/directory-link').isDirectory() &&
+    fs.readFileSync(root + '/dereferenced/directory-link/value', 'utf8') === 'nested bytes', 'dereference traverses admitted directory targets');
+for (const [from, to] of [[source, source], [source, source + '/child'], [source + '/nested', root]]) {
+    const rejected = await settle(fs.promises.cp(from, to, { recursive: true }), 'overlap');
+    check(!rejected.ok && rejected.error.code === 'ERR_FS_CP_EINVAL', 'overlapping source and destination are refused');
+}
+check(!fs.existsSync(source + '/child') && fs.readFileSync(source + '/data', 'utf8') === 'source bytes',
+    'overlap refusal creates no child and preserves source bytes');
+fs.symlinkSync(source, root + '/alias');
+const alias = await settle(fs.promises.cp(source, root + '/alias/child', { recursive: true }), 'parent alias');
+check(!alias.ok && alias.error.code === 'ERR_FS_CP_EINVAL' && !fs.existsSync(source + '/child'),
+    'missing destination beneath an alias cannot hide source containment');
+const sameFile = await settle(fs.promises.cp(source + '/data', source + '/relative', { dereference: true }), 'same target');
+check(!sameFile.ok && fs.readFileSync(source + '/data', 'utf8') === 'source bytes', 'copy to a destination link cannot truncate its source target');
+fs.symlinkSync('..', source + '/nested/cycle');
+const cyclic = await settle(fs.promises.cp(source, root + '/cycle-output', { recursive: true, dereference: true }), 'cycle');
+check(!cyclic.ok && cyclic.error.code === 'ELOOP' && !fs.existsSync(root + '/cycle-output'), 'symlink cycles fail before any destination is created');
+const noRecursive = await settle(fs.promises.cp(source, root + '/no-recursion'), 'missing recursive option');
+check(!noRecursive.ok && noRecursive.error.code === 'ERR_FS_EISDIR' && !fs.existsSync(root + '/no-recursion'),
+    'directory copy requires explicit recursion');
+const changedSource = root + '/changing-source', changedDestination = root + '/changing-destination';
+fs.mkdirSync(changedSource, { recursive: true });
+fs.writeFileSync(changedSource + '/a', 'keep source a');
+fs.writeFileSync(changedSource + '/z', 'keep source z');
+const changed = await settle(fs.promises.cp(changedSource, changedDestination, { recursive: true,
+    async filter(from) {
+        await tick(2);
+        if (from.endsWith('/z')) fs.symlinkSync(changedSource, changedDestination);
+        return true;
+    },
+}), 'filter replaces destination');
+check(!changed.ok && fs.readFileSync(changedSource + '/a', 'utf8') === 'keep source a' &&
+    fs.lstatSync(changedDestination).isSymbolicLink(), 'later async filter cannot redirect earlier planned writes into the source');
+const retain = root + '/retain';
+await success(fs.promises.cp(changedSource, retain, { recursive: true, force: false, preserveTimestamps: true,
+    async filter(from) {
+        await tick(2);
+        if (from.endsWith('/z')) {
+            fs.writeFileSync(retain + '/a', 'created by filter');
+            fs.utimesSync(retain + '/a', 111, 222);
+        }
+        return true;
+    },
+}), 'filter creates skipped destination');
+const retained = fs.statSync(retain + '/a');
+check(retained.atimeMs === 111000 && retained.mtimeMs === 222000 && fs.readFileSync(retain + '/a', 'utf8') === 'created by filter',
+    'later-created force-false destination retains bytes and times');
+check(fs.readFileSync(retain + '/z', 'utf8') === 'keep source z', 'later-created skipped file does not stop independent copies');
+return checks;
+",
+            17,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_preflights_limits_and_filter_failures() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const root = '/tmp/copy-bounds', source = root + '/source';
+fs.mkdirSync(source, { recursive: true });
+fs.writeFileSync(source + '/a', 'preserve source');
+fs.writeFileSync(source + '/z', 'last source');
+const reason = new Error('filter refused');
+const filtered = await settle(fs.promises.cp(source, root + '/failed-filter', { recursive: true,
+    async filter(from) { await tick(2); if (from.endsWith('/z')) throw reason; return true; },
+}), 'filter rejection');
+check(!filtered.ok && filtered.error === reason && !fs.existsSync(root + '/failed-filter'), 'filter failure retains its identity and creates no partial tree');
+let pathReads = 0;
+const observed = { toString() { pathReads++; return source; } };
+for (const options of [{ recursive: 1 }, { dereference: 'false' }, { preserveTimestamps: 1 }, { verbatimSymlinks: 0 }, { filter: true }]) {
+    const rejected = await settle(fs.promises.cp(observed, root + '/invalid', options), 'invalid options');
+    check(!rejected.ok && rejected.error.code === 'ERR_INVALID_ARG_TYPE' && pathReads === 0 && !fs.existsSync(root + '/invalid'),
+        'invalid copy options reject before any path access');
+}
+fs.mkdirSync(root + '/deep', { recursive: true });
+let deep = root + '/deep';
+for (let i = 0; i < 65; i++) { deep += '/d'; fs.mkdirSync(deep); }
+const depth = await settle(fs.promises.cp(root + '/deep', root + '/depth-output', { recursive: true }), 'depth bound');
+check(!depth.ok && depth.error.code === 'ERR_FS_CP_LIMIT' && !fs.existsSync(root + '/depth-output'),
+    'deep trees hit a deterministic bound without recursive stack overflow or partial output');
+fs.mkdirSync(root + '/wide');
+for (let i = 0; i < 4097; i++) fs.writeFileSync(root + '/wide/file-' + i, 'x');
+const width = await settle(fs.promises.cp(root + '/wide', root + '/width-output', { recursive: true }), 'directory bound');
+check(!width.ok && width.error.code === 'ERR_FS_CP_LIMIT' && !fs.existsSync(root + '/width-output'),
+    'wide directory scans stop at their bound before creating output');
+return checks;
+",
+            8,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_refuses_changed_owner_and_reset_generations() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create copy scope runtime");
+            let script = r#"
+globalThis.copyScope = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const result = {};
+    const tick = async () => { for (let i = 0; i < 96; i++) await Promise.resolve(); };
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    fs.mkdirSync('/tmp/copy-scope-source');
+    fs.writeFileSync('/tmp/copy-scope-source/data', 'original');
+    await fs.promises.cp('/tmp/copy-scope-source', '/tmp/copy-scope-success', {
+        recursive: true, filter: async () => { await tick(); return true; },
+    });
+    result.successData = fs.readFileSync('/tmp/copy-scope-success/data', 'utf8');
+    __pi_end_extension(__pi_test_secret);
+    await tick();
+
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    let releasePromise;
+    fs.promises.cp('/tmp/copy-scope-source', '/tmp/copy-scope-denied', {
+        recursive: true, filter: () => new Promise(resolve => { releasePromise = resolve; }),
+    }).then(() => { result.promiseCode = 'unexpected success'; }, error => { result.promiseCode = error.code; });
+    __pi_end_extension(__pi_test_secret);
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.b');
+    releasePromise(true);
+    await tick();
+    result.foreignRestored = __pi_get_current_extension_id() === 'ext.copy.b';
+    __pi_end_extension(__pi_test_secret);
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    result.noForeignMutation = !fs.existsSync('/tmp/copy-scope-denied');
+    result.source = fs.readFileSync('/tmp/copy-scope-source/data', 'utf8');
+
+    let pathReads = 0;
+    await fs.promises.cp({ toString() { pathReads++; return '/tmp/copy-scope-source'; } }, '/tmp/copy-scope-getter', {
+        get recursive() {
+            __pi_end_extension(__pi_test_secret);
+            __pi_begin_extension(__pi_test_secret, 'ext.copy.b');
+            return true;
+        },
+    }).then(() => { result.getterCode = 'unexpected success'; }, error => { result.getterCode = error.code; });
+    result.getterPathReads = pathReads;
+    __pi_end_extension(__pi_test_secret);
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    result.noGetterMutation = !fs.existsSync('/tmp/copy-scope-getter');
+
+    let releaseResetPromise;
+    fs.promises.cp('/tmp/copy-scope-source', '/tmp/copy-scope-reset', {
+        recursive: true, filter: () => new Promise(resolve => { releaseResetPromise = resolve; }),
+    }).then(() => { result.resetCode = 'unexpected success'; }, error => { result.resetCode = error.code; });
+    __pi_vfs_api.reset(__pi_test_secret);
+    releaseResetPromise(true);
+    await tick();
+    result.noResurrection = !fs.existsSync('/tmp/copy-scope-reset');
+    __pi_end_extension(__pi_test_secret);
+    globalThis.copyScope = { ...result, done: true };
+})().catch(error => { globalThis.copyScope.error = String(error); });
+"#;
+            runtime
+                .eval(&privileged_test_script(&runtime, script))
+                .await
+                .expect("evaluate copy scope and reset fixture");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "copyScope").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            for key in [
+                "foreignRestored",
+                "noForeignMutation",
+                "noGetterMutation",
+                "noResurrection",
+            ] {
+                assert_eq!(result[key], json!(true), "{key}: {result}");
+            }
+            for key in ["promiseCode", "getterCode", "resetCode"] {
+                assert_eq!(result[key], json!("EACCES"), "{key}: {result}");
+            }
+            assert_eq!(result["getterPathReads"], json!(0), "{result}");
+            assert_eq!(result["successData"], json!("original"));
+            assert_eq!(result["source"], json!("original"));
+        });
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_persists_complete_filtered_trees_through_host_storage() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            let data = root.join("data");
+            let foreign = root.join("foreign");
+            let bytes = [0_u8, 255, 10, 128, 65];
+            std::fs::create_dir_all(root.join("source/nested/empty")).expect("source directories");
+            std::fs::write(root.join("source/nested/payload.bin"), bytes).expect("binary source");
+            std::fs::write(root.join("source/keep.txt"), b"new source content")
+                .expect("source file");
+            std::fs::write(root.join("source/skip.txt"), b"filtered content")
+                .expect("filtered file");
+            std::fs::create_dir_all(&data).expect("persistent storage root");
+            std::fs::create_dir_all(&foreign).expect("foreign storage root");
+            for api in ["embedded", "module"] {
+                std::fs::create_dir_all(data.join(api)).expect("destination directory");
+                std::fs::write(data.join(api).join("keep.txt"), b"retained destination")
+                    .expect("existing destination");
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.recursive-copy".to_string(),
+            )
+            .await
+            .expect("create owner runtime");
+            runtime
+                .add_persistent_storage_root(data.clone(), "ext.recursive-copy")
+                .expect("grant persistent destination");
+            runtime
+                .add_persistent_storage_root(foreign.clone(), "ext.other")
+                .expect("register foreign ownership boundary");
+            runtime
+                .eval(
+                    r"
+globalThis.persistentRecursiveCopy = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const promised = await import('node:fs/promises');
+    const copied = [];
+    let filters = 0;
+    for (const api of ['embedded', 'module']) {
+        const options = { recursive: true, force: false, async filter(source) {
+            await Promise.resolve();
+            filters++;
+            return !source.endsWith('/skip.txt');
+        } };
+        const destination = 'data/' + api;
+        const value = api === 'embedded' ? await fs.promises.cp('source', destination, options)
+            : await promised.cp('source', destination, options);
+        copied.push({ api, returnedUndefined: value === undefined });
+    }
+    let timestampCode, denied;
+    try { await promised.cp('source', 'data/timestamps', { recursive: true, preserveTimestamps: true }); }
+    catch (error) { timestampCode = error.code; }
+    try { await promised.cp('source', 'foreign/denied', { recursive: true }); }
+    catch (error) { denied = String(error).includes('denied'); }
+    globalThis.persistentRecursiveCopy = { done: true, copied, filters, timestampCode, denied };
+})().catch(error => { globalThis.persistentRecursiveCopy.error = String(error); });
+",
+                )
+                .await
+                .expect("exercise recursive persistent copies");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "persistentRecursiveCopy").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            assert_eq!(
+                result["timestampCode"],
+                json!("ERR_PI_SHIM_UNSUPPORTED_OPERATION")
+            );
+            assert_eq!(result["denied"], json!(true), "{result}");
+            assert_eq!(
+                result["filters"],
+                json!(12),
+                "every visible entry reaches the async filter"
+            );
+            for (index, api) in ["embedded", "module"].into_iter().enumerate() {
+                assert_eq!(
+                    result["copied"][index],
+                    json!({ "api": api, "returnedUndefined": true })
+                );
+                let destination = data.join(api);
+                assert_eq!(
+                    std::fs::read(destination.join("nested/payload.bin")).expect("host binary"),
+                    bytes
+                );
+                assert_eq!(
+                    std::fs::read(destination.join("keep.txt")).expect("retained host file"),
+                    b"retained destination"
+                );
+                assert!(
+                    destination.join("nested/empty").is_dir(),
+                    "empty directories are persisted"
+                );
+                assert!(
+                    !destination.join("skip.txt").exists(),
+                    "filter exclusion reaches real storage"
+                );
+            }
+            assert!(
+                !data.join("timestamps").exists(),
+                "unsupported metadata fails before directory creation"
+            );
+            assert!(
+                !foreign.join("denied").exists(),
+                "copy cannot publish inside another extension's storage"
+            );
+            assert_eq!(
+                std::fs::read(root.join("source/nested/payload.bin")).expect("original source"),
+                bytes
+            );
+
+            #[cfg(unix)]
+            {
+                std::fs::create_dir_all(root.join("linked-source")).expect("linked source");
+                std::fs::write(root.join("linked-source/a-before-link"), b"must not be copied")
+                    .expect("earlier regular source");
+                std::os::unix::fs::symlink(
+                    "../source/nested/payload.bin",
+                    root.join("linked-source/z-link"),
+                )
+                .expect("native source symlink");
+                runtime
+                    .eval(
+                        r"
+globalThis.persistentLinkCopy = { done: false };
+(async () => {
+    const { cp } = await import('node:fs/promises');
+    let code;
+    try { await cp('linked-source', 'data/unsupported-link', { recursive: true }); }
+    catch (error) { code = error.code; }
+    globalThis.persistentLinkCopy = { done: true, code };
+})().catch(error => { globalThis.persistentLinkCopy.error = String(error); });
+",
+                    )
+                    .await
+                    .expect("exercise native symlink preflight");
+                drain_until_idle(&runtime, &clock).await;
+                let result = get_global_json(&runtime, "persistentLinkCopy").await;
+                assert_eq!(result["done"], json!(true), "{result}");
+                assert_eq!(result["code"], json!("ERR_PI_SHIM_UNSUPPORTED_OPERATION"));
+                assert!(
+                    !data.join("unsupported-link").exists(),
+                    "unsupported native link fails before earlier file copy"
+                );
+            }
+        });
     }
 
     #[test]
