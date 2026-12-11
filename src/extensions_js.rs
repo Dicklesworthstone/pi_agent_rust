@@ -11340,7 +11340,7 @@ export class SSEClientTransport {
         "glob".to_string(),
         compressed_js_literal!(
             r#"
-import "node:fs";
+import { lstatSync, __pi_read_watch_directory } from "node:fs";
 
 function __pi_glob_vfs() {
   return globalThis.__pi_vfs_api || null;
@@ -11406,10 +11406,42 @@ function __pi_make_relative(base, full) {
   return full;
 }
 
+function __pi_glob_limit(path) {
+  const error = new Error("glob traversal limit is 16384 entries, 4096 entries per directory, 64 directory levels and 256 patterns");
+  error.code = "ERR_FS_GLOB_LIMIT";
+  error.path = path;
+  return error;
+}
+
+function __pi_glob_absent(error) {
+  return error?.code === "ENOENT" || error?.code === "ENOTDIR" ||
+    (error?.code === undefined && /^(?:ENOENT|ENOTDIR):/.test(error?.message ?? ""));
+}
+
+function __pi_glob_stat(path) {
+  try { return lstatSync(path); }
+  catch (error) {
+    if (__pi_glob_absent(error)) return null;
+    throw error;
+  }
+}
+
+function __pi_glob_scan(path) {
+  try { return __pi_read_watch_directory(path); }
+  catch (error) {
+    if (__pi_glob_absent(error)) return [];
+    if (error?.code === "ERR_FS_WATCHER_LIMIT") throw __pi_glob_limit(path);
+    throw error;
+  }
+}
+
+function __pi_glob_identity(stat) {
+  return stat && Number.isSafeInteger(stat.ino) && stat.ino > 0
+    ? String(stat.dev) + ":" + String(stat.ino) : null;
+}
+
 function __pi_collect(patterns, opts) {
   const vfs = __pi_glob_vfs();
-  if (!vfs || typeof vfs.listVisiblePaths !== "function") return [];
-  const visible = vfs.listVisiblePaths();
   const cwd = opts && typeof opts.cwd === "string" ? opts.cwd : undefined;
   const absolute = !!(opts && opts.absolute);
   const nodir = !!(opts && opts.nodir);
@@ -11424,18 +11456,80 @@ function __pi_collect(patterns, opts) {
       : String(cwd ?? "/").replace(/\\/g, "/");
 
   const results = new Set();
-  for (const rawPattern of patterns) {
-    const normalized = __pi_normalize(rawPattern, cwd);
-    const regex = __pi_glob_regex(normalized);
-    for (const file of visible.files) {
-      if (regex.test(file)) results.add(file);
+  const directories = new Map();
+  const metadata = new Map();
+  const visited = new Set();
+  const account = path => {
+    visited.add(path);
+    if (visited.size > 16384) throw __pi_glob_limit(path);
+  };
+  const statFor = path => {
+    if (!metadata.has(path)) metadata.set(path, __pi_glob_stat(path));
+    return metadata.get(path);
+  };
+  const accept = (path, stat, regex) => {
+    if (stat && regex.test(path) && (stat.isFile() || (!nodir && (stat.isDirectory() || stat.isSymbolicLink())))) {
+      results.add(path);
     }
-    if (!nodir) {
-      for (const dir of visible.dirs) {
-        if (regex.test(dir)) results.add(dir);
+  };
+  const normalizedPatterns = Array.from(new Set(patterns.map(pattern => __pi_normalize(pattern, cwd))));
+  if (normalizedPatterns.length > 256) throw __pi_glob_limit(base);
+  for (const normalized of normalizedPatterns) {
+    const regex = __pi_glob_regex(normalized);
+    // A Windows verbatim namespace contains a literal question mark before
+    // the drive/share. It is not the first wildcard directory to enumerate.
+    const namespaceLength = normalized.startsWith("//?/") ? 4 : 0;
+    const wildcardOffset = normalized.slice(namespaceLength).search(/[*?]/);
+    if (wildcardOffset < 0) {
+      account(normalized);
+      accept(normalized, statFor(normalized), regex);
+      continue;
+    }
+    const wildcard = namespaceLength + wildcardOffset;
+    const separator = normalized.lastIndexOf("/", wildcard);
+    let root = normalized.slice(0, separator) || "/";
+    if (root.endsWith(":")) root += "/";
+    const components = normalized.slice(separator + 1).split("/");
+    const firstRecursive = components.findIndex(component => component.includes("**"));
+    const matchers = components.map(__pi_glob_regex);
+    const pending = [{ path: root, depth: 0 }];
+    while (pending.length) {
+      const current = pending.pop();
+      if (current.depth > 64) throw __pi_glob_limit(current.path);
+      if (current.depth > 0) {
+        // A native directory can be replaced after its parent's listing. A
+        // queued child must still be a directory without following a link;
+        // only the caller's explicit literal prefix can name a root alias.
+        const currentStat = __pi_glob_stat(current.path);
+        if (currentStat && (!currentStat.isDirectory() ||
+            (current.identity !== null && __pi_glob_identity(currentStat) !== current.identity))) {
+          const error = new Error("glob directory changed during traversal");
+          error.code = "ERR_FS_GLOB_CHANGED";
+          error.path = current.path;
+          throw error;
+        }
+        if (!currentStat) continue;
       }
-      for (const link of visible.symlinks) {
-        if (regex.test(link)) results.add(link);
+      let names = directories.get(current.path);
+      if (!names) {
+        names = __pi_glob_scan(current.path);
+        directories.set(current.path, names);
+      }
+      for (const name of names) {
+        const path = (current.path.endsWith("/") ? current.path : current.path + "/") + name;
+        account(path);
+        // Patterns without ** have a finite path depth. Before the first
+        // recursive component, skip unrelated wildcard branches as well.
+        if ((firstRecursive < 0 || current.depth < firstRecursive) &&
+            !matchers[current.depth]?.test(name)) continue;
+        const stat = statFor(path);
+        accept(path, stat, regex);
+        if (stat?.isDirectory() && (firstRecursive >= 0 || current.depth + 1 < components.length)) {
+          // lstat deliberately leaves child directory symlinks as leaves.
+          // The caller can name an admitted alias in a literal prefix, but
+          // wildcard traversal cannot turn it into an unbounded cycle.
+          pending.push({ path, depth: current.depth + 1, identity: __pi_glob_identity(stat) });
+        }
       }
     }
   }
@@ -14818,7 +14912,103 @@ function readDirectory(path, opts, limit) {
   }
   return names;
 }
-export function readdirSync(path, opts) { return readDirectory(path, opts); }
+export function readdirSync(path, opts) {
+  const recursive = opts && typeof opts === "object" ? opts.recursive : undefined;
+  if (recursive !== undefined && typeof recursive !== "boolean") {
+    const error = new TypeError("readdir recursive must be a boolean");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+  if (!recursive) return readDirectory(path, opts);
+  const withFileTypes = !!opts.withFileTypes;
+  const encoding = opts.encoding ?? "utf8";
+  if (typeof encoding !== "string" || (encoding !== "buffer" && !Buffer.isEncoding(encoding))) {
+    const error = new TypeError("readdir encoding must be a supported Buffer encoding");
+    error.code = "ERR_INVALID_ARG_VALUE";
+    throw error;
+  }
+  const input = String(path ?? "");
+  const rootStat = statSync(input);
+  if (!rootStat.isDirectory()) {
+    const error = new Error("ENOTDIR: recursive readdir requires a directory");
+    error.code = "ENOTDIR";
+    throw error;
+  }
+  const limit = message => {
+    const error = new Error("recursive readdir " + message);
+    error.code = "ERR_FS_READDIR_LIMIT";
+    error.path = input;
+    return error;
+  };
+  const encode = name => encoding === "buffer" ? Buffer.from(name, "utf8")
+    : encoding === "utf8" || encoding === "utf-8" ? name : Buffer.from(name, "utf8").toString(encoding);
+  const nativeName = name => globalThis.process?.platform === "win32" ? name.replace(/\//g, "\\") : name;
+  const result = [], pending = [{ path: input, relative: "", depth: 0, ancestors: [] }];
+  let entryCount = 0;
+  for (let index = 0; index < pending.length; index++) {
+    const directory = pending[index];
+    if (directory.depth > 64) throw limit("depth limit is 64");
+    // Parent links are resolved through the existing read admission. Child
+    // symlinks are entries, never traversal edges; native aliases are checked
+    // against the active ancestry so bind-mount cycles also fail explicitly.
+    const directoryStat = index === 0 ? statSync(directory.path) : lstatSync(directory.path);
+    if (!directoryStat.isDirectory()) {
+      const error = new Error("recursive readdir directory changed during traversal");
+      error.code = "ERR_FS_READDIR_CHANGED";
+      error.path = directory.path;
+      throw error;
+    }
+    const identity = copyIdentity(directoryStat);
+    if (directory.depth !== 0 && identity !== directory.identity) {
+      const error = new Error("recursive readdir directory identity changed during traversal");
+      error.code = "ERR_FS_READDIR_CHANGED";
+      error.path = directory.path;
+      throw error;
+    }
+    const canonical = copyCanonicalPath(directory.path);
+    const inode = identity === null ? null : "inode:" + identity;
+    if (directory.ancestors.includes(canonical) || (inode !== null && directory.ancestors.includes(inode))) {
+      const error = new Error("ELOOP: recursive readdir detected a directory cycle");
+      error.code = "ELOOP";
+      throw error;
+    }
+    const ancestors = directory.ancestors.concat(canonical, inode === null ? [] : [inode]);
+    let children;
+    try { children = readDirectory(directory.path, { withFileTypes: true }, 4096); }
+    catch (error) {
+      if (error?.code === "ERR_FS_WATCHER_LIMIT") {
+        const bounded = limit("directory entry limit is 4096");
+        bounded.cause = error;
+        throw bounded;
+      }
+      throw error;
+    }
+    entryCount += children.length;
+    if (entryCount > 16384) throw limit("total entry limit is 16384");
+    for (const child of children) {
+      const childPath = __pi_vfs.childPrefix(directory.path) + child.name;
+      // The source can change after enumeration; fresh lstat distinguishes a
+      // replaced link from a directory before it can become a traversal edge.
+      const stat = lstatSync(childPath);
+      const relative = directory.relative ? directory.relative + "/" + child.name : child.name;
+      if (withFileTypes) {
+        result.push({
+          name: encode(child.name), parentPath: nativeName(directory.path),
+          isDirectory: () => stat.isDirectory(), isFile: () => stat.isFile(),
+          isSymbolicLink: () => stat.isSymbolicLink(),
+          isBlockDevice: () => stat.isBlockDevice(), isCharacterDevice: () => stat.isCharacterDevice(),
+          isFIFO: () => stat.isFIFO(), isSocket: () => stat.isSocket(),
+        });
+      } else {
+        result.push(encode(nativeName(relative)));
+      }
+      if (stat.isDirectory()) {
+        pending.push({ path: childPath, relative, depth: directory.depth + 1, ancestors, identity: copyIdentity(stat) });
+      }
+    }
+  }
+  return result;
+}
 // Recursive adapters use the same bounded, fail-closed scan as fs.watch.
 // This is not a new read capability: readDirectory retains path admission.
 export function __pi_read_watch_directory(path) { return readDirectory(path, undefined, 4096); }
@@ -34962,10 +35152,13 @@ mod tests {
         // real Writable corking removes 62 bytes (4091581a1).
         // Constructor signals cancel file transfers without opening pre-aborted
         // paths or changing the ownership of supplied descriptors.
+        // Exclusive file copies, preflighted recursive copies and bounded
+        // recursive directory discovery deliberately change this source.
+        // Exact-source diagnostics cover these edits; native DSR is pending.
         (
             "node:fs",
-            112_468,
-            "6004a43503f16543a2e1f99e824006c0d73c4543683c02f961c26ba4b24e1307",
+            130_323,
+            "cae90abee210aab1510efbc74c3e7095b967205b7db9d60b3e6765d997a6752d",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -35011,10 +35204,13 @@ mod tests {
         // and retire listeners only after all owned stream sides complete.
         // Iterable factories, async-generator transforms and function sinks
         // share cancellation, bound demand and await every admitted return.
+        // Caller-owned writable lifetimes and end:false pipelines add 7_804
+        // reviewed source bytes. Exact-source diagnostics retain existing
+        // controls; this receipt is not a native execution claim.
         (
             "node:stream",
-            85_678,
-            "846275a3d45783c1570126c22a42c16ab51ea9da33b0b2ab56e2816f230b890b",
+            93_482,
+            "123d596c2dc7a0205a7458fbe5003f0801437efdd2c33aa2d9a21c00b44c6edb",
         ),
         // First receipt for node:zlib: its 3,065-byte whole-buffer subset
         // grows to 10,729 bytes with native incremental Transform factories,
@@ -49415,6 +49611,161 @@ globalThis.retainedDecompressor = new DecompressionStream('deflate');
     }
 
     #[test]
+    fn pijs_glob_discovery_preserves_patterns_and_all_result_surfaces() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const glob = await import('glob');
+const root = '/glob-discovery';
+fs.mkdirSync(root + '/src/nested', { recursive: true });
+fs.mkdirSync(root + '/notes', { recursive: true });
+fs.writeFileSync(root + '/src/main.rs', 'main');
+fs.writeFileSync(root + '/src/nested/x.rs', 'library');
+fs.writeFileSync(root + '/src/nested/extra.txt', 'text');
+fs.writeFileSync(root + '/notes/plan.md', 'plan');
+fs.symlinkSync('.', root + '/src/cycle');
+const options = { cwd: root, nodir: true };
+const expected = ['src/main.rs', 'src/nested/x.rs'];
+const same = (actual, wanted) => JSON.stringify(actual) === JSON.stringify(wanted);
+check(same(glob.globSync('src/*.rs', options), ['src/main.rs']), 'single star stays at its authored directory depth');
+check(same(glob.globSync('src/**/*.rs', options), expected), 'double star discovers nested matches without following a directory cycle');
+check(same(glob.globSync('src/n*/?.rs', options), ['src/nested/x.rs']), 'wildcard path components and question marks retain matching behavior');
+check(same(glob.globSync(['notes/*.md', 'src/**/*.rs', 'src/*.rs'], options), ['notes/plan.md', ...expected]),
+    'multiple patterns merge sorted matches without duplicates');
+check(same(glob.globSync('src/**/*.rs', { ...options, absolute: true }), expected.map(path => root + '/' + path)),
+    'absolute option returns complete paths');
+check(same(glob.globSync(root + '/src/*.rs'), [root + '/src/main.rs']), 'absolute patterns retain absolute output');
+check(same(glob.globSync('src/*', { cwd: root }), ['src/cycle', 'src/main.rs', 'src/nested']),
+    'directory and symbolic-link entries remain visible when nodir is false');
+check(same(glob.globSync('src/*', options), ['src/main.rs']), 'nodir retains the existing exclusion of directories and symlink entries');
+check(same(glob.globSync('src/main.rs', options), ['src/main.rs']), 'literal file patterns resolve directly');
+check(same(glob.globSync('missing/**/*.rs', options), []), 'a missing literal directory prefix has no matches');
+check(same(glob.globSync('src/main.rs/*.rs', options), []), 'a non-directory prefix has no matches');
+check(same(await success(glob.glob('src/**/*.rs', options), 'promise glob'), expected), 'promise glob uses the same discovery');
+const callback = await success(new Promise((resolve, reject) => glob.glob('src/**/*.rs', options,
+    (error, paths) => error ? reject(error) : resolve(paths))), 'callback glob');
+check(same(callback, expected), 'callback glob uses the same discovery');
+check(same(new glob.Glob('src/**/*.rs', options).found, expected), 'Glob found exposes the same discovered files');
+fs.writeFileSync(root + '/[literal].txt', 'literal');
+check(same(glob.globSync('[literal].txt', { cwd: root }), ['[literal].txt']), 'bracket characters retain the existing literal matching behavior');
+fs.symlinkSync(root + '/src', root + '/alias');
+check(same(glob.globSync(root + '/alias/**/*.rs', { nodir: true }), [root + '/alias/main.rs', root + '/alias/nested/x.rs']),
+    'a caller-authored literal directory alias remains usable without following child cycles');
+return checks;
+",
+            16,
+        );
+    }
+
+    #[test]
+    fn pijs_glob_discovery_bounds_unique_entries_and_rejects_partial_results() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const glob = await import('glob');
+const root = '/glob-discovery-bounds';
+fs.mkdirSync(root + '/deep', { recursive: true });
+let deep = root + '/deep';
+for (let i = 0; i < 65; i++) { deep += '/d'; fs.mkdirSync(deep); }
+fs.writeFileSync(deep + '/last.rs', 'last');
+const depth = await settle(Promise.resolve().then(() => glob.globSync(root + '/deep/**/*.rs')), 'glob depth');
+check(!depth.ok && depth.error.code === 'ERR_FS_GLOB_LIMIT', 'deep discovery fails explicitly instead of silently truncating matches');
+fs.mkdirSync(root + '/wide');
+for (let i = 0; i < 4097; i++) fs.writeFileSync(root + '/wide/file-' + i, 'x');
+const width = await settle(glob.glob(root + '/wide/*'), 'glob width');
+check(!width.ok && width.error.code === 'ERR_FS_GLOB_LIMIT', 'wide discovery rejects partial directory results through the promise surface');
+for (let directory = 0; directory < 3; directory++) {
+    const path = root + '/mixed/d' + directory;
+    fs.mkdirSync(path, { recursive: true });
+    for (let i = 0; i < 3000; i++) fs.writeFileSync(path + '/file-' + i + (i % 2 ? '.js' : '.ts'), 'x');
+}
+const both = glob.globSync(['*/*.ts', '*/*.js'], { cwd: root + '/mixed', nodir: true });
+check(both.length === 9000 && new Set(both).size === 9000, 'overlapping scans count unique entries instead of exhausting the budget twice');
+check(glob.globSync(Array(300).fill('*/*.ts'), { cwd: root + '/mixed', nodir: true }).length === 4500,
+    'duplicate patterns are deduplicated before traversal and pattern accounting');
+const patterns = await settle(glob.glob(Array.from({ length: 257 }, (_, index) => root + '/missing-' + index)), 'pattern bound');
+check(!patterns.ok && patterns.error.code === 'ERR_FS_GLOB_LIMIT', 'distinct-pattern bounds prevent unbounded repeated scans');
+return checks;
+",
+            5,
+        );
+    }
+
+    #[test]
+    fn pijs_glob_discovers_unseen_host_files_and_merges_virtual_overlays() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("glob workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            std::fs::create_dir_all(root.join("src/nested")).expect("create source tree");
+            std::fs::create_dir_all(root.join("notes")).expect("create notes");
+            std::fs::create_dir_all(root.join("foreign")).expect("create foreign root");
+            std::fs::write(root.join("README.md"), "native readme").expect("write readme");
+            std::fs::write(root.join("src/main.rs"), "native main").expect("write native main");
+            std::fs::write(root.join("src/nested/lib.rs"), "native library")
+                .expect("write nested library");
+            std::fs::write(root.join("notes/plan.md"), "native plan").expect("write native plan");
+            std::fs::write(root.join("foreign/private.rs"), "foreign private source")
+                .expect("write foreign private file");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.glob.discovery".to_string(),
+            )
+            .await
+            .expect("create native glob runtime");
+            runtime.register_foreign_extension_root_boundary(&root.join("foreign"), "ext.foreign");
+            runtime
+                .eval(
+                    r"
+globalThis.globHostDiscovery = { done: false };
+(async () => {
+    const glob = await import('glob');
+    const checks = [];
+    const check = (condition, label) => { if (!condition) throw new Error(label); checks.push(label); };
+    const same = (actual, wanted) => JSON.stringify(actual) === JSON.stringify(wanted);
+    const expected = ['src/main.rs', 'src/nested/lib.rs'];
+    check(same(glob.globSync('src/**/*.rs', { nodir: true }), expected), 'previously untouched native descendants are discoverable');
+    check(same(glob.globSync('src/*.rs'), ['src/main.rs']), 'native shallow patterns do not include deeper files');
+    check(same(glob.globSync('README.md'), ['README.md']), 'literal native files are found without a virtual cache');
+    check(same(await glob.glob('**/*.md', { nodir: true }), ['README.md', 'notes/plan.md']), 'promise glob discovers native files across branches');
+    check(same(new glob.Glob('src/**/*.rs', { nodir: true }).found, expected), 'Glob constructor reaches native files');
+    const callback = await new Promise((resolve, reject) => glob.glob('src/**/*.rs', { nodir: true },
+        (error, paths) => error ? reject(error) : resolve(paths)));
+    check(same(callback, expected), 'callback glob reaches native files');
+    const fs = await import('node:fs');
+    fs.writeFileSync(process.cwd() + '/src/virtual.rs', 'virtual addition');
+    fs.writeFileSync(process.cwd() + '/src/main.rs', 'virtual replacement');
+    const mixed = ['src/main.rs', 'src/nested/lib.rs', 'src/virtual.rs'];
+    check(same(glob.globSync('src/**/*.rs', { nodir: true }), mixed), 'native and virtual files merge without duplicate shadowed paths');
+    check(same(glob.globSync('**/*.rs', { nodir: true }), mixed), 'foreign extension roots remain invisible to wildcard discovery');
+    check(same(glob.globSync('*.rs', { cwd: process.cwd() + '/src', nodir: true }), ['main.rs', 'virtual.rs']), 'cwd narrows native discovery');
+    check(same(glob.globSync('src/**/*.rs', { absolute: true, nodir: true }), mixed.map(path => process.cwd().replace(/\\/g, '/') + '/' + path)),
+        'native absolute output retains the selected workspace');
+    globalThis.globHostDiscovery = { done: true, checks };
+})().catch(error => { globalThis.globHostDiscovery = { done: false, error: String(error) }; });
+",
+                )
+                .await
+                .expect("evaluate native glob discovery");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "globHostDiscovery").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            assert_eq!(result["checks"].as_array().map(Vec::len), Some(10), "{result}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("src/main.rs")).expect("read host source"),
+                "native main",
+                "glob discovery and virtual replacement must not alter native source files"
+            );
+        });
+    }
+
+    #[test]
     fn pijs_calculate_cost_updates_usage() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -55611,6 +55962,204 @@ return checks;
 ",
             36,
         );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_readdir_discovers_trees_across_all_api_forms() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+const root = '/tmp/recursive-enumeration';
+fs.mkdirSync(root + '/nested/deep/empty', { recursive: true });
+fs.writeFileSync(root + '/alpha', 'a');
+fs.writeFileSync(root + '/nested/bytes', 'b');
+fs.writeFileSync(root + '/nested/deep/value', 'c');
+fs.symlinkSync('..', root + '/nested/back');
+fs.symlinkSync('nested', root + '/linked');
+const expected = ['alpha', 'linked', 'nested', 'nested/back', 'nested/bytes', 'nested/deep', 'nested/deep/empty', 'nested/deep/value'];
+for (const api of ['sync', 'callback', 'embedded', 'module']) {
+    const read = options => api === 'sync' ? Promise.resolve().then(() => fs.readdirSync(root, options))
+        : api === 'callback' ? new Promise((resolve, reject) => fs.readdir(root, options, (error, entries) => error ? reject(error) : resolve(entries)))
+        : (api === 'embedded' ? fs.promises.readdir : promised.readdir)(root, options);
+    const names = (await success(read({ recursive: true }), api + ' recursive names')).map(name => name.replace(/\\/g, '/'));
+    check(JSON.stringify(names.slice().sort()) === JSON.stringify(expected), api + ' lists nested files, links, directories and empty directories');
+    check(!names.some(name => name.startsWith('linked/') || name.startsWith('nested/back/')), api + ' does not descend child directory symlinks or cycles');
+    const entries = await success(read({ recursive: true, withFileTypes: true }), api + ' recursive dirents');
+    check(entries.length === expected.length && entries.every(entry => typeof entry.parentPath === 'string'), api + ' returns parent paths for every Dirent');
+    const deep = entries.find(entry => entry.name === 'value');
+    check(deep?.parentPath.replace(/\\/g, '/') === root + '/nested/deep' && deep.isFile() && !deep.isDirectory() && !deep.isSymbolicLink(), api + ' nested Dirent can reconstruct its file path');
+    const link = entries.find(entry => entry.name === 'back');
+    check(link?.isSymbolicLink() && !link.isDirectory() && !link.isFIFO() && !link.isSocket(), api + ' Dirent link identity is preserved');
+    const buffers = await success(read({ recursive: true, encoding: 'buffer' }), api + ' encoded names');
+    check(buffers.every(Buffer.isBuffer) && JSON.stringify(buffers.map(value => value.toString().replace(/\\/g, '/')).sort()) === JSON.stringify(expected),
+        api + ' buffer names retain full relative paths');
+    const encoded = await success(read({ recursive: true, withFileTypes: true, encoding: 'buffer' }), api + ' encoded dirents');
+    check(encoded.every(entry => Buffer.isBuffer(entry.name) && typeof entry.parentPath === 'string'), api + ' buffer Dirents retain string parent paths');
+    const shallow = await success(read({ recursive: false }), api + ' shallow control');
+    check(shallow.join(',') === 'alpha,linked,nested', api + ' explicit shallow enumeration stays shallow');
+}
+const relativeRoot = 'relative-discovery';
+fs.mkdirSync(relativeRoot + '/child', { recursive: true });
+fs.writeFileSync(relativeRoot + '/child/file', 'relative');
+const relativeEntries = fs.readdirSync(relativeRoot, { recursive: true, withFileTypes: true });
+check(relativeEntries.find(entry => entry.name === 'file')?.parentPath.replace(/\\/g, '/') === relativeRoot + '/child', 'relative input retains a usable relative Dirent parent path');
+let accesses = 0;
+const observed = { toString() { accesses++; return root; } };
+for (const options of [{ recursive: 'true' }, { recursive: true, encoding: 'unknown' }, { recursive: true, encoding: 7 }]) {
+    let error;
+    try { fs.readdirSync(observed, options); } catch (caught) { error = caught; }
+    check(!!error && accesses === 0, 'invalid recursive options fail before source access');
+}
+let wrongType;
+try { fs.readdirSync(root + '/alpha', { recursive: true }); } catch (error) { wrongType = error; }
+check(wrongType?.code === 'ENOTDIR', 'recursive directory reads report a file root as ENOTDIR');
+return checks;
+",
+            37,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_readdir_enforces_bounded_traversal() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const root = '/tmp/enumeration-bounds';
+fs.mkdirSync(root + '/deep', { recursive: true });
+let path = root + '/deep';
+for (let i = 0; i < 65; i++) { path += '/level'; fs.mkdirSync(path); }
+let depth;
+try { fs.readdirSync(root + '/deep', { recursive: true }); } catch (error) { depth = error; }
+check(depth?.code === 'ERR_FS_READDIR_LIMIT', 'deep traversal fails at a deterministic depth bound');
+fs.mkdirSync(root + '/wide');
+for (let i = 0; i < 4097; i++) fs.writeFileSync(root + '/wide/entry-' + i, 'x');
+let width;
+try { fs.readdirSync(root + '/wide', { recursive: true }); } catch (error) { width = error; }
+check(width?.code === 'ERR_FS_READDIR_LIMIT', 'large directory traversal fails before returning a partial list');
+check(fs.readFileSync(root + '/wide/entry-4096', 'utf8') === 'x', 'bounded reads preserve all source data');
+return checks;
+",
+            3,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_readdir_merges_real_host_entries_without_crossing_foreign_roots() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            std::fs::create_dir_all(root.join("scan/nested/empty")).expect("nested host directories");
+            std::fs::create_dir_all(root.join("scan/private")).expect("foreign directory");
+            std::fs::write(root.join("scan/alpha"), b"alpha").expect("host root file");
+            std::fs::write(root.join("scan/nested/data"), [0_u8, 255, 65])
+                .expect("host nested binary");
+            std::fs::write(root.join("scan/private/secret"), b"foreign data")
+                .expect("foreign file");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink("nested", root.join("scan/alias"))
+                    .expect("host directory symlink");
+                std::os::unix::fs::symlink("..", root.join("scan/nested/back"))
+                    .expect("host symlink cycle");
+                std::os::unix::fs::symlink("scan", root.join("scan-alias"))
+                    .expect("explicit root alias");
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.enumeration".to_string(),
+            )
+            .await
+            .expect("create enumeration runtime");
+            runtime
+                .add_persistent_storage_root(root.join("scan/private"), "ext.other")
+                .expect("register foreign subtree");
+            runtime
+                .eval(
+                    r"
+globalThis.hostEnumeration = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const promised = await import('node:fs/promises');
+    fs.writeFileSync('scan/overlay-only', 'overlay');
+    const names = (await promised.readdir('scan', { recursive: true })).map(name => name.replace(/\\/g, '/')).sort();
+    const dirents = fs.readdirSync('scan', { recursive: true, withFileTypes: true });
+    const data = dirents.find(entry => entry.name === 'data');
+    const reconstructed = data && fs.readFileSync(data.parentPath + '/' + data.name, 'hex');
+    const encoded = fs.readdirSync('scan', { recursive: true, encoding: 'buffer' });
+    let denied, missingCode, fileCode;
+    try { await promised.readdir('scan/private', { recursive: true }); }
+    catch (error) { denied = String(error).includes('denied'); }
+    try { await promised.readdir('scan/missing', { recursive: true }); }
+    catch (error) { missingCode = error.code; }
+    try { await promised.readdir('scan/alpha', { recursive: true }); }
+    catch (error) { fileCode = error.code; }
+    const empty = await promised.readdir('scan/nested/empty', { recursive: true });
+    globalThis.hostEnumeration = { done: true, names, reconstructed, denied, missingCode, fileCode, empty,
+        encoded: encoded.every(Buffer.isBuffer), parent: data && data.parentPath.replace(/\\/g, '/'),
+        overlay: fs.readFileSync('scan/overlay-only', 'utf8'),
+        internalPaths: dirents.some(entry => entry.parentPath.includes('__pi_extension_tmp')) };
+})().catch(error => { globalThis.hostEnumeration.error = String(error); });
+",
+                )
+                .await
+                .expect("enumerate host and overlay trees");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "hostEnumeration").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            let names = result["names"].as_array().expect("enumeration names");
+            for name in ["alpha", "nested", "nested/data", "nested/empty", "overlay-only"] {
+                assert!(names.contains(&json!(name)), "missing {name}: {result}");
+            }
+            assert!(
+                names
+                    .iter()
+                    .all(|name| !name.as_str().expect("name").contains("private")),
+                "foreign subtree remains private: {result}"
+            );
+            assert_eq!(result["reconstructed"], json!("00ff41"));
+            assert_eq!(result["parent"], json!("scan/nested"));
+            assert_eq!(result["overlay"], json!("overlay"));
+            assert_eq!(result["encoded"], json!(true));
+            assert_eq!(result["denied"], json!(true));
+            assert_eq!(result["missingCode"], json!("ENOENT"));
+            assert_eq!(result["fileCode"], json!("ENOTDIR"));
+            assert_eq!(result["empty"], json!([]));
+            assert_eq!(result["internalPaths"], json!(false));
+            assert!(!root.join("scan/overlay-only").exists());
+            #[cfg(unix)]
+            {
+                assert!(names.contains(&json!("alias")));
+                assert!(names.contains(&json!("nested/back")));
+                assert_eq!(names.len(), 7, "directory symlink children are not traversed");
+                runtime
+                    .eval(
+                        r"
+(async () => {
+    const fs = await import('node:fs');
+    globalThis.hostRootAlias = await fs.promises.readdir('scan-alias', { recursive: true });
+})().catch(error => { globalThis.hostRootAlias = { error: String(error) }; });
+",
+                    )
+                    .await
+                    .expect("enumerate explicit root symlink");
+                drain_until_idle(&runtime, &clock).await;
+                let alias = get_global_json(&runtime, "hostRootAlias").await;
+                assert!(
+                    alias
+                        .as_array()
+                        .is_some_and(|names| names.contains(&json!("nested/data"))),
+                    "explicit admitted root symlink is followed: {alias}"
+                );
+            }
+        });
     }
 
     #[test]
