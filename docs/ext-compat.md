@@ -922,8 +922,12 @@ Extension access to sensitive APIs is governed by capability policies.
 | Policy | `exec` | `http` | `fs` (outside root) | `env` |
 |--------|--------|--------|---------------------|-------|
 | `safe` | Denied | Denied | Denied | Denied |
-| `balanced` (default) | Allowed | Allowed | Warned | Allowed |
-| `permissive` | Allowed | Allowed | Allowed | Allowed |
+| `balanced` (default) | Allowed | Allowed | Denied | Allowed |
+| `permissive` | Allowed | Allowed | Denied | Allowed |
+
+The `fs` column is about `node:fs`. Paths outside the workspace and the extension's roots are
+refused under every profile. [Package Management](packages.md#which-host-files-an-extension-may-read)
+says what counts as a root.
 
 Use `pi doctor <path> --policy <profile>` to check extension compatibility
 under a specific policy.

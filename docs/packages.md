@@ -82,6 +82,31 @@ For extension package roots, resolution is intentionally deterministic:
 - In both cases above, Pi does **not** implicitly fall back to `index.ts`, `index.js`, or directory-level extension loading.
 - Conventional fallback (`extensions/`, `index.ts`, `index.js`) applies only when the `pi.extensions` key is absent.
 
+### Which Host Files an Extension May Read
+
+An extension can read files in the workspace and under its own roots. Its roots are:
+
+- the directory of its entry file;
+- the directory of a `package.json` above it, but only if that file's `pi.extensions` lists the entry.
+
+Reading any other host path fails with `EACCES` ("host read denied: path outside extension root").
+This also holds for entries passed with `--extension`, and no `--extension-policy` profile changes it.
+
+An extension that keeps state next to its own directory can be declared in a manifest there:
+
+```json
+{
+  "name": "my-tool-extensions",
+  "private": true,
+  "pi": {
+    "extensions": ["guard/index.mjs", "subagents/index.mjs"]
+  }
+}
+```
+
+The manifest opens its whole directory tree to every entry it lists, and loading one listed entry
+loads all of them. Don't put one in a directory that also holds unrelated files, such as `$HOME`.
+
 ## Configuration
 
 You can manually configure packages in `settings.json`:
