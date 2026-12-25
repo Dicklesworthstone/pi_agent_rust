@@ -47,6 +47,12 @@ describe `main`; use your release tag for version-matched documentation. Keep
 the full `pi --version` output, including the commit hash, when reporting a
 missing command.
 
+### Skills for Pi
+
+Pi reads standard `SKILL.md` skills, including the ones in `~/.agents/skills`.
+[Jeffrey's Skills.md](https://jeffreys-skills.md/?utm_source=github&utm_campaign=pi_agent_rust) has more than 150 of them for coding agents, by the author of this
+project, and its `jsm` command installs them there. It needs a paid subscription; Pi works without it.
+
 ---
 
 ## The Problem
