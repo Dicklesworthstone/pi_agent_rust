@@ -404,7 +404,7 @@ swc_ecma_parser = "48.0.0"
 swc_ecma_transforms_base = "52.0.0"
 swc_ecma_transforms_typescript = "58.0.0"
 swc_ecma_visit = "31.0.0"
-wasmtime = { version = "51.0.0", features = ["component-model"], optional = true }
+wasmtime = { version = "51.0.2", features = ["component-model"], optional = true }
 filetime = "0.2.27"
 
 # Image processing (optional). Formats limited to what the read tool
